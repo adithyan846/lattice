@@ -10,7 +10,9 @@ updated: 2026-11-18
 # Developer Notes
 
 > Project overview, current status, development workflow, what works, and what is broken.
-> **Last updated: 2026-11-18** — register-level I2C HAL landed.
+> **Last updated: 2026-11-18** — `feature/lsm6ds0` merged into `main` (`2d06977`),
+> BMP280 resolved as a hybrid (feature implementation + main's register map),
+> full project history recorded below. **_Not pushed yet._**
 
 ## Project Overview
 
@@ -29,21 +31,183 @@ THEJAS32 (ARIES v3) RISC-V board.
 
 | Area | State | Notes |
 |---|---|---|
-| Bare-metal build | ✅ works | `make` links, 64 KB RAM used |
-| FreeRTOS build | ✅ links | `make WITH_FREERTOS=1`; app does not start the scheduler yet |
+| Bare-metal build | ✅ works | `make` links, 64 KB RAM used (`2d06977`) |
+| FreeRTOS build | ✅ links | `make WITH_FREERTOS=1`, 86 KB RAM; app does not start the scheduler yet |
+| **Branch merge** | ✅ **done locally** | `feature/lsm6ds0` merged into `main` as `2d06977` (`--no-ff`); `main` is local-only, **not pushed** |
 | HAL GPIO / UART / Timer | ✅ verified | UART fix documented in [[hal_implementation_notes|HAL Implementation Notes — UART Debug Fix]] |
 | HAL SPI | ✅ verified | `spi_baremetal.c` / `spi_freertos.c` |
 | **HAL I2C** | 🟡 **build-verified** | New register-level `platform/thejas32/i2c.c`, ported from `main.c`; **hardware verification pending** (v8 test app archived as `tests/mpu6050usinghal.c`) |
 | **HAL PWM** | 🟡 **build-verified** | `hal_pwm.h` + `platform/thejas32/pwm.c`, time-based wrapper over PWMC; `app/src/main.c` now drives the ESCs through it |
-| BMP280 (baro) | ✅ works | SPI2, per-register reads |
+| BMP280 (baro) | ✅ works | SPI2, per-register reads; **hybrid** header (feature API + main's register map) |
 | LSM6DSO (IMU) | ✅ works | SPI1, 12-byte burst at `0x22` |
 | MPU6050 (IMU) | ✅ works (pre-HAL) / 🟡 (HAL) | Old direct-register version verified `bad=0`; HAL version not yet flashed |
 | ESC / PWMC bench | ✅ works | v2.3.0 app; PWM clock must be `SYSTEM_FREQUENCY` |
 | Control math | ✅ code complete | `fix16`, PID, attitude, filters, mixer — **not wired into the app** |
 | RC input / flight loop | ❌ not started | No receiver driver, no arm state machine in a flight app |
 | CMakeLists.txt | ❌ stale | Agreed to delete; only Makefile is maintained |
+| Host viewer | ✅ works | `sim/drone_viz` **binary is tracked** so friends can run it without compiling (x86-64) |
 
 Detailed I2C write-up: **[[01-hal-i2c-port|HAL I2C Port]]**.
+
+---
+
+## Project History (complete commit timeline)
+
+Every commit on `main`, oldest first. This is the unedited story — including
+the dead ends — so nobody has to reconstruct it from `git log` again.
+
+| Commit | Date | Branch | What it did |
+|---|---|---|---|
+| `361b1f8` | 2026-10-29 | `main` | First commit: empty project skeleton. |
+| `98a039f` | 2026-10-29 | `main` | Added the FreeRTOS THEJAS32 port as a submodule. |
+| `a84630e` | 2026-10-29 | `main` | Repaired the submodule (bad first add). |
+| `0d6c7eb` | 2026-10-29 | `main` | Submodule bumped to latest. |
+| `2e94f04` | 2026-10-31 | `main` | Submodule pinned at `91200cc`. |
+| `c472341` | 2026-10-31 | `main` | Directory structure with placeholder files. |
+| `6f1dffe` | 2026-11-02 | `main` | Makefile derived from the FreeRTOS one; first LED blink built and flashed. |
+| `5cc0df5` | 2026-11-02 | `main` | Include directories wired into the Makefile. |
+| `3e60d2c` | 2026-11-02 | `main` | First GPIO main through the HAL; `hal_uart_write` still untested. |
+| `f88902d` | 2026-11-03 | `main` | UART monitor fixed — never re-init UART_0 (bootloader already did). |
+| `bc428bf` | 2026-11-03 | `main` | SPI HAL (bare-metal + FreeRTOS); Makefile switched from wildcards to explicit source lists. |
+| `7ce1e06` | 2026-11-03 | `main` | **BMP280 v1** (740-line driver, 6-line header) + `interfaces/barometer/` + notes. |
+| `34cc782` | 2026-11-03 | `main` | Sensor-integration notes. **This is the fork point.** |
+| `49c4d77` | 2026-11-08 | `feature/lsm6ds0` | "initial working driver": **BMP280 v2** (`bmp280_init`/`update` API, integer math, per-byte reads), new **LSM6DSO** driver + `interfaces/imu/`, board GPIO/I2C/SPI bring-up, Makefile work, udev rule for the serial adapter, sensor app. |
+| `0d926c2` | 2026-11-10 | `main` | **BMP280 v3 rewrite** on `main`: full register map in the header, new `begin`/`measure` API, float compensation. Touched only `.gitignore`, `bmp280.c`, `bmp280.h`, `barometer.c`. **Never compiled** (see below). |
+| `62a5ac6` | 2026-11-13 | `feature/lsm6ds0` | Control stack (`fix16`, PID, complementary attitude, PT1 filters, gyro calibration, Quad-X mixer, sin table), real 64-bit µs timer, `div64.c` soft-division fix. |
+| `7914b72` | 2026-11-18 | `feature/lsm6ds0` | Register-level I2C HAL, time-based PWM HAL, `tests/` archive, host 3D viewer `sim/drone_viz`, HAL-only bring-up app, I2C/HAL notes. |
+| `2d06977` | 2026-11-18 | `main` | **Merge** of `feature/lsm6ds0` into `main` (`--no-ff`), BMP280 resolved as the hybrid described below. |
+
+Branches only ever diverged at `34cc782`:
+
+```
+34cc782 (common)
+├── main:    0d926c2 (Nov 10, BMP280 rewrite only)
+└── feature: 49c4d77 (Nov 8) → 62a5ac6 (Nov 13) → 7914b72 (Nov 18)
+                     └────────────── 2d06977 (Nov 18, merge) ──────┘
+```
+
+`main` never contained LSM6DSO, the I2C/PWM implementations, control code,
+tests or the simulator — all of that lived only on the feature branch.
+
+`origin/reference` (`ca4bac6`) is unrelated: a "reference" sample file tree
+(`demo-filetree-lattice/`) pushed by someone else. It is **not** a reference
+implementation of these drivers.
+
+### Abandoned / rewritten history (not on any branch)
+
+These exist only in the reflog/unreachable objects and will disappear on `gc`.
+They are recorded here for completeness:
+
+- `f741450` (2026-11-05) — an earlier "added bmp280 device and barometer
+  interface" commit made off `bc428bf`; superseded by `7ce1e06`/`34cc782` on
+  `main`. `bmp280.c` was 738 lines.
+- `13f103b` → `3784f4b` → `047a054` — the **reverted first merge attempt**
+  (wrong BMP280 resolution: feature driver won outright, main's header thrown
+  away). Kept for a while as local branch `merge-attempt`, then deleted.
+- `c3d4a48` — the first `git stash` (`WIP on (no branch): 49c4d77`), dropped
+  after confirming its Makefile/`main.c`/`hal_pwm.h` changes were already in
+  the merged tree.
+
+---
+
+## The BMP280 Saga (why there are three drivers)
+
+The BMP280 was written three times, on two branches, and only one version ever
+ran on hardware. This is the single most confusing part of the repo.
+
+| Version | Commit | Driver | Header | API | Runs? |
+|---|---|---|---|---|---|
+| v1 | `7ce1e06` | 740 lines | 6 lines | internal | no — replaced by v2 |
+| v2 (feature) | `49c4d77` | 723 lines | 32 lines | `bmp280_init(bus)`, `bmp280_update()`, `bmp280_last_chip_id()` | ✅ **yes**, on hardware |
+| v3 (main) | `0d926c2` | 396 lines | 132 lines | `bmp280_begin()`, `bmp280_measure()` | ❌ **never built** |
+
+### v2 vs v3 — the actual differences
+
+| | `main` v3 (`0d926c2`) | feature v2 (`49c4d77`) |
+|---|---|---|
+| Compensation | `float` (`/ 100.0f`) | **integer** (`t_fine`, centi-°C, Pa) |
+| Calibration read | one 24-byte burst at `0x88` | `read_regs()` loops **one byte per SPI transaction** |
+| Data read | 3-byte bursts at `0xF7`/`0xFA` | per-byte loop for the same registers |
+| Device instance | `static bmp280_device` inside the `.c` | `static` instance + accessor |
+| `barometer.c` | calls `bmp280_measure()`, **throws the result away** (never `publish()`, so `barometer_get_latest()` can never return data) | publishes the sample **and** computes altitude from an integer lookup table |
+| Hardware status | never compiled | verified (`baro` readings in the notes) |
+
+Both hard facts that decide this: **soft-float is broken on this toolchain**
+(wrong, non-repeatable results), and **auto-increment SPI bursts on the BMP280
+were unreliable on this board** — so v3's float + burst design could not work
+even after its compile errors were fixed.
+
+### Why `0d926c2` does not compile
+
+Built from a clean extraction of `origin/main`:
+
+```
+interfaces/barometer/barometer.c:22: error: 'bmp280_device' undeclared
+interfaces/barometer/barometer.c:28: error: 'bmp280_device' undeclared
+
+devices/bmp280/bmp280.h:116: error: unknown type name 'bool'          # no <stdbool.h>
+devices/bmp280/bmp280.c:98:  error: static declaration of 'bmp280_read_calibration'
+                                    follows non-static declaration   # vs bmp280.h:125
+devices/bmp280/bmp280.c:389: error: redefinition of 'bmp280_read_calibration'
+devices/bmp280/bmp280.c:12:  warning: 'bmp280_device' defined but not used
+```
+
+Also in that commit: `bmp280.h` declares `bmp280_get_device()` but `bmp280.c`
+never defines it, and `BMP280_SPI_READ` / `BMP280_SPI_WRITE_MASK` are each
+defined twice in the same header. Its `Makefile` has no `.DEFAULT_GOAL`, so
+plain `make` on `main` just printed the source list — it had never been built.
+
+**The header was good; the implementation was not.** That is the whole reason
+for the hybrid.
+
+### The hybrid resolution used in `2d06977`
+
+The merge conflicted in exactly three files. Resolution:
+
+| File | Resolution |
+|---|---|
+| `devices/bmp280/bmp280.c` | **feature's implementation** (compiles, integer-only, per-byte reads, hardware-verified). Only change: register/timing `#define`s that moved to the header were deleted to avoid redefinition. |
+| `devices/bmp280/bmp280.h` | **hand-built hybrid**: feature's error codes and 3-function API + v3's register map, bit masks, `OSRS_*`/`FILTER_*`/`MODE_*`/`STANDBY_*` encodings and `*_DEFAULT` names. |
+| `interfaces/barometer/barometer.c` | **feature's version** (initialises from `BOARD_SPI_BARO_BUS`, calls `bmp280_update()`, publishes, integer altitude table). |
+| everything else | feature's — `main` never touched those files, so there was no conflict. |
+
+Two bugs in v3's header were fixed during the import:
+
+1. `BMP280_SPI_READ` / `BMP280_SPI_WRITE_MASK` were defined twice →
+   imported once.
+2. `BMP280_STANDBY_500` was `0x03` (the 250 ms value) → corrected to `0x04`.
+
+Not imported, deliberately:
+
+- v3's `bmp280_calib_t` / `bmp280_settings_t` / `bmp280_uncomp_t` /
+  `bmp280_data_t` structs — they clash with the feature driver's own structs
+  and `bmp280_data_t` is `float`.
+- v3's `bmp280_begin/measure/set_mode/set_settings/get_device` API — porting
+  it is a separate job; it would need wrappers over the working driver.
+- v3's `BMP280_SPI_BUS` hardcoded bus macro — the driver takes a bus argument.
+
+Feature's hardware-tuned timing was kept unchanged:
+`RESET_DELAY_MS 10`, `MEASURE_DELAY_MS 50`, `POLL_TIMEOUT_MS 100`,
+`POLL_PERIOD_MS 1`. A forced conversion at temp ×2 / pressure ×16 takes
+~43 ms, so do not shorten these without a scope.
+
+### Merge mechanics (reproducible)
+
+```bash
+git checkout main
+git merge --no-ff feature/lsm6ds0          # 3 conflicts, all in BMP280/baro
+git checkout --theirs -- devices/bmp280/bmp280.c \
+                         devices/bmp280/bmp280.h \
+                         interfaces/barometer/barometer.c
+#   then rewrite bmp280.h as the hybrid and delete the moved #defines from
+#   bmp280.c — see above
+make && make WITH_FREERTOS=1               # 65 312 B / 87 856 B RAM
+git commit                                 # 2d06977
+```
+
+Both builds were run **after** the header rewrite, so the hybrid is known to
+compile in bare-metal and FreeRTOS modes. Hardware re-test is still owed (that
+is what the user does before pushing).
 
 ---
 
@@ -136,6 +300,9 @@ Two implementations of the same `hal_spi.h` API:
 BMP280 and LSM6DSO run over SPI. The BMP280 driver deliberately reads **one
 register per transaction** — auto-increment bursts were unreliable.
 SPI debugging history: [[debugging-report|SPI HAL Debugging Report]].
+Both sensor SPI implementations also got a one-line fix on the feature branch:
+`PeriphChipSelect` now uses `cfg->hw_cs` for `CSAAT`, so CS1–CS3 work (it
+always used CS0 before).
 
 ### 4. ESC / PWM bench
 The ESC path is 50 Hz, 20 ms period, pulse widths in PWMC clock ticks
@@ -157,7 +324,7 @@ attitude filter, PT1 filters, gyro calibration, Quad-X mixer, sin table.
 Floating point is forbidden — soft-float on this toolchain returns wrong,
 non-repeatable values (see `interfaces/imu/imu.h`).
 
-### 6. Last achievement — register-level I2C HAL (2026-11-18)
+### 6. Register-level I2C HAL (2026-11-18)
 
 The BSP I2C path was unreliable (address-NACK handling, ACK sampling timing,
 16-byte FIFO), while the register-level sequence in the MPU6050 bring-up app
@@ -184,6 +351,29 @@ worked. It was promoted to the HAL:
 Full register map, transaction flow and verification checklist:
 **[[01-hal-i2c-port|HAL I2C Port]]**.
 
+### 7. Barometer altitude without floating point
+
+`barometer_publish()` fills `altitude_cm` from a 321-entry `int32_t` table
+(30 000–110 000 Pa in 250 Pa steps) with linear interpolation. The barometric
+formula `h = 44307.69396 · (1 − (P/101325)^0.190284)` cannot be evaluated here:
+`powf()` returns 1.0 in this toolchain's nano-libm, and its 64-bit division
+helper misbehaves on THEJAS32. Integer interpolation keeps every intermediate
+under ~1.3 × 10⁶ and the worst-case error is about 6 cm.
+
+### 8. Host 3D viewer (`sim/drone_viz`)
+
+`sim/drone_viz.c` is a raylib program that parses the MPU6050 UART stream and
+draws a rotating quadcopter. **The compiled x86-64 binary is committed on
+purpose** — friends on x86 laptops can run it without a compiler. Do not
+"clean it up" by untracking it; that decision was made explicitly.
+
+### 9. The branch merge (2026-11-18)
+
+`feature/lsm6ds0` was merged into `main` with `--no-ff` after the BMP280 hybrid
+was written. The only `main`-only commit (`0d926c2`) had never built, so the
+merge keeps its header knowledge and nothing else. Details, conflict table and
+exact commands: **[[#The BMP280 Saga (why there are three drivers)]]** above.
+
 ---
 
 ## Broken Things / Gotchas (do not re-learn)
@@ -206,15 +396,20 @@ Full register map, transaction flow and verification checklist:
 9. **FreeRTOS hooks after the merge** — the working-tree `main.c` lost
    `vApplicationMallocFailedHook`/idle/tick. Guarded stubs were added under
    `#ifdef WITH_FREERTOS`; the stack-overflow hook lives in `board.c`.
-10. **`hal_pwm` is time-based and builds, but is still unused.** `hal_pwm.h` +
-    `platform/thejas32/pwm.c` now mirror the verified `esc_write()` sequence
+10. **`hal_pwm` is time-based.** `hal_pwm.h` +
+    `platform/thejas32/pwm.c` mirror the verified `esc_write()` sequence
     from `tests/motors_sensors.c` 1:1: microsecond periods/pulses, atomic
     multi-channel `hal_pwm_write()`, disable → reload → enable per update.
     Only `pwm.c` may include the BSP `pwmc.h`/`config.h`. `app/src/main.c`
     already uses it; `tests/motors_sensors.c` still calls BSP `pwmc` directly
-    and stays as the reference.
+    and stays as the reference. **Hardware verification of the HAL path is
+    still pending.**
 11. **CMake is stale** (only BSP `i2c.c`, no `control/`/`interfaces/`/new HAL).
     Delete rather than maintain two build systems.
+12. **Do not resurrect `0d926c2`'s BMP280.** Its header is worth keeping (it is
+    now in `bmp280.h`), but `bmp280.c` from that commit has never compiled —
+    `bool` without `<stdbool.h>`, a duplicated `bmp280_read_calibration`, and
+    an undeclared `bmp280_device`. The hybrid in `2d06977` is the working one.
 
 ---
 
@@ -230,38 +425,67 @@ Full register map, transaction flow and verification checklist:
 | `tests/baro_imu.c` | working | baro + IMU sensor app |
 | `tests/baro.c` | working | baro-only stage (subsumed by `baro_imu.c`) |
 | `sim/drone_viz.c` | working | host raylib viewer; parses the MPU UART stream |
+| `sim/drone_viz` | working | **committed x86-64 binary** of the viewer, so it runs without compiling |
 
 Only `app/src/main.c` is compiled. To run another app, swap it in or add an
 `APP=` selector to the Makefile (recommended).
 
 ---
 
-## Repo State / Cleanup Backlog
+## Repo State (2026-11-18, after the merge)
 
-Current blockers (as of 2026-11-18):
+- `main` is at **`2d06977`**, a local merge commit (`--no-ff`) over
+  `origin/main` (`0d926c2`). It is **not pushed**.
+- `feature/lsm6ds0` still exists at `7914b72` and is fully contained in `main`
+  (it can be deleted after the hardware test).
+- Working tree clean. `git stash list` is empty. Local branch `merge-attempt`
+  has been deleted; the reverted attempt survives only as unreachable objects
+  until `gc` (see "Abandoned / rewritten history").
+- `sim/drone_viz` + `sim/drone_viz.c` are **tracked on purpose**.
+- `.gitignore` keeps `main`'s `drivers/` line (the only surviving non-BMP280
+  change from `0d926c2`); it also still lists `build/` twice.
+- Both builds verified after the merge: `make` = 65 312 B RAM,
+  `make WITH_FREERTOS=1` = 87 856 B RAM.
 
-- `Makefile` and `app/src/main.c` are **unmerged (`UU`)** from an aborted merge.
-  The working tree builds, so `git add` resolves them once content is confirmed.
-- `platform/thejas32/i2c.c`, `i2c_freertos.c`, `pwm.c`, `devices/mpu6050/`,
-  `tests/`, `sim/` are **untracked** and must be added deliberately.
-- `git stash@{0}` (`WIP on (no branch): 49c4d77`) still needs review.
-- `origin/main` has a BMP280 driver update that `feature/lsm6ds0` does not —
-  a `main → feature/lsm6ds0` merge is still owed.
-- Root `main.c.bak` is identical to `tests/motors_sensors.c`; `app/src/main.sensors`
-  is identical to `tests/baro_imu.c`; `app/src/main.bak` is identical to
-  `app/src/onlysensors.c`.
-- `CMakeLists.txt` agreed for deletion; `sim/drone_viz` binary must not be committed.
-- `app/src/` still holds backup copies (`main.aaaa`, `main.c.firstbaremetal`,
-  `main.c.popped`, `main_full.c`, `bringup.bak2`, …) — cleanup pending.
+### What `main`-only work contributed
 
-Suggested commit order:
+`0d926c2` changed four files. After the merge:
 
-1. `chore:` resolve stale merge state, drop backups, ignore the sim binary
-2. `feat(hal):` register-level I2C HAL (`i2c.c`, `hal_i2c.h`, `hal_errno.h`, Makefile)
-3. `fix(build):` `-DWITH_FREERTOS` propagation + RTOS hooks
-4. `test(app):` MPU6050 bring-up over the HAL
-5. `chore:` track `tests/` + `sim/`, refresh docs
-6. `merge main` into `feature/lsm6ds0`, re-test both builds
+| From `0d926c2` | Fate |
+|---|---|
+| `bmp280.h` register map / encodings | **kept**, imported into the hybrid header |
+| `bmp280.c` rewrite | dropped (never compiled; float + burst design) |
+| `barometer.c` | dropped (never published; referenced an undeclared device) |
+| `.gitignore` `drivers/` | kept |
+
+Everything else in the tree comes from `feature/lsm6ds0`.
+
+### Remaining cleanup backlog
+
+1. **Hardware re-test of the merge** — flash `main` and verify BMP280, LSM6DSO
+   and the 4 ESCs. This is the gate before pushing.
+2. **Delete `CMakeLists.txt`** — stale, only references the BSP `i2c.c`, and
+   there is no `control/`, `interfaces/` or new HAL in it.
+3. **`.gitignore` has `build/` twice** — harmless, tidy when convenient.
+4. **`app/src/` backup files** (`main.aaaa`, `main.c.firstbaremetal`,
+   `main.c.popped`, `main_full.c`, `bringup.bak2`, `main.sensors`, `main.bak`,
+   …) and root `main.c.bak` — review and delete; their contents are preserved
+   in `tests/` and in history.
+5. **`APP=` selector** in the Makefile so `tests/` apps can be built without
+   copying files over `app/src/main.c`.
+6. **Port `i2c_freertos.c`** to the register-level implementation (it is still
+   BSP-based).
+7. **No CI / no host unit tests** for `fix16`, PID, mixer, attitude yet.
+
+### When you are ready to push
+
+```bash
+git log --graph --oneline -8      # review the merge
+make && make WITH_FREERTOS=1      # last local check
+git push origin main              # publishes 2d06977
+```
+
+The remote is a fast-forward: `origin/main` is an ancestor of `main`.
 
 ---
 
@@ -269,12 +493,15 @@ Suggested commit order:
 
 **P0 — first bench-verified flight loop**
 
-1. Flash and verify `main.c` over the HAL (`FOUND 0x68`, `WHO_AM_I 0x68`, `bad=0`).
-2. One canonical flight app: IMU → attitude → PID → mixer → per-motor PWM at a
+1. Flash the merged `main` and verify BMP280 + LSM6DSO + 4x ESC — the gate
+   before pushing.
+2. Flash and verify the MPU6050 app over the HAL (`FOUND 0x68`, `WHO_AM_I 0x68`,
+   `bad=0`).
+3. One canonical flight app: IMU → attitude → PID → mixer → per-motor PWM at a
    fixed rate (≥ 500 Hz).
-3. RC input (SBUS/CRSF/PPM) + arm/disarm state machine + failsafe.
-4. Persist calibration offsets and PID gains (flash) instead of `#define`s.
-5. Verify the PWM tick clock with a scope (1000 µs at boot).
+4. RC input (SBUS/CRSF/PPM) + arm/disarm state machine + failsafe.
+5. Persist calibration offsets and PID gains (flash) instead of `#define`s.
+6. Verify the PWM tick clock with a scope (1000 µs at boot).
 
 **P1**
 

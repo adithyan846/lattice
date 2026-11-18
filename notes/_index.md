@@ -14,7 +14,7 @@ updated: 2026-11-18
 
 ## Table of Contents
 
-- [[Developer Notes]] — **current status, workflow, what works/broken**
+- [[Developer Notes]] — **current status, full project history, the BMP280 merge story, workflow, what works/broken**
 - [[01-hal-i2c-port|HAL I2C Port]] — register-level I2C driver
 - [[Architecture Details]]
 - [[Makefile Evolution]]
