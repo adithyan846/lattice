@@ -44,6 +44,30 @@ Located in `freertos-thejas32/Demo/RISCV_CDAC_THEJAS32/thejas32_hal/drivers/vega
 | `stream_buffer.h` | Stream buffers (`xStreamBufferCreate`, `xStreamBufferSend`) |
 | `croutine.h` | Co-routines |
 
+## Lattice HAL (`hal/include/`)
+
+The project HAL wraps what the firmware actually uses; new code should prefer it
+over the vendor BSP. Implementations live in `platform/thejas32/`.
+
+| Header | Purpose | Key Functions |
+|--------|---------|---------------|
+| `hal_i2c.h` | I2C master (register-level) | `hal_i2c_init`, `hal_i2c_write` (len 0 = probe), `hal_i2c_read`, `hal_i2c_write_read`, `hal_i2c_deinit` |
+| `hal_spi.h` | SPI master | `hal_spi_init`, `hal_spi_transfer`, `hal_spi_write_read`, `hal_spi_write`, `hal_spi_read`, `hal_spi_set_cs`, `hal_spi_set_baud_div`, `hal_spi_set_mode` |
+| `hal_gpio.h` | GPIO | `hal_gpio_init`, `hal_gpio_write`, `hal_gpio_read`, `hal_gpio_set_dir` |
+| `hal_uart.h` | UART | `hal_uart_init`, `hal_uart_write`, `hal_uart_read`, `hal_uart_deinit` |
+| `hal_timer.h` | Time base | `hal_time_ms`, `hal_timer_delay_us`, `hal_timer_delay_ms`, `hal_timer_init/start/stop` |
+| `hal_pwm.h` | PWM | `hal_pwm_init`, `hal_pwm_write` (atomic multi-channel, µs), `hal_pwm_set_pulse_us`, `hal_pwm_start/stop/deinit`; only `platform/thejas32/pwm.c` includes the BSP `pwmc.h` |
+| `hal_errno.h` | Error codes | negative errno returns (`-EINVAL`, `-ENODEV`, `-EIO`, `-ENXIO`, `-ENOTSUP`, `-ETIMEDOUT`) |
+
+HAL rules:
+
+- All blocking operations are bounded; timeouts return `-ETIMEDOUT`.
+- `hal_i2c_write(bus, addr, NULL, 0)` is an address-only probe for bus scans.
+- I2C reads are limited to **16 bytes** (RX FIFO); longer reads return `-ENOTSUP`.
+- `hal_pwm` is specified in **microseconds**, never duty-percent (1 % of 20 ms =
+  200 µs); use `hal_pwm_write()` so all channels of one frame update together.
+- Integer data only — no float in the data path (see [[Developer Notes]]).
+
 ## Vendor Types
 
 Defined in `uart.h`:
@@ -75,14 +99,35 @@ int main(void) {
 }
 ```
 
-## Your Interfaces (To Define)
+### HAL example (current style)
+
+```c
+#include "hal_i2c.h"
+#include "hal_timer.h"
+
+#define MPU_ADDR 0x68
+#define MPU_WHO_AM_I 0x75
+
+hal_i2c_init(HAL_I2C_BUS_0, 100000);
+
+int found = (hal_i2c_write(HAL_I2C_BUS_0, MPU_ADDR, NULL, 0) == 0);
+
+uint8_t reg = MPU_WHO_AM_I, who = 0;
+if (hal_i2c_write_read(HAL_I2C_BUS_0, MPU_ADDR, &reg, 1, &who, 1) == 0) {
+    /* who == 0x68 for a genuine MPU6050 */
+}
+
+hal_timer_delay_ms(100);
+```
+
+## Project Interfaces (`interfaces/`)
 
 | File | Purpose |
 |------|---------|
-| `interfaces/sensor/imu.h` | `imu_driver_t` — `init()`, `read()`, `self_test()` |
-| `interfaces/sensor/barometer.h` | `baro_driver_t` — `init()`, `read()` |
-| `interfaces/sensor/gnss.h` | `gnss_driver_t` — `init()`, `read()` |
-| `interfaces/actuator/esc.h` | `esc_driver_t` — `init()`, `write()`, `arm()`, `disarm()` |
+| `interfaces/imu/imu.h` | `imu_init`, `imu_update`, `imu_publish`, `imu_get_latest` — integer units (`gyro_mdps`, `accel_mg`) |
+| `interfaces/barometer/barometer.h` | `barometer_init`, `barometer_update`, `barometer_publish`, `barometer_get_latest` |
+| *(pending)* RC input | `hal_rc` / UART protocol (SBUS, CRSF or PPM) — not implemented |
+| *(pending)* motor output | per-motor ESC API; currently BSP `pwmc` in bench apps |
 
 ## Navigation
 

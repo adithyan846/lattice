@@ -1,30 +1,84 @@
 /***********************************************************************************
  * FILE ID         : main.c
- * VERSION         : 1.1.0
+ * VERSION         : 1.3.0 (HAL)
  * PROJECT         : LATTICE - ARIES V3
- * DESCRIPTION     : Barometer + IMU application (BMP280, LSM6DSO) via sensor interfaces
+ * DESCRIPTION     : HAL bring-up test. Same behaviour as tests/motors_sensors.c
+ *                   (BMP280 + LSM6DSO + one-shot 4x ESC bench test) but every
+ *                   hardware access goes through the Lattice HAL:
+ *
+ *                     hal_gpio  -> LED heartbeat
+ *                     hal_uart  -> console
+ *                     hal_timer -> loop pacing
+ *                     hal_pwm   -> ESC output (no BSP pwmc here)
+ *                     board_init -> hal_i2c + hal_spi sensor buses
+ *                     barometer / imu interfaces -> BMP280 / LSM6DSO drivers
+ *
+ *                   Nothing in this file includes pwmc.h, config.h or any other
+ *                   VEGA BSP header. If it builds and runs, the HAL works.
+ *
+ * MOTOR TEST (runs once after boot, then motors stay at 1000 us):
+ *   1. All ESCs 1000 us for 5 s            -> ESCs arm (arming tones)
+ *   2. M1 1100 us 2 s, pause 1 s           -> check motor order / direction
+ *   3. M2 1100 us 2 s, pause 1 s
+ *   4. M3 1100 us 2 s, pause 1 s
+ *   5. M4 1100 us 2 s, pause 1 s
+ *   6. All 1100 us 2 s
+ *   7. All step up 1150 -> 1200 -> 1250 us, 2 s each, then 1000 us
+ *   8. All 1000 us forever                 -> "motor test done"
+ *
+ *   Steps are timed by counting main-loop passes (LOOP_PERIOD_MS each), not
+ *   hal_time_ms(). Max output is MOTOR_STEP3_US (1250 us); no full-throttle ramp.
+ *   Set MOTOR_TEST_ENABLE to 0 to keep the ESCs at 1000 us only.
+ *
+ *   >>> PROPS OFF <<<
  ***********************************************************************************/
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
 
 #include "hal_gpio.h"
 #include "hal_timer.h"
 #include "hal_uart.h"
+#include "hal_pwm.h"
+
 #include "barometer.h"
 #include "bmp280.h"
 #include "imu.h"
 #include "lsm6dso.h"
+
 #include "board.h"
-#include "timer.h"          /* TIMER TEST: raw TIMER_2 register */
-#include <stdio.h>
-#include <stdint.h>
-#include <string.h>
 
 /* ============================================================================
  * APPLICATION CONFIGURATION
  * ========================================================================== */
 
+#define APP_VERSION             "1.3.0 (HAL)"
 #define LED_PIN                 BOARD_LED_RED_PIN
 #define LOOP_PERIOD_MS          500
 #define IMU_RETRY_LOOPS         6       /* retry a failed IMU init every ~3 s */
+
+/* ============================================================================
+ * MOTOR / ESC CONFIGURATION
+ * ========================================================================== */
+
+#define MOTOR_TEST_ENABLE       1       /* 0 = hold all ESCs at 1000 us only   */
+
+#define NUM_MOTORS              4       /* hal_pwm CH0..CH3 = header PWM0..PWM3 */
+
+#define ESC_MIN_US              1000U   /* disarmed / zero throttle            */
+#define ESC_MAX_US              2000U   /* hard clamp, never reached in test   */
+#define MOTOR_TEST_US           1100U   /* low spin; raise to 1150-1200 if a
+                                           motor does not start                */
+#define MOTOR_STEP1_US          1150U   /* short all-motor step-up             */
+#define MOTOR_STEP2_US          1200U
+#define MOTOR_STEP3_US          1250U   /* highest value the test ever sends   */
+
+#define ESC_ARM_HOLD_MS         5000U
+#define MOTOR_SPIN_MS           2000U
+#define MOTOR_PAUSE_MS          1000U
+
+#define PWM_PERIOD_US           20000U  /* 50 Hz, ESC/servo standard frame     */
 
 /* ============================================================================
  * UART PRINT HELPERS
@@ -86,6 +140,174 @@ static void uart_print_milli3(const char *label, const int32_t v[3])
 }
 
 /* ============================================================================
+ * ESC OUTPUT (hal_pwm)
+ *
+ * hal_pwm_write() applies all four pulse widths in one controller cycle,
+ * which is what the hardware requires: the PWMC does not latch a new value on
+ * a running channel, so every update is a single disable -> reload -> enable.
+ * Only called when the output actually changes, not every loop.
+ * ========================================================================== */
+
+static uint16_t g_motor_us[NUM_MOTORS];
+static bool     g_pwm_ready = false;
+static int      g_pwm_error = 0;
+
+static void esc_write(const uint16_t us[NUM_MOTORS])
+{
+    uint32_t frame[NUM_MOTORS];
+
+    for (uint32_t ch = 0; ch < NUM_MOTORS; ch++) {
+        uint32_t v = us[ch];
+        if (v < ESC_MIN_US) v = ESC_MIN_US;
+        if (v > ESC_MAX_US) v = ESC_MAX_US;
+        g_motor_us[ch] = (uint16_t)v;
+        frame[ch] = v;
+    }
+
+    if (!g_pwm_ready) return;
+
+    int ret = hal_pwm_write(frame, NUM_MOTORS);
+    if (ret != 0 && g_pwm_error == 0) g_pwm_error = ret;
+}
+
+static void esc_write_all(uint16_t us)
+{
+    const uint16_t v[NUM_MOTORS] = { us, us, us, us };
+    esc_write(v);
+}
+
+/* Programme the four ESC channels. Must run before anything slow (sensor init,
+ * UART banners) so the ESCs see a valid 1000 us pulse as early as possible. */
+static void esc_init(void)
+{
+    g_pwm_ready = true;
+
+    for (uint32_t ch = 0; ch < NUM_MOTORS; ch++) {
+        hal_pwm_config_t cfg = {
+            .period_us = PWM_PERIOD_US,
+            .pulse_us  = ESC_MIN_US,
+            .idle_high = false,
+        };
+
+        int ret = hal_pwm_init((hal_pwm_ch_t)ch, &cfg);
+        if (ret != 0) {
+            g_pwm_ready = false;
+            if (g_pwm_error == 0) g_pwm_error = ret;
+        }
+    }
+
+    /* One frame across all channels (and a no-op re-arm if init failed). */
+    esc_write_all(ESC_MIN_US);
+}
+
+static void uart_print_motors(void)
+{
+    uart_print("motors[us] M1=");
+    uart_print_u32(g_motor_us[0]);
+    uart_print(" M2=");
+    uart_print_u32(g_motor_us[1]);
+    uart_print(" M3=");
+    uart_print_u32(g_motor_us[2]);
+    uart_print(" M4=");
+    uart_print_u32(g_motor_us[3]);
+    uart_print("\r\n");
+}
+
+/* ============================================================================
+ * MOTOR TEST SEQUENCE (non-blocking, one-shot)
+ * ========================================================================== */
+
+typedef struct {
+    const char *label;
+    uint16_t    us[NUM_MOTORS];
+    uint32_t    duration_ms;
+} motor_step_t;
+
+#define L   ESC_MIN_US
+#define T   MOTOR_TEST_US
+#define S1  MOTOR_STEP1_US
+#define S2  MOTOR_STEP2_US
+#define S3  MOTOR_STEP3_US
+
+static const motor_step_t motor_steps[] = {
+    { "arming: all 1000 us",  { L, L, L, L }, ESC_ARM_HOLD_MS },
+    { "M1 spin",              { T, L, L, L }, MOTOR_SPIN_MS   },
+    { "pause",                { L, L, L, L }, MOTOR_PAUSE_MS  },
+    { "M2 spin",              { L, T, L, L }, MOTOR_SPIN_MS   },
+    { "pause",                { L, L, L, L }, MOTOR_PAUSE_MS  },
+    { "M3 spin",              { L, L, T, L }, MOTOR_SPIN_MS   },
+    { "pause",                { L, L, L, L }, MOTOR_PAUSE_MS  },
+    { "M4 spin",              { L, L, L, T }, MOTOR_SPIN_MS   },
+    { "pause",                { L, L, L, L }, MOTOR_PAUSE_MS  },
+    { "all spin",             { T, T, T, T }, MOTOR_SPIN_MS   },
+    { "all step-up 1150 us",  { S1, S1, S1, S1 }, MOTOR_SPIN_MS },
+    { "all step-up 1200 us",  { S2, S2, S2, S2 }, MOTOR_SPIN_MS },
+    { "all step-up 1250 us",  { S3, S3, S3, S3 }, MOTOR_SPIN_MS },
+};
+
+#undef L
+#undef T
+#undef S1
+#undef S2
+#undef S3
+
+#define MOTOR_STEP_COUNT  (sizeof(motor_steps) / sizeof(motor_steps[0]))
+
+/* Loop passes needed for a duration (rounded up, at least 1) */
+#define MS_TO_LOOPS(ms)   (((ms) + LOOP_PERIOD_MS - 1U) / LOOP_PERIOD_MS)
+
+static uint32_t g_step = 0;
+static uint32_t g_step_loops = 0;     /* loop passes spent in current step */
+static bool     g_motor_test_done = false;
+
+static void motor_test_enter_step(uint32_t step)
+{
+    g_step = step;
+    g_step_loops = 0;
+    esc_write(motor_steps[step].us);
+
+    uart_print("MOTOR TEST step ");
+    uart_print_u32(step + 1);
+    uart_print("/");
+    uart_print_u32(MOTOR_STEP_COUNT);
+    uart_print(": ");
+    uart_print(motor_steps[step].label);
+    uart_print("\r\n");
+}
+
+static void motor_test_start(void)
+{
+#if MOTOR_TEST_ENABLE
+    if (!g_pwm_ready) {
+        g_motor_test_done = true;
+        uart_print("MOTOR TEST skipped: hal_pwm not ready\r\n");
+        return;
+    }
+    uart_print("MOTOR TEST: PROPS OFF! starting in arming hold\r\n");
+    motor_test_enter_step(0);
+#else
+    g_motor_test_done = true;
+    uart_print("MOTOR TEST disabled: ESCs held at 1000 us\r\n");
+#endif
+}
+
+/* Called once per main-loop pass */
+static void motor_test_update(void)
+{
+    if (g_motor_test_done) return;
+
+    if (++g_step_loops < MS_TO_LOOPS(motor_steps[g_step].duration_ms)) return;
+
+    if (g_step + 1 < MOTOR_STEP_COUNT) {
+        motor_test_enter_step(g_step + 1);
+    } else {
+        esc_write_all(ESC_MIN_US);
+        g_motor_test_done = true;
+        uart_print("MOTOR TEST done: all motors 1000 us\r\n");
+    }
+}
+
+/* ============================================================================
  * APPLICATION INITIALISATION
  * ========================================================================== */
 
@@ -111,16 +333,19 @@ static void app_init(void)
 {
     int ret;
 
-    /* GPIO and sensor SPI buses (SPI1 = IMU, SPI2 = barometer) */
+    /* ESC lines to a valid 1000 us pulse before anything slow happens */
+    esc_init();
+
+    /* GPIO + sensor SPI buses (SPI1 = IMU, SPI2 = barometer) + I2C bus 0 */
     ret = board_init();
     if (ret != 0) {
-        uart_print("ERROR: board init failed (code ");
+        uart_print("ERROR: board_init failed (code ");
         uart_print_int(ret);
         uart_print(")\r\n");
-        return;
     }
 
-    /* UART_0 is already running at 115200 from the bootloader */
+    /* UART_0 is already running at 115200 from the bootloader; hal_uart_init
+     * only applies the software config and must not re-programme the divisor. */
     hal_uart_config_t ucfg = {
         .baud_rate = 115200,
         .data_bits = 8,
@@ -129,7 +354,26 @@ static void app_init(void)
     };
     hal_uart_init(HAL_UART_0, &ucfg);
 
-    uart_print("\r\nLattice: BMP280 (SPI2/J4) + LSM6DSO (SPI1/J7)\r\n");
+    uart_print("\r\nLattice HAL bring-up " APP_VERSION "\r\n");
+    uart_print("BMP280 (SPI2) + LSM6DSO (SPI1) + 4x ESC (hal_pwm)\r\n");
+
+    /* PWM state was established before the UART could report, so print now. */
+    uart_print("PWM: ");
+    uart_print_u32(1000000U / PWM_PERIOD_US);
+    uart_print(" Hz, period=");
+    uart_print_u32(PWM_PERIOD_US);
+    uart_print(" us, idle=");
+    uart_print_u32(ESC_MIN_US);
+    uart_print(" us, max=");
+    uart_print_u32(ESC_MAX_US);
+    uart_print(" us -> ");
+    if (g_pwm_error == 0 && g_pwm_ready) {
+        uart_print("OK\r\n");
+    } else {
+        uart_print("FAILED (code ");
+        uart_print_int(g_pwm_error);
+        uart_print(")\r\n");
+    }
 
     ret = barometer_init();
     if (ret != 0) {
@@ -144,6 +388,8 @@ static void app_init(void)
     }
 
     imu_try_init();
+
+    motor_test_start();
 }
 
 /* ============================================================================
@@ -196,50 +442,18 @@ static void app_update(void)
             uart_print("\r\n");
         }
     }
-}
 
-
-/* ============================================================================
- * MATH TEST: is 64-bit division correct on this build?
- * The operands are volatile so the compiler can't work the answer out
- * at build time - the board itself has to do the division.
- * ========================================================================== */
-static void math_test_line(const char *name, uint32_t got, uint32_t want)
-{
-    uart_print(got == want ? "  PASS  " : "  FAIL  ");
-    uart_print(name);
-    uart_print("  got=");
-    uart_print_u32(got);
-    uart_print("  want=");
-    uart_print_u32(want);
-    uart_print("\r\n");
-}
-
-static void math_test(void)
-{
-    volatile uint32_t a32 = 4310000U, b32 = 1000U;
-    volatile uint64_t a64 = 4310000ULL, b64 = 1000ULL;
-    volatile uint64_t big = 10000000000ULL;            /* 1e10, needs 64 bits */
-    volatile int64_t  s_num = -(10LL << 16);           /* -10.0 in Q16.16 */
-    volatile int32_t  fa = 10 << 16, fb = 4 << 16;     /* 10.0 and 4.0    */
-
-    uart_print("\r\nMATH TEST\r\n");
-    math_test_line("u32 4310000/1000      ", a32 / b32, 4310U);
-    math_test_line("u64 4310000/1000      ", (uint32_t)(a64 / b64), 4310U);
-    math_test_line("u64 1e10/1000         ", (uint32_t)(big / b64), 10000000U);
-    math_test_line("u64 1e10%1000         ", (uint32_t)(big % b64), 0U);
-    math_test_line("s64 -10.0/4 (Q16,neg) ", (uint32_t)(-(int32_t)(s_num / 4)), 163840U);
-    /* exactly what fix16_div does: ((int64)a << 16) / b  -> 10/4 = 2.5 */
-    math_test_line("fix16_div 10.0/4.0    ",
-                   (uint32_t)((((int64_t)fa) << 16) / (int64_t)fb), 163840U);
-    /* soft-float (no FPU): also done by libgcc helpers */
-    {
-        volatile float fa = 10.0f, fb = 4.0f;
-        math_test_line("float 10*4            ", (uint32_t)(fa * fb), 40U);
-        math_test_line("float 10/4 x1000      ", (uint32_t)(fa / fb * 1000.0f), 2500U);
-        math_test_line("float 10-4.5 x10      ", (uint32_t)((fa - 4.5f) * 10.0f), 55U);
+    /* Report a PWM write failure once, when it first happens. */
+    if (g_pwm_error != 0 && g_pwm_ready) {
+        uart_print("ERROR: hal_pwm_write failed (code ");
+        uart_print_int(g_pwm_error);
+        uart_print(")\r\n");
+        g_pwm_ready = false;
     }
-    uart_print("END MATH TEST\r\n\r\n");
+
+    /* Motor test step machine + current outputs */
+    motor_test_update();
+    uart_print_motors();
 }
 
 /* ============================================================================
@@ -251,9 +465,6 @@ int main(void)
     bool led_on = false;
 
     app_init();
-    math_test();                                  /* MATH TEST */
-
-    uint32_t prev_us = hal_time_us();             /* TIMER TEST */
 
     while (1) {
         app_update();
@@ -266,22 +477,6 @@ int main(void)
         led_on = !led_on;
         hal_gpio_write(LED_PIN, led_on ? HAL_GPIO_LEVEL_HIGH : HAL_GPIO_LEVEL_LOW);
         hal_timer_delay_ms(LOOP_PERIOD_MS);
-
-        /* TIMER TEST (diagnostic): raw counter + time worked out two ways */
-        uint32_t raw    = Timer(TIMER_2).CurrentValue;
-        uint32_t now_us = hal_time_us();
-        uint32_t ms_a   = now_us / 1000U;              /* 32-bit divide        */
-        uint32_t ms_b   = (uint32_t)hal_time_ms();     /* 64-bit divide        */
-        uart_print("loop_us=");
-        uart_print_u32(now_us - prev_us);
-        uart_print("  us/1000=");
-        uart_print_u32(ms_a);
-        uart_print("  time_ms=");
-        uart_print_u32(ms_b);
-        uart_print("  raw=");
-        uart_print_u32(raw);
-        uart_print("\r\n");
-        prev_us = now_us;
     }
 
     return 0;
@@ -293,5 +488,5 @@ int main(void)
 
 void vApplicationMallocFailedHook(void) { for (;;); }
 void vApplicationIdleHook(void) { }
-void vApplicationStackOverflowHook(void *pxTask, char *pcTaskName) { (void)pxTask; (void)pcTaskName; for (;;); }
 void vApplicationTickHook(void) { }
+/* vApplicationStackOverflowHook is provided by platform/thejas32/board/board.c */

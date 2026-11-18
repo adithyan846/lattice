@@ -1,6 +1,17 @@
 #include "board.h"
 #include "hal_gpio.h"
+#include "hal_i2c.h"
 #include "hal_spi.h"
+
+#include "FreeRTOS.h"
+#include "task.h"
+
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName) {
+    (void)xTask;
+    (void)pcTaskName;
+    for (;;) {
+    }
+}
 
 /*
  * Both sensors run SPI mode 3, MSB first, 8-bit, hardware CS0 held with
@@ -16,10 +27,16 @@ static const hal_spi_config_t board_sensor_spi_cfg = {
     .word_size = 8,
 };
 
+/* I2C runs at 100 kHz (standard mode). */
+static const uint32_t board_i2c_freq_hz = 100000;
+
 int board_init(void) {
     int ret;
 
     ret = hal_gpio_init();
+    if (ret) return ret;
+
+    ret = hal_i2c_init(BOARD_I2C_IMU_BUS, board_i2c_freq_hz);
     if (ret) return ret;
 
     ret = hal_spi_init(BOARD_SPI_IMU_BUS, &board_sensor_spi_cfg);

@@ -23,10 +23,6 @@
 # ---------------------------------------------------------------------------
 WITH_FREERTOS ?= 0
 
-ifeq ($(WITH_FREERTOS),1)
-    CFLAGS += -DWITH_FREERTOS
-endif
-
 # ---------------------------------------------------------------------------
 # Board / toolchain selection
 # ---------------------------------------------------------------------------
@@ -105,7 +101,15 @@ LATTICE_SRCS := \
 	platform/thejas32/gpio.c \
 	platform/thejas32/timer.c \
 	platform/thejas32/uart.c \
+	platform/thejas32/pwm.c \
 	platform/thejas32/div64.c
+
+# Select I2C HAL based on build mode
+ifeq ($(WITH_FREERTOS),1)
+    LATTICE_SRCS += platform/thejas32/i2c_freertos.c
+else
+    LATTICE_SRCS += platform/thejas32/i2c.c
+endif
 
 # Select SPI HAL based on build mode
 ifeq ($(WITH_FREERTOS),1)
@@ -120,6 +124,7 @@ LATTICE_INCLUDES := \
 	-I$(ROOT)/devices/bmp280 \
 	-I$(ROOT)/devices/lsm6dso \
 	-I$(ROOT)/control \
+	-I$(ROOT)/devices/mpu6050 \
 	-I$(ROOT)/interfaces/barometer \
 	-I$(ROOT)/interfaces/imu \
 	-I$(ROOT)/hal/include \
@@ -169,6 +174,7 @@ C_SOURCES := \
   $(ROOT)/interfaces/imu/imu.c \
   $(ROOT)/devices/bmp280/bmp280.c \
   $(ROOT)/devices/lsm6dso/lsm6dso.c \
+  $(wildcard $(ROOT)/devices/mpu6050/*.c) \
   $(FREERTOS)/tasks.c \
   $(FREERTOS)/list.c \
   $(FREERTOS)/queue.c \
@@ -220,6 +226,9 @@ COMMON_FLAGS := \
 OPT ?= -Og -g
 
 CFLAGS      := $(COMMON_FLAGS) $(INCLUDES) $(OPT) -std=gnu11 -MMD -MP
+ifeq ($(WITH_FREERTOS),1)
+    CFLAGS += -DWITH_FREERTOS
+endif
 # The FreeRTOS port selects its chip-specific macros via the *assembler*
 # include path, so ASM gets INCLUDES too (harmless, and keeps it simple).
 ASMFLAGS    := $(COMMON_FLAGS) $(INCLUDES) $(OPT) -MMD -MP
