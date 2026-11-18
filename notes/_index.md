@@ -1,9 +1,10 @@
 # _index.md
 
 ---
-tags: [index, architecture, makefile]
+tags: [index, architecture, makefile, hal]
 status: active
 created: 2026-11-01
+updated: 2026-11-18
 ---
 
 # Lattice Flight Controller — Developer Knowledge Base
@@ -13,44 +14,48 @@ created: 2026-11-01
 
 ## Table of Contents
 
-- [[Developer Notes]]
+- [[Developer Notes]] — **current status, workflow, what works/broken**
+- [[01-hal-i2c-port|HAL I2C Port]] — register-level I2C driver
 - [[Architecture Details]]
 - [[Makefile Evolution]]
 - [[Flash Workflow]]
 - [[API Reference]]
 - [[LED Blinking]]
 - [[Makefile Audit + Proposed HAL-OS Architecture]]
-- [[Sensor Architecture]]
+- [[01-sensor-architecture|Sensor Architecture]]
+- [[debugging-report|SPI HAL Debugging Report]]
 
 ## Project Structure
 
 ```
 lattice/
-├── freertos-thejas32/          # Git submodule (platform + HAL + RTOS)
-├── interfaces/                 # Abstract APIs (stable, portable)
-├── devices/                    # Concrete drivers (implement interfaces)
-├── core/                       # Pure algorithms (host-testable)
-├── app/                        # Flight logic
-├── hal/                        # Wrappers (only when porting)
-├── config/                     # Build-time driver selection
-├── Makefile                    # Single root build script
-├── README.md
-├── CLAUDE.md
-└── _index.md
+├── freertos-thejas32/          # Git submodule (FreeRTOS + VEGA BSP)
+├── app/src/                    # Active app(s) — Makefile builds main.c
+├── hal/include/                # Portable HAL API (spi, i2c, gpio, uart, pwm, timer)
+├── platform/thejas32/          # HAL implementations + board/
+├── devices/                    # bmp280/, lsm6dso/, mpu6050/
+├── interfaces/                 # imu/, barometer/ — stable data APIs
+├── control/                    # fix16, PID, attitude, filter, mixer
+├── core/, utils/               # helpers
+├── tests/                      # archived working bench apps
+├── sim/                        # host 3D attitude viewer
+├── notes/                      # this vault
+├── Makefile                    # only maintained build
+└── README.md
 ```
 
 ## Quick Start
 
 1. **Initialize submodules**: `git submodule update --init --recursive`
-2. **Build demo**: `make -C freertos-thejas32 CROSS_COMPILE=riscv32-vega-elf RISCV_ARCH=rv32im_zicsr`
-3. **Flash to SRAM (dev)**: `/home/siesta/flasher/vega-flasher/vegaxmodem /dev/ttyUSB0 freertos-thejas32/build/RTOSDemo.elf`
-4. **Flash to SPI (prod)**: `/home/siesta/flasher/vega-flasher/flasher.bat freertos-thejas32/build/RTOSDemo.elf`
-5. **Monitor**: `picocom --baud 115200 --flow n --echo /dev/ttyUSB0`
+2. **Build**: `make` (bare-metal) or `make WITH_FREERTOS=1`
+3. **Flash**: `make flash`
+4. **Monitor**: `make monitor` (picocom @ 115200)
+5. **Size**: `make size`
 
 ## Navigation
 
 Use [[Double Bracket Links]] to navigate between notes. The Obsidian Graph View will show connections between:
 
-- [[Developer Notes]] → [[Architecture Details]] → [[Makefile Evolution]] → [[Flash Workflow]] → [[API Reference]] → [[LED Blinking]] → [[Makefile Audit + Proposed HAL-OS Architecture]] → [[Sensor Architecture]]
+- [[Developer Notes]] → [[01-hal-i2c-port|HAL I2C Port]] → [[Architecture Details]] → [[Makefile Evolution]] → [[Flash Workflow]] → [[API Reference]] → [[LED Blinking]] → [[Makefile Audit + Proposed HAL-OS Architecture]] → [[01-sensor-architecture|Sensor Architecture]]
 
 All notes link back to [[_index.md]].

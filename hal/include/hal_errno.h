@@ -18,3 +18,6 @@
 #ifndef ENOENT
 #define ENOENT 2
 #endif
+#ifndef ENXIO
+#define ENXIO 6
+#endif

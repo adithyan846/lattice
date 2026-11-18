@@ -2,9 +2,20 @@
 #define LATTICE_BMP280_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
-/* BMP280 register definitions */
+#include "hal_spi.h"
+
+/* ============================================================================
+ * BMP280 REGISTER MAP
+ *
+ * Taken from the bmp280 driver rewrite on main (0d926c2); the implementation
+ * below it is the feature-branch driver, which is the one that has run on
+ * hardware.
+ * ========================================================================== */
+
 #define BMP280_CHIP_ID              0x58
+
 #define BMP280_REG_ID               0xD0
 #define BMP280_REG_RESET            0xE0
 #define BMP280_RESET_VALUE          0xB6
@@ -15,12 +26,17 @@
 #define BMP280_REG_PRESS_MSB        0xF7
 #define BMP280_REG_TEMP_MSB         0xFA
 
-#define BMP280_STATUS_MEASURING     (1 << 3)
+#define BMP280_CALIB_LEN            24U
+
+#define BMP280_STATUS_MEASURING     (1U << 3)
 
 #define BMP280_SPI_READ             0x80
 #define BMP280_SPI_WRITE_MASK       0x7F
 
-/* Oversampling settings */
+/* ============================================================================
+ * OVERSAMPLING (osrs_t / osrs_p fields)
+ * ========================================================================== */
+
 #define BMP280_OSRS_NONE            0x00
 #define BMP280_OSRS_1X              0x01
 #define BMP280_OSRS_2X              0x02
@@ -28,106 +44,83 @@
 #define BMP280_OSRS_8X              0x04
 #define BMP280_OSRS_16X             0x05
 
-/* Filter coefficients */
+/* ============================================================================
+ * IIR FILTER (config register)
+ * ========================================================================== */
+
 #define BMP280_FILTER_OFF           0x00
 #define BMP280_FILTER_2             0x01
 #define BMP280_FILTER_4             0x02
 #define BMP280_FILTER_8             0x03
 #define BMP280_FILTER_16            0x04
 
-/* Power modes */
+/* ============================================================================
+ * POWER MODES (ctrl_meas register)
+ * ========================================================================== */
+
 #define BMP280_MODE_SLEEP           0x00
 #define BMP280_MODE_FORCED          0x01
 #define BMP280_MODE_NORMAL          0x03
 
-/* Standby times (ms) */
+/* ============================================================================
+ * STANDBY TIME (config register, t_sb field)
+ * ========================================================================== */
+
 #define BMP280_STANDBY_0_5          0x00
 #define BMP280_STANDBY_62_5         0x01
 #define BMP280_STANDBY_125          0x02
 #define BMP280_STANDBY_250          0x03
-#define BMP280_STANDBY_500          0x03
+#define BMP280_STANDBY_500          0x04
 #define BMP280_STANDBY_1000         0x05
 #define BMP280_STANDBY_2000         0x06
 #define BMP280_STANDBY_4000         0x07
 
-/* Timing */
-#define BMP280_RESET_DELAY_MS       10
-#define BMP280_MEASURE_DELAY_MS     10
-#define BMP280_POLL_TIMEOUT_MS      50
-#define BMP280_POLL_PERIOD_MS       2
+/* ============================================================================
+ * TIMING
+ *
+ * These are the values the feature driver was tuned with. A forced
+ * conversion at temp x2 / pressure x16 takes ~43 ms, so the poll timeout must
+ * stay above that; do not replace them with shorter values without a scope.
+ * ========================================================================== */
 
-/* Default configuration */
+#define BMP280_RESET_DELAY_MS       10
+#define BMP280_MEASURE_DELAY_MS     50
+#define BMP280_POLL_TIMEOUT_MS      100
+#define BMP280_POLL_PERIOD_MS       1
+
+/* ============================================================================
+ * DEFAULT CONFIGURATION
+ * ========================================================================== */
+
 #define BMP280_OSRS_T_DEFAULT       BMP280_OSRS_2X
 #define BMP280_OSRS_P_DEFAULT       BMP280_OSRS_16X
 #define BMP280_FILTER_DEFAULT       BMP280_FILTER_16
 #define BMP280_MODE_DEFAULT         BMP280_MODE_FORCED
 
-/* SPI Configuration */
-#define BMP280_SPI_READ             0x80
-#define BMP280_SPI_WRITE_MASK       0x7F
+/* ============================================================================
+ * ERROR CODES
+ *
+ * All BMP280 functions return 0 on success or one of these negative codes.
+ * HAL SPI errors are reported as BMP280_ERR_BUS.
+ * ========================================================================== */
 
-/* Calibration data structure */
-typedef struct {
-    uint16_t dig_t1;
-    int16_t  dig_t2;
-    int16_t  dig_t3;
+#define BMP280_OK                0
+#define BMP280_ERR_NOT_READY    -1   /* bmp280_update() before a good init   */
+#define BMP280_ERR_BUS          -2   /* SPI transaction failed / timed out   */
+#define BMP280_ERR_CHIP_ID      -3   /* register 0xD0 did not read 0x58      */
+#define BMP280_ERR_CALIB        -4   /* calibration block all 0x00 / 0xFF    */
+#define BMP280_ERR_TIMEOUT      -5   /* measurement never finished           */
+#define BMP280_ERR_DATA         -6   /* ADC values look like a dead bus      */
+#define BMP280_ERR_COMPENSATE   -7   /* compensation divide-by-zero          */
 
-    uint16_t dig_p1;
-    int16_t  dig_p2;
-    int16_t  dig_p3;
-    int16_t  dig_p4;
-    int16_t  dig_p5;
-    int16_t  dig_p6;
-    int16_t  dig_p7;
-    int16_t  dig_p8;
-    int16_t  dig_p9;
+/*
+ * The SPI bus must already be configured (mode 0 or 3, MSB first, <= 10 MHz)
+ * by the platform layer before calling bmp280_init().
+ */
+int bmp280_init(hal_spi_bus_t bus);
+int bmp280_update(void);
 
-    int32_t  t_fine;
-} bmp280_calib_t;
+/* Last chip ID byte read during bmp280_init(), for diagnostics. */
+uint8_t bmp280_last_chip_id(void);
 
-/* Sensor settings */
-typedef struct {
-    uint8_t osr_t;
-    uint8_t osr_p;
-    uint8_t filter;
-    uint8_t mode;
-    uint8_t standby;
-} bmp280_settings_t;
-
-/* Uncompensated data */
-typedef struct {
-    uint32_t pressure;
-    uint32_t temperature;
-} bmp280_uncomp_t;
-
-/* Compensated data */
-typedef struct {
-    float temperature;
-    float pressure;
-} bmp280_data_t;
-
-/* Device structure */
-typedef struct {
-    bmp280_calib_t calib;
-    bmp280_settings_t settings;
-    int32_t t_fine;
-    int32_t last_temp_centi;
-    uint32_t last_pressure_pa;
-    bool ready;
-} bmp280_dev_t;
-
-/* SPI configuration (set by platform before calling bmp280_init) */
-#define BMP280_SPI_BUS                HAL_SPI_BUS_2
-#define BMP280_TIMEOUT_MS             100
-
-/* Public API */
-int bmp280_begin(bmp280_dev_t *dev, uint8_t osr_t, uint8_t osr_p, uint8_t filter, uint8_t mode);
-int bmp280_read_calibration(bmp280_dev_t *dev);
-int bmp280_read_raw(bmp280_dev_t *dev, bmp280_uncomp_t *uncomp);
-int bmp280_compensate(bmp280_dev_t *dev, const bmp280_uncomp_t *uncomp, bmp280_data_t *data);
-int bmp280_measure(bmp280_dev_t *dev, bmp280_data_t *data);
-int bmp280_set_mode(bmp280_dev_t *dev, uint8_t mode);
-int bmp280_set_settings(bmp280_dev_t *dev, uint8_t osr_t, uint8_t osr_p, uint8_t filter);
-void bmp280_busy_wait(void);
-bmp280_dev_t *bmp280_get_device(void);
 #endif
