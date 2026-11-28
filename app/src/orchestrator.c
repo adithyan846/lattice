@@ -31,6 +31,7 @@
 #include "barometer.h"
 #include "bmp280.h"
 #include "esc.h"
+#include "ibus.h"
 #include "imu.h"
 
 #include "board.h"
@@ -102,6 +103,25 @@
 #define ORCH_YAW_RATE_LIMIT_DPS     F16(180.0)
 
 /* ============================================================================
+ * RC INPUT (FlySky iBUS receiver)
+ *
+ * Channels follow the conventional AETR layout.  Sticks map onto the existing
+ * attitude / throttle / arm hooks, so all the clamping and the "throttle must
+ * be zero to arm" rule still apply.  AUX1 above mid is the arm switch.
+ *
+ *   >>> CHECK STICK DIRECTIONS PROPS-OFF: flip the *_INVERT flags if an axis
+ *       drives the wrong way before trusting the mixer signs. <<<
+ * ========================================================================== */
+
+#define ORCH_RC_UART                HAL_UART_1  /* console stays on UART0      */
+#define ORCH_RC_DEADBAND_US         8U          /* ignore tiny stick jitter    */
+#define ORCH_RC_ARM_THRESHOLD_US    1500U       /* AUX1 above this = arm        */
+
+#define ORCH_RC_ROLL_INVERT         0
+#define ORCH_RC_PITCH_INVERT        1           /* stick fwd = nose down        */
+#define ORCH_RC_YAW_INVERT          0
+
+/* ============================================================================
  * DEVICE STATE
  * ========================================================================== */
 
@@ -111,6 +131,8 @@ typedef struct
     bool imu_ok;
     bool baro_ok;
     bool baro_valid;
+    bool rc_ok;          /* iBUS driver initialised on its UART   */
+    bool rc_link;        /* a valid frame seen within the timeout */
 
     orchestrator_state_t state;
 
@@ -795,6 +817,116 @@ static void esc_service(uint32_t now)
 }
 
 /* ============================================================================
+ * RC INPUT
+ * ========================================================================== */
+
+/* Centred channel (1000..2000 us) -> [-1, 1] in Q16.16, with a small
+ * dead-band around 1500 us so a trimmed-but-not-perfect stick reads as zero. */
+static fix16_t rc_norm_centered(uint16_t us)
+{
+    int32_t centered = (int32_t)us - (int32_t)IBUS_US_MID;
+
+    if (centered > -(int32_t)ORCH_RC_DEADBAND_US &&
+        centered <  (int32_t)ORCH_RC_DEADBAND_US)
+        return 0;
+
+    if (centered >  500) centered =  500;
+    if (centered < -500) centered = -500;
+
+    return (fix16_t)(((int64_t)centered << 16) / 500);
+}
+
+/* Throttle channel (1000..2000 us) -> [0, 1] in Q16.16. */
+static fix16_t rc_norm_throttle(uint16_t us)
+{
+    int32_t value = (int32_t)us - (int32_t)IBUS_US_MIN;
+
+    if (value < 0)    value = 0;
+    if (value > 1000) value = 1000;
+
+    return (fix16_t)(((int64_t)value << 16) / 1000);
+}
+
+static fix16_t rc_axis(uint16_t us, fix16_t limit, int invert)
+{
+    fix16_t norm = rc_norm_centered(us);
+
+    if (invert)
+        norm = fix16_sub(0, norm);
+
+    return fix16_mul(norm, limit);
+}
+
+static void rc_init(void)
+{
+    g_orch.rc_ok   = false;
+    g_orch.rc_link = false;
+
+    int ret = ibus_init(ORCH_RC_UART);
+
+    if (ret != IBUS_OK)
+    {
+        /* No RC on this build/board (e.g. UART1 unsupported): the orchestrator
+         * keeps running on its programmatic setpoint API, exactly as before. */
+        console_print("[ORCH] RC receiver not available (code ");
+        console_i32(ret);
+        console_print("), using API setpoints\r\n");
+        return;
+    }
+
+    g_orch.rc_ok = true;
+    console_print("[ORCH] RC receiver ready: FlySky iBUS on UART");
+    console_u32((uint32_t)ORCH_RC_UART);
+    console_print("\r\n");
+}
+
+static void rc_service(uint32_t now)
+{
+    if (!g_orch.rc_ok)
+        return;
+
+    (void)now;   /* ibus_update() timestamps frames from hal_time_ms() */
+
+    if (ibus_update() < 0)
+    {
+        /* Bus error: treat as a dropped link, fail safe below. */
+    }
+
+    uint32_t now_ms = (uint32_t)hal_time_ms();
+    bool link = ibus_link_ok(now_ms);
+
+    if (link)
+    {
+        fix16_t roll  = rc_axis(ibus_read_channel(IBUS_CH_ROLL),
+                                ORCH_SETPOINT_LIMIT_DEG, ORCH_RC_ROLL_INVERT);
+        fix16_t pitch = rc_axis(ibus_read_channel(IBUS_CH_PITCH),
+                                ORCH_SETPOINT_LIMIT_DEG, ORCH_RC_PITCH_INVERT);
+        fix16_t yaw   = rc_axis(ibus_read_channel(IBUS_CH_YAW),
+                                ORCH_YAW_RATE_LIMIT_DPS, ORCH_RC_YAW_INVERT);
+
+        /* Throttle first: orchestrator_request_arm() refuses arming unless the
+         * throttle is already zero, so the stick state drives the arm gate. */
+        orchestrator_set_throttle(rc_norm_throttle(
+                                      ibus_read_channel(IBUS_CH_THROTTLE)));
+        orchestrator_set_attitude_setpoint(roll, pitch, yaw);
+
+        bool arm = ibus_read_channel(IBUS_CH_AUX1) > ORCH_RC_ARM_THRESHOLD_US;
+        orchestrator_request_arm(arm);
+    }
+    else if (g_orch.rc_link)
+    {
+        /* Link just dropped: cut throttle and disarm.  The state machine takes
+         * ARMED -> DISARMED on the next tick from the cleared arm request. */
+        console_print("[ORCH] RC link lost, disarming\r\n");
+        orchestrator_set_throttle(0);
+        orchestrator_set_attitude_setpoint(0, 0, 0);
+        orchestrator_request_arm(false);
+    }
+
+    g_orch.rc_link = link;
+}
+
+/* ============================================================================
  * TELEMETRY
  * ========================================================================== */
 
@@ -810,6 +942,12 @@ static void telemetry_service(uint32_t now)
 
     console_print(" imu=");
     console_print(g_orch.imu_ok ? orchestrator_imu_name() : "none");
+
+    if (g_orch.rc_ok)
+    {
+        console_print(" rc=");
+        console_print(g_orch.rc_link ? "ok" : "lost");
+    }
 
     if (g_orch.state == ORCH_STATE_CALIBRATING)
     {
@@ -926,6 +1064,7 @@ int orchestrator_init(void)
 
     baro_try_init();
     imu_try_init();
+    rc_init();
 
     console_print("[ORCH] ready, motors disarmed at 1000 us\r\n");
     console_print("========================================\r\n");
@@ -938,6 +1077,10 @@ void orchestrator_tick(uint32_t now_us)
     bool new_sample = false;
 
     imu_service(now_us, &new_sample);
+
+    /* Refresh setpoints / throttle / arm from the RC link before the state
+     * machine and control cascade read them this tick. */
+    rc_service(now_us);
 
     if (g_orch.imu_ok)
     {
@@ -1001,6 +1144,7 @@ void orchestrator_get_status(orchestrator_status_t *status)
     status->armed = (g_orch.state == ORCH_STATE_ARMED);
     status->imu_ok = g_orch.imu_ok;
     status->baro_ok = g_orch.baro_ok;
+    status->rc_ok = g_orch.rc_link;
 
     status->roll_deg = g_orch.attitude.roll;
     status->pitch_deg = g_orch.attitude.pitch;

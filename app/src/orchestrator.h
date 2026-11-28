@@ -51,6 +51,7 @@ typedef struct
     bool armed;
     bool imu_ok;
     bool baro_ok;
+    bool rc_ok;          /* iBUS link up and inside its timeout */
 
     fix16_t roll_deg;
     fix16_t pitch_deg;
