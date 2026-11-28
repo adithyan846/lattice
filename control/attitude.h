@@ -19,7 +19,9 @@ typedef struct {
 
 void attitude_init(attitude_t *a, fix16_t alpha, fix16_t acc_cutoff_hz, fix16_t dt);
 
-/* gyro in deg/s, accelerometer in g, dt in seconds */
+/* gyro in deg/s, accelerometer in g, dt in seconds.
+ * Body frame is FRD: +x forward, +y right, +z down.  A level, stationary
+ * sensor therefore reads (0, 0, -1) g. */
 void attitude_update(attitude_t *a,
                      fix16_t gx, fix16_t gy,
                      fix16_t ax, fix16_t ay, fix16_t az,
