@@ -39,11 +39,8 @@ int main(void)
 
     if (ret != IBUS_OK)
     {
-        /* On the current THEJAS32 platform, hal_uart_init() only supports
-         * UART0, so UART1 returns an error here.  The receiver needs a
-         * non-blocking UART1 receive path added to platform/thejas32/uart.c. */
         printf("ibus_init(UART1) failed: %d\r\n", ret);
-        printf("(platform UART1 RX not implemented yet)\r\n");
+        printf("(check the UART index and receiver wiring)\r\n");
     }
     else
     {

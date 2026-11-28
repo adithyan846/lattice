@@ -86,10 +86,9 @@ typedef enum
  *
  * NOTE (platform): ibus_update() reads with a zero timeout and expects
  * hal_uart_read() to be NON-BLOCKING and to return the number of bytes read
- * (0 when the UART is idle).  The SITL HAL already behaves this way; the
- * THEJAS32 platform/thejas32/uart.c currently supports only UART0 blocking
- * reads and needs a non-blocking UART1 receive path before this runs on the
- * board.
+ * (0 when the UART is idle).  Both the SITL HAL and the THEJAS32 UART HAL
+ * (platform/thejas32/uart.c, UART0/1/2) implement this contract.  Wire the
+ * receiver's signal line to the chosen UART's RX header pin.
  */
 int ibus_init(hal_uart_t port);
 
