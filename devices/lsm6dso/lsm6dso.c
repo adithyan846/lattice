@@ -62,7 +62,12 @@
  * ========================================================================== */
 
 #define LSM6DSO_RESET_DELAY_MS      10
-#define LSM6DSO_SETTLE_DELAY_MS     50      /* digital filters settle */
+/* Gyro start-up: measured on hardware (tests/imu_gyro_diag.c, board still,
+ * 1.666 kHz, +/-2000 dps) the output rings after CTRL2_G is written -
+ * +/-28 dps alternating sign every sample, decaying over ~100 ms, still
+ * 3.4 dps at 100..200 ms, then ~1 dps noise.  At the old 50 ms that ringing
+ * reached the pre-flight check ("rotation seen") and the gyro calibration. */
+#define LSM6DSO_SETTLE_DELAY_MS     200     /* gyro turn-on + filters settle */
 
 /* ============================================================================
  * SENSOR CONFIGURATION
