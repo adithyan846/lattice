@@ -1,6 +1,6 @@
 /***********************************************************************************
  * FILE ID         : main.c
- * VERSION         : 2.0.0 (HW bring-up test)
+ * VERSION         : 2.1.0 (HW bring-up test)
  * PROJECT         : LATTICE - ARIES V3
  * DESCRIPTION     : Physical-hardware bring-up test for the modules ported from
  *                   the sitl branch onto main.
@@ -8,7 +8,8 @@
  *   This is NOT the flight orchestrator.  It is a standalone superloop test that
  *   exercises each new driver on real THEJAS32 hardware:
  *
- *     * esc        - four ESCs on PWM CH0..CH3 (1000 us disarmed at boot)
+ *     * esc        - four ESCs on PWM CH0..CH3 (1000 us disarmed at boot,
+ *                    refreshed at 50 Hz / 20 ms, NOT every control tick)
  *     * ibus       - FlySky iBUS RC receiver on UART1
  *     * imu        - auto-detect LSM6DSO (SPI1) / MPU6050 (I2C0), with calibration
  *     * attitude   - complementary filter (FRD body frame)
@@ -19,8 +20,12 @@
  *     * hal_timer  - loop pacing
  *
  *   Safety: motors are held at 1000 us (disarmed) until an explicit arm request
- *   through the iBUS AUX1 switch with throttle at minimum.  Link loss or throttle
- *   at minimum immediately disarms.
+ *   through the iBUS AUX1 switch with throttle at minimum.  The AUX1 switch must
+ *   be seen LOW at least once after boot before arming is allowed.  Link loss or
+ *   throttle at minimum immediately disarms.
+ *
+ *   NOTE: arming is deliberately NOT gated on a healthy IMU yet (left for a
+ *   later change).  IMU-fault failsafe is likewise not implemented here.
  *
  *   >>> PROPS OFF UNTIL STICK DIRECTIONS AND GAINS ARE VERIFIED <<<
  ***********************************************************************************/
@@ -42,7 +47,6 @@
 
 #include "attitude.h"
 #include "angle.h"
-#include "gyro_cal.h"
 #include "mixer.h"
 #include "pid.h"
 
@@ -52,14 +56,21 @@
  * CONFIGURATION
  * ========================================================================== */
 
-#define APP_VERSION            "2.0.0 (HW bring-up test)"
+#define APP_VERSION            "2.1.0 (HW bring-up test)"
 
 #define LED_PIN                BOARD_LED_RED_PIN
 #define LED_PERIOD_MS          500U
 
 #define CTRL_HZ                250U                 /* 4 ms control tick   */
 #define CTRL_PERIOD_US         (1000000U / CTRL_HZ)
-#define DT_FIX16               F16(0.004)           /* seconds, fix16      */
+
+/* ESCs expect a 20 ms / 50 Hz frame.  Only push a new frame this often; the
+ * PWMC HAL restarts the controller on every write, so writing every 4 ms tick
+ * would drive the ESCs at 250 Hz instead of the required 50 Hz. */
+#define ESC_WRITE_PERIOD_US    ESC_PWM_PERIOD_US    /* 20000 us            */
+
+#define DT_MIN_US              500U                 /* clamp measured dt   */
+#define DT_MAX_US              20000U
 
 /* iBUS wiring (FlySky AETR).  Channel indices are 0-based. */
 #define RC_CH_ROLL             IBUS_CH_ROLL         /* 0  CH1 aileron    */
@@ -96,7 +107,7 @@
 #define YAW_OUT_LIMIT          0.50
 
 #define MIXER_IDLE             0.05                 /* 1050 us at zero     */
-#define TELEMETRY_PERIOD_MS    200U
+#define TELEMETRY_PERIOD_MS    500U
 
 /* ============================================================================
  * FIX16 HELPERS (integer-only, no runtime float)
@@ -117,13 +128,18 @@ static fix16_t mg_to_fix16(int32_t mg)        /* milli-g -> g         */
     return (fix16_t)((int64_t)mg * 65536LL / 1000LL);
 }
 
+/* Microseconds -> seconds in fix16 (no float, avoids large intermediate). */
+static fix16_t us_to_dt_fix16(uint32_t us)
+{
+    return (fix16_t)(((int64_t)us * 65536LL) / 1000000LL);
+}
+
 /* Map an iBUS channel (1000..2000 us) to a signed fix16 in [-range, +range],
  * with a deadband around mid-stick. */
 static fix16_t rc_to_signed(uint16_t us, fix16_t range)
 {
     int32_t d = (int32_t)us - (int32_t)IBUS_US_MID;
-    if (d < -8) d = -8;   /* small deadband, in us */
-    if (d >  8) d =  8;   /* (kept narrow so test is responsive) */
+    if (d >= -8 && d <= 8) d = 0;   /* deadband around mid-stick, in us */
 
     /* (d / 500) * range */
     return fix16_mul(fix16_div(s32_to_fix16(d), s32_to_fix16(500)), range);
@@ -157,36 +173,35 @@ static void uart_print_u32(uint32_t v)
 
 static void uart_print_i32(int32_t v)
 {
-    if (v < 0) { uart_print("-"); v = -v; }
-    uart_print_u32((uint32_t)v);
+    uint32_t mag;
+    if (v < 0) { uart_print("-"); mag = (uint32_t)(-(int64_t)v); }
+    else         mag = (uint32_t)v;
+    uart_print_u32(mag);
 }
 
 static void uart_print_fix16(const char *label, fix16_t v)
 {
     int32_t whole = (int32_t)v >> 16;
-    int32_t frac  = (int32_t)((uint32_t)v & 0xFFFFu) * 1000 / 65536;
+    uint32_t frac = (uint32_t)(v & 0xFFFF) * 1000U / 65536U;
+    if (v < 0 && whole == 0) { uart_print("-"); }
     uart_print(label);
     uart_print_i32(whole);
     uart_print(".");
-    if (frac < 100) uart_print("0");
-    if (frac < 10)  uart_print("0");
-    uart_print_i32(frac);
-}
-
-static void uart_print_crlf(void)
-{
-    uart_print("\r\n");
+    if (frac < 100U) uart_print("0");
+    if (frac < 10U)  uart_print("0");
+    uart_print_u32(frac);
 }
 
 /* ============================================================================
  * STATE
  * ========================================================================== */
 
-static bool           g_armed       = false;
-static bool           g_imu_ok      = false;
-static bool           g_baro_ok     = false;
-static bool           g_rc_link_ok  = false;
-static imu_device_t   g_imu_device  = IMU_DEVICE_NONE;
+static bool           g_armed        = false;
+static bool           g_imu_ok       = false;
+static bool           g_baro_ok      = false;
+static bool           g_rc_link_ok   = false;
+static bool           g_arm_sw_low   = false;   /* AUX1 seen low since boot */
+static imu_device_t   g_imu_device   = IMU_DEVICE_NONE;
 
 static attitude_t     g_att;
 static angle_ctrl_t   g_angle_roll;
@@ -195,9 +210,6 @@ static pid_ctrl_t     g_pid_roll;
 static pid_ctrl_t     g_pid_pitch;
 static pid_ctrl_t     g_pid_yaw;
 static mixer_t        g_mixer;
-
-static gyro_cal_t     g_gyro_cal;
-static bool           g_gyro_cal_done = false;
 
 /* ============================================================================
  * INIT
@@ -222,60 +234,49 @@ static void print_imu_diagnostic(void)
     uart_print(")\r\n");
 }
 
+static void pid_params_default(pid_params_t *p, double kp, double ki, double kd,
+                               double i_limit, double out_limit)
+{
+    p->kp = F16(kp);
+    p->ki = F16(ki);
+    p->kd = F16(kd);
+    p->i_limit = F16(i_limit);
+    p->out_limit = F16(out_limit);
+    p->dterm_cutoff_hz = F16(40.0);
+}
+
 static void control_init(void)
 {
     /* Attitude complementary filter (FRD). */
-    attitude_init(&g_att, F16(0.98), F16(20.0), DT_FIX16);
+    attitude_init(&g_att, F16(0.98), F16(20.0), us_to_dt_fix16(CTRL_PERIOD_US));
 
     /* Outer angle loops: angle error -> rate setpoint. */
     angle_init(&g_angle_roll,  F16(ROLL_PITCH_KP),  F16(ROLL_PITCH_MAX_RATE));
     angle_init(&g_angle_pitch, F16(ROLL_PITCH_KP),  F16(ROLL_PITCH_MAX_RATE));
 
-    /* Rate PIDs: rate setpoint -> torque command. */
-    {
-        pid_params_t pr = {
-            .kp = F16(RATE_KP), .ki = F16(RATE_KI), .kd = F16(RATE_KD),
-            .i_limit = F16(RATE_I_LIMIT), .out_limit = F16(RATE_OUT_LIMIT),
-            .dterm_cutoff_hz = F16(40.0),
-        };
-        pid_init(&g_pid_roll,  &pr, DT_FIX16);
-        pid_init(&g_pid_pitch, &pr, DT_FIX16);
-    }
-    {
-        pid_params_t py = {
-            .kp = F16(YAW_KP), .ki = F16(YAW_KI), .kd = F16(YAW_KD),
-            .i_limit = F16(YAW_I_LIMIT), .out_limit = F16(YAW_OUT_LIMIT),
-            .dterm_cutoff_hz = F16(40.0),
-        };
-        pid_init(&g_pid_yaw, &py, DT_FIX16);
-    }
+    pid_params_t pr;
+    pid_params_default(&pr, RATE_KP, RATE_KI, RATE_KD, RATE_I_LIMIT, RATE_OUT_LIMIT);
+    pid_init(&g_pid_roll,  &pr, us_to_dt_fix16(CTRL_PERIOD_US));
+    pid_init(&g_pid_pitch, &pr, us_to_dt_fix16(CTRL_PERIOD_US));
+
+    pid_params_t py;
+    pid_params_default(&py, YAW_KP, YAW_KI, YAW_KD, YAW_I_LIMIT, YAW_OUT_LIMIT);
+    pid_init(&g_pid_yaw, &py, us_to_dt_fix16(CTRL_PERIOD_US));
 
     mixer_init_quadx(&g_mixer, F16(MIXER_IDLE));
-
-    gyro_cal_init(&g_gyro_cal, 500, F16(8.0));   /* reject if moved */
 }
 
 static void reset_rate_pids(void)
 {
-    pid_params_t zero = { 0 };
-    /* Re-initialise to clear integral terms.  Keep same params. */
-    {
-        pid_params_t pr = {
-            .kp = F16(RATE_KP), .ki = F16(RATE_KI), .kd = F16(RATE_KD),
-            .i_limit = F16(RATE_I_LIMIT), .out_limit = F16(RATE_OUT_LIMIT),
-            .dterm_cutoff_hz = F16(40.0),
-        };
-        pid_init(&g_pid_roll,  &pr, DT_FIX16);
-        pid_init(&g_pid_pitch, &pr, DT_FIX16);
-    }
-    {
-        pid_params_t py = {
-            .kp = F16(YAW_KP), .ki = F16(YAW_KI), .kd = F16(YAW_KD),
-            .i_limit = F16(YAW_I_LIMIT), .out_limit = F16(YAW_OUT_LIMIT),
-            .dterm_cutoff_hz = F16(40.0),
-        };
-        pid_init(&g_pid_yaw, &py, DT_FIX16);
-    }
+    /* Re-initialise to clear integral/derivative state, keeping the gains. */
+    pid_params_t pr;
+    pid_params_default(&pr, RATE_KP, RATE_KI, RATE_KD, RATE_I_LIMIT, RATE_OUT_LIMIT);
+    pid_init(&g_pid_roll,  &pr, us_to_dt_fix16(CTRL_PERIOD_US));
+    pid_init(&g_pid_pitch, &pr, us_to_dt_fix16(CTRL_PERIOD_US));
+
+    pid_params_t py;
+    pid_params_default(&py, YAW_KP, YAW_KI, YAW_KD, YAW_I_LIMIT, YAW_OUT_LIMIT);
+    pid_init(&g_pid_yaw, &py, us_to_dt_fix16(CTRL_PERIOD_US));
 }
 
 static int system_init(void)
@@ -357,6 +358,8 @@ static int system_init(void)
 
 /* ============================================================================
  * ARM / DISARM STATE MACHINE
+ *
+ * (IMU-gated arming is intentionally NOT implemented yet.)
  * ========================================================================== */
 
 static void update_arm_state(uint16_t throttle_us, uint16_t aux1_us, bool link_ok)
@@ -371,9 +374,15 @@ static void update_arm_state(uint16_t throttle_us, uint16_t aux1_us, bool link_o
         return;
     }
 
+    /* Latch "switch has been seen low" so a switch that powers up high cannot
+     * arm the copter until the pilot deliberately cycles it low first. */
+    if (aux1_us <= RC_ARM_AUX1_US)
+        g_arm_sw_low = true;
+
     if (!g_armed) {
-        /* Arm: AUX1 high AND throttle at minimum. */
-        if (aux1_us > RC_ARM_AUX1_US && throttle_us <= RC_ARM_THROTTLE_MAX_US) {
+        /* Arm: switch was seen low, now high, AND throttle at minimum. */
+        if (g_arm_sw_low && aux1_us > RC_ARM_AUX1_US &&
+            throttle_us <= RC_ARM_THROTTLE_MAX_US) {
             uart_print("ARMED\r\n");
             g_armed = true;
             reset_rate_pids();
@@ -395,22 +404,32 @@ static void update_arm_state(uint16_t throttle_us, uint16_t aux1_us, bool link_o
 
 static void control_tick(uint32_t now_ms)
 {
-    static fix16_t g_roll_sp  = 0;
-    static fix16_t g_pitch_sp = 0;
+    static fix16_t g_roll_sp     = 0;
+    static fix16_t g_pitch_sp    = 0;
     static fix16_t g_yaw_rate_sp = 0;
     static uint32_t g_last_telem = 0;
+    static uint32_t g_last_ctrl_us = 0;
+    static uint32_t g_next_esc_us  = 0;
+    static bool     g_esc_err_warned = false;
 
     int ret;
     imu_data_t imu;
     uint16_t ch[6];
     bool link_ok;
-    uint32_t now_us;
+
+    uint32_t now_us = hal_time_us();
+
+    /* Measured dt, clamped so a hiccup cannot blow up the filters. */
+    uint32_t dt_us = (uint32_t)(now_us - g_last_ctrl_us);
+    g_last_ctrl_us = now_us;
+    if (dt_us < DT_MIN_US) dt_us = DT_MIN_US;
+    if (dt_us > DT_MAX_US) dt_us = DT_MAX_US;
+    fix16_t dt = us_to_dt_fix16(dt_us);
 
     /* --- RC input -------------------------------------------------------- */
     ret = ibus_update();                 /* never blocks (zero timeout) */
-    if (ret < 0 && ret != IBUS_OK) {
+    if (ret < 0)
         uart_print("WARNING: ibus_update() error\r\n");
-    }
 
     link_ok = ibus_link_ok(now_ms);
     for (int i = 0; i < 6; i++)
@@ -441,12 +460,13 @@ static void control_tick(uint32_t now_ms)
         }
     }
 
-    attitude_update(&g_att, gx, gy, gz, ax, ay, az, DT_FIX16);
+    /* attitude_update takes roll/pitch gyro only (gz drives the yaw PID). */
+    attitude_update(&g_att, gx, gy, ax, ay, az, dt);
 
     /* --- Setpoints from sticks ------------------------------------------ */
-    g_roll_sp  = rc_to_signed(ch[RC_CH_ROLL],    F16(ROLL_PITCH_SP_DEG));
-    g_pitch_sp = rc_to_signed(ch[RC_CH_PITCH],   F16(ROLL_PITCH_SP_DEG));
-    g_yaw_rate_sp = rc_to_signed(ch[RC_CH_YAW],  F16(YAW_RATE_SP_DPS));
+    g_roll_sp     = rc_to_signed(ch[RC_CH_ROLL],  F16(ROLL_PITCH_SP_DEG));
+    g_pitch_sp    = rc_to_signed(ch[RC_CH_PITCH], F16(ROLL_PITCH_SP_DEG));
+    g_yaw_rate_sp = rc_to_signed(ch[RC_CH_YAW],   F16(YAW_RATE_SP_DPS));
 
     /* --- Cascade: angle -> rate ----------------------------------------- */
     fix16_t roll_rate_sp  = angle_update(&g_angle_roll,  g_roll_sp,  g_att.roll);
@@ -454,11 +474,11 @@ static void control_tick(uint32_t now_ms)
     fix16_t yaw_rate_sp   = g_yaw_rate_sp;   /* direct yaw-rate command */
 
     /* --- Rate PIDs: rate error -> torque command (-1..+1) -------------- */
-    fix16_t roll_cmd  = pid_update(&g_pid_roll,  roll_rate_sp,  gx, DT_FIX16);
-    fix16_t pitch_cmd = pid_update(&g_pid_pitch, pitch_rate_sp, gy, DT_FIX16);
-    fix16_t yaw_cmd   = pid_update(&g_pid_yaw,   yaw_rate_sp,   gz, DT_FIX16);
+    fix16_t roll_cmd  = pid_update(&g_pid_roll,  roll_rate_sp,  gx, dt);
+    fix16_t pitch_cmd = pid_update(&g_pid_pitch, pitch_rate_sp, gy, dt);
+    fix16_t yaw_cmd   = pid_update(&g_pid_yaw,   yaw_rate_sp,   gz, dt);
 
-    /* --- Mixer + ESC output -------------------------------------------- */
+    /* --- Mixer + ESC output (50 Hz, not every control tick) ------------- */
     fix16_t throttle = g_armed ? rc_to_throttle(throttle_us) : 0;
     fix16_t out[MIXER_MOTORS];
 
@@ -472,13 +492,18 @@ static void control_tick(uint32_t now_ms)
         motor_us[i] = (uint16_t)us;
     }
 
-    if (g_armed && g_rc_link_ok)
-        esc_write(motor_us);
-    else
-        esc_write_all(ESC_MIN_US);
+    if ((uint32_t)(now_us - g_next_esc_us) >= ESC_WRITE_PERIOD_US) {
+        g_next_esc_us = now_us;   /* one frame per 20 ms, no catch-up bursts */
+
+        int eret = (g_armed && g_rc_link_ok) ? esc_write(motor_us)
+                                             : esc_write_all(ESC_MIN_US);
+        if (eret != ESC_OK && !g_esc_err_warned) {
+            g_esc_err_warned = true;
+            uart_print("WARNING: ESC write failed\r\n");
+        }
+    }
 
     /* --- Telemetry ------------------------------------------------------- */
-    now_us = hal_time_us();
     if ((uint32_t)(now_us - g_last_telem) >= (uint32_t)TELEMETRY_PERIOD_MS * 1000U) {
         g_last_telem = now_us;
 
@@ -494,7 +519,13 @@ static void control_tick(uint32_t now_ms)
         uart_print_u32(ch[RC_CH_AUX1]);
         uart_print("] ");
 
-        uart_print("imu_dev=");
+        uart_print("att ");
+        uart_print_fix16("roll=", g_att.roll);
+        uart_print(" ");
+        uart_print_fix16("pitch=", g_att.pitch);
+        uart_print(" ");
+
+        uart_print("imu=");
         uart_print(imu_device_name());
         uart_print(" armed=");
         uart_print(g_armed ? "1" : "0");
@@ -503,16 +534,17 @@ static void control_tick(uint32_t now_ms)
         uart_print("\r\n");
 
         if (g_baro_ok) {
-            barometer_update();
-            barometer_data_t baro;
-            if (barometer_get_latest(&baro)) {
-                uart_print("baro temp=");
-                uart_print_i32(baro.temperature_centi_c);
-                uart_print(" cPa press=");
-                uart_print_u32(baro.pressure_pa);
-                uart_print(" Pa alt=");
-                uart_print_i32(baro.altitude_cm);
-                uart_print(" cm\r\n");
+            if (barometer_update() == 0) {
+                barometer_data_t baro;
+                if (barometer_get_latest(&baro)) {
+                    uart_print("baro temp=");
+                    uart_print_i32(baro.temperature_centi_c);
+                    uart_print(" cPa press=");
+                    uart_print_u32(baro.pressure_pa);
+                    uart_print(" Pa alt=");
+                    uart_print_i32(baro.altitude_cm);
+                    uart_print(" cm\r\n");
+                }
             }
         }
     }
@@ -540,7 +572,8 @@ int main(void)
         }
     }
 
-    uart_print("Entering control loop (4 ms tick).  Sticks: arm with AUX1 + throttle down.\r\n");
+    uart_print("Entering control loop (4 ms tick, 50 Hz ESC).  "
+               "Arm: cycle AUX1 low->high with throttle down.\r\n");
 
     last_led_ms = (uint32_t)hal_time_ms();
     next_tick_us = hal_time_us();
@@ -555,7 +588,7 @@ int main(void)
 
         next_tick_us += CTRL_PERIOD_US;
 
-        control_tick((uint32_t)(hal_time_ms()));
+        control_tick((uint32_t)hal_time_ms());
 
         /* --- Heartbeat LED --------------------------------------------- */
         uint32_t now_ms = (uint32_t)hal_time_ms();
@@ -570,3 +603,16 @@ int main(void)
 
     return 0;
 }
+
+/* ============================================================================
+ * FREERTOS HOOKS
+ *
+ * Required by FreeRTOSConfig.h (configUSE_IDLE_HOOK and
+ * configUSE_MALLOC_FAILED_HOOK are 1).  Without these the FreeRTOS build fails
+ * to link with undefined references.  vApplicationStackOverflowHook is provided
+ * by platform/thejas32/board/board.c.
+ * ========================================================================== */
+
+void vApplicationMallocFailedHook(void) { for (;;) { } }
+void vApplicationIdleHook(void) { }
+void vApplicationTickHook(void) { }

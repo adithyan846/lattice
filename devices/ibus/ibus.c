@@ -10,14 +10,17 @@
  *
  * Parser state machine (identical in spirit to IBusBM::loop):
  *
- *     GET_LENGTH  -> validate the 0x20 length byte, seed the checksum
- *     GET_DATA    -> collect command + 28 channel bytes, subtract from checksum
- *     GET_CHKSUML -> low  byte of the frame checksum
- *     GET_CHKSUMH -> high byte; if it matches, publish the 14 channels
- *     DISCARD     -> ignore the rest until the next inter-frame gap resyncs us
+ *     LENGTH  -> scan for the 0x20 length byte, seed the checksum
+ *     DATA    -> collect command + 28 channel bytes, subtract from checksum
+ *     CHKSUML -> low  byte of the frame checksum
+ *     CHKSUMH -> high byte; if it matches, publish the 14 channels
  *
- * A gap longer than IBUS_FRAME_GAP_MS between bytes forces the state back to
- * GET_LENGTH, which is how we lock onto the first byte of a frame.
+ * Resynchronisation is protocol based: a byte that is not the length byte is
+ * simply skipped while staying in LENGTH, and after a checksum the parser
+ * returns to LENGTH so the very next frame is decoded without waiting for a
+ * gap.  A silence longer than IBUS_RESYNC_GAP_MS (the link has stopped) clears
+ * a partial frame so a late stream re-locks from a clean state.  Every byte is
+ * timestamped as it is consumed, not once per ibus_update() call.
  ***********************************************************************************/
 
 #include "ibus.h"
@@ -37,7 +40,6 @@ typedef enum
     IBUS_STATE_DATA,
     IBUS_STATE_CHKSUML,
     IBUS_STATE_CHKSUMH,
-    IBUS_STATE_DISCARD,
 } ibus_state_t;
 
 typedef struct
@@ -70,7 +72,7 @@ int ibus_init(hal_uart_t port)
     memset(&g_ibus, 0, sizeof(g_ibus));
 
     g_ibus.port  = port;
-    g_ibus.state = IBUS_STATE_DISCARD;   /* wait for a gap before trusting a frame */
+    g_ibus.state = IBUS_STATE_LENGTH;    /* scan for the first length byte */
 
     const hal_uart_config_t cfg =
     {
@@ -115,11 +117,16 @@ static void ibus_commit_frame(uint32_t now_ms)
 }
 
 /* Feed one received byte through the state machine. */
-static void ibus_feed(uint8_t v, uint32_t now_ms)
+static void ibus_feed(uint8_t v)
 {
-    /* Any silence longer than one frame gap means the next byte starts a
-     * frame; snap back to the length state regardless of where we were. */
-    if ((uint32_t)(now_ms - g_ibus.last_byte_ms) >= IBUS_FRAME_GAP_MS)
+    /* Timestamp each byte as it is consumed so the gap check reflects the real
+     * byte spacing instead of one coarse value per ibus_update() call. */
+    uint32_t now_ms = (uint32_t)hal_time_ms();
+
+    /* A real silence means the link stopped or we lost sync; clear any partial
+     * frame and start scanning for the next length byte. */
+    if (g_ibus.last_byte_ms != 0U &&
+        (uint32_t)(now_ms - g_ibus.last_byte_ms) >= IBUS_RESYNC_GAP_MS)
         g_ibus.state = IBUS_STATE_LENGTH;
 
     g_ibus.last_byte_ms = now_ms;
@@ -127,16 +134,14 @@ static void ibus_feed(uint8_t v, uint32_t now_ms)
     switch (g_ibus.state)
     {
     case IBUS_STATE_LENGTH:
+        /* Stay here until the length byte appears; anything else is skipped.
+         * This re-locks the parser from any byte offset in the stream. */
         if (v == IBUS_FRAME_LEN)
         {
             g_ibus.index    = 0;
             g_ibus.expect   = IBUS_BUFFER_LEN;          /* 29 bytes to follow */
             g_ibus.checksum = (uint16_t)(0xFFFFU - v);  /* seed with length   */
             g_ibus.state    = IBUS_STATE_DATA;
-        }
-        else
-        {
-            g_ibus.state = IBUS_STATE_DISCARD;
         }
         break;
 
@@ -160,13 +165,14 @@ static void ibus_feed(uint8_t v, uint32_t now_ms)
         if (received == g_ibus.checksum)
             ibus_commit_frame(now_ms);
 
-        g_ibus.state = IBUS_STATE_DISCARD;  /* gap will resync the next frame */
+        /* Go straight back to scanning: the next length byte normally follows
+         * immediately, so no inter-frame gap is needed to stay in sync. */
+        g_ibus.state = IBUS_STATE_LENGTH;
         break;
     }
 
-    case IBUS_STATE_DISCARD:
     default:
-        /* Drop bytes until the inter-frame gap re-arms GET_LENGTH. */
+        g_ibus.state = IBUS_STATE_LENGTH;
         break;
     }
 }
@@ -180,7 +186,6 @@ int ibus_update(void)
     if (!g_ibus.ready)
         return IBUS_ERR_NOT_READY;
 
-    uint32_t now_ms        = (uint32_t)hal_time_ms();
     uint32_t frames_before = g_ibus.frame_count;
 
     for (uint32_t i = 0; i < IBUS_MAX_BYTES_PER_UPDATE; i++)
@@ -196,7 +201,7 @@ int ibus_update(void)
         if (n == 0)
             break;   /* nothing more buffered right now */
 
-        ibus_feed(byte, now_ms);
+        ibus_feed(byte);
     }
 
     return (int)(g_ibus.frame_count - frames_before);

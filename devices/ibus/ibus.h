@@ -26,9 +26,10 @@
  *     byte  2..29  : 14 channels x 2 bytes, each ~1000..2000 (us)
  *     byte 30..31  : checksum = 0xFFFF - sum(byte[0..29])
  *
- * The receiver streams one frame about every 7 ms.  A gap of more than
- * IBUS_FRAME_GAP_MS between bytes is treated as a frame boundary so the parser
- * can always resynchronise to the start of the next frame.
+ * The receiver streams one frame about every 7 ms.  The parser resynchronises
+ * from any byte offset by scanning for the length byte and validating the
+ * checksum; a silence longer than IBUS_RESYNC_GAP_MS (the link has stopped)
+ * clears a partial frame so a returning stream re-locks from a clean state.
  *
  *   >>> VERIFY STICK -> CHANNEL MAPPING AND DIRECTIONS WITH PROPS OFF <<<
  * ========================================================================== */
@@ -44,8 +45,10 @@
 #define IBUS_US_MID             1500U
 #define IBUS_US_MAX             2000U
 
-/* Inter-byte gap (ms) that forces a resync to the next frame start. */
-#define IBUS_FRAME_GAP_MS       3U
+/* Silence (ms) after which a partial frame is discarded and the parser
+ * restarts scanning.  Must be well above the ~7 ms inter-frame spacing so a
+ * healthy stream is never interrupted; this only fires when the link stalls. */
+#define IBUS_RESYNC_GAP_MS      100U
 
 /* Link is considered lost if no valid frame arrives within this window. */
 #define IBUS_LINK_TIMEOUT_MS    500U

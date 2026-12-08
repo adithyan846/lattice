@@ -122,6 +122,8 @@ LATTICE_INCLUDES := \
 	-I$(ROOT)/app/include \
 	-I$(ROOT)/core/include \
 	-I$(ROOT)/devices/bmp280 \
+	-I$(ROOT)/devices/esc \
+	-I$(ROOT)/devices/ibus \
 	-I$(ROOT)/devices/lsm6dso \
 	-I$(ROOT)/control \
 	-I$(ROOT)/devices/mpu6050 \
@@ -173,6 +175,8 @@ C_SOURCES := \
   $(ROOT)/interfaces/barometer/barometer.c \
   $(ROOT)/interfaces/imu/imu.c \
   $(ROOT)/devices/bmp280/bmp280.c \
+  $(ROOT)/devices/esc/esc.c \
+  $(ROOT)/devices/ibus/ibus.c \
   $(ROOT)/devices/lsm6dso/lsm6dso.c \
   $(wildcard $(ROOT)/devices/mpu6050/*.c) \
   $(FREERTOS)/tasks.c \

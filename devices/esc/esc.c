@@ -167,6 +167,9 @@ int esc_get_pulse_us(uint8_t motor, uint16_t *pulse_us)
     if (pulse_us == NULL || !esc_motor_valid(motor))
         return ESC_ERR_INVALID;
 
+    if (!esc_ready)
+        return ESC_ERR_NOT_READY;
+
     *pulse_us = esc_pulse_us[motor];
 
     return ESC_OK;
