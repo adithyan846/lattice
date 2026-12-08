@@ -2,6 +2,7 @@
 #include "hal_gpio.h"
 #include "hal_i2c.h"
 #include "hal_spi.h"
+#include "hal_uart.h"
 
 #define BOARD_LED_RED_PIN    ((hal_gpio_pin_t)24)
 #define BOARD_LED_GREEN_PIN  ((hal_gpio_pin_t)22)
@@ -15,6 +16,10 @@
 
 /* BMP280 on header J4: SPI2CLK / SPI2MOSI / SPI2MISO / SPI2CSN (CS0) */
 #define BOARD_SPI_BARO_BUS   HAL_SPI_BUS_2
+
+/* UART0 = USB console + GCS link, UART1 = FlySky iBUS receiver.
+ * u-blox SAM-M10Q GPS on UART2: GPS TX -> UART2 RX, GPS RX -> UART2 TX. */
+#define BOARD_GPS_UART       HAL_UART_2
 
 /*
  * Bring up board GPIO and the sensor SPI buses.

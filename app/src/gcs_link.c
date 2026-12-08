@@ -25,6 +25,7 @@
 #include "barometer.h"
 #include "ibus.h"
 #include "esc.h"
+#include "gps.h"
 #include "fix16.h"
 
 #define GCS_VERSION             "1"
@@ -35,6 +36,7 @@
 #define GCS_RC_PERIOD_MS        100U
 #define GCS_MOT_PERIOD_MS       200U
 #define GCS_BAR_PERIOD_MS       500U
+#define GCS_GPS_PERIOD_MS       500U
 
 #define GCS_MOTOR_MAX_US        1300U
 #define GCS_MOTOR_TIMEOUT_MS    2000U
@@ -57,7 +59,7 @@ static struct
     uint32_t rx_len;
     bool     rx_overflow;
 
-    uint32_t last_hb, last_att, last_rc, last_mot, last_bar;
+    uint32_t last_hb, last_att, last_rc, last_mot, last_bar, last_gps;
 
     bool     standalone;        /* flight control not running */
     bool     pc_connected;      /* HELLO received from the PC app */
@@ -388,6 +390,7 @@ static void standalone_poll(uint32_t now_ms, orchestrator_status_t *st)
 
     (void)imu_update();
     (void)ibus_update();
+    (void)gps_update();
     if ((uint32_t)(now_ms - g.last_baro_poll) >= 50U)
     {
         g.last_baro_poll = now_ms;
@@ -434,7 +437,26 @@ static void send_periodic(uint32_t now_ms)
         ln_field_s(&l, st.imu_ok ? st.imu_name : "none");
         ln_field_i(&l, st.baro_ok ? 1 : 0);
         ln_field_i(&l, ibus_link_ok(now_ms) ? 1 : 0);
+        ln_field_i(&l, gps_alive(now_ms) ? 1 : 0);
         ln_send(&l);
+    }
+
+    if (due(&g.last_gps, now_ms, GCS_GPS_PERIOD_MS))
+    {
+        gps_data_t p;
+        if (gps_get_latest(&p) && gps_alive(now_ms))
+        {
+            ln_begin(&l, "GPS");
+            ln_field_i(&l, (int32_t)p.fix);
+            ln_field_i(&l, p.fix_ok ? 1 : 0);
+            ln_field_i(&l, p.num_sv);
+            ln_field_i(&l, p.lat_e7);
+            ln_field_i(&l, p.lon_e7);
+            ln_field_i(&l, p.alt_msl_mm);
+            ln_field_i(&l, (int32_t)p.h_acc_mm);
+            ln_field_i(&l, p.ground_speed_mms);
+            ln_send(&l);
+        }
     }
 
     if (due(&g.last_att, now_ms, GCS_ATT_PERIOD_MS))

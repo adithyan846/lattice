@@ -179,6 +179,7 @@ class App:
         self.checks = {}
         for key, name in [("hb", "FC connected"), ("esc", "ESC outputs"), ("imu", "IMU"),
                           ("level", "IMU level/still"), ("baro", "Barometer"),
+                          ("gps", "GPS"),
                           ("rc", "Receiver link"), ("arm", "Arm switch OFF")]:
             row = ttk.Frame(chk)
             row.pack(fill="x", pady=1)
@@ -196,7 +197,10 @@ class App:
         for key, name in [("roll", "Roll (deg)"), ("pitch", "Pitch (deg)"),
                           ("gyro", "Gyro (dps)"), ("acc", "Accel (mg)"),
                           ("press", "Pressure (Pa)"), ("temp", "Temp (C)"),
-                          ("alt", "Baro alt (cm)")]:
+                          ("alt", "Baro alt (cm)"),
+                          ("gpsfix", "GPS fix / sats"), ("lat", "Latitude"),
+                          ("lon", "Longitude"), ("galt", "GPS alt (m)"),
+                          ("hacc", "GPS accuracy (m)"), ("gspd", "GPS speed (m/s)")]:
             row = ttk.Frame(sen)
             row.pack(fill="x")
             ttk.Label(row, text=name, width=14).pack(side="left")
@@ -399,6 +403,9 @@ class App:
                 self._set_check("imu", bool(imu), name if imu else "not found")
                 self._set_check("baro", bool(baro), "ok" if baro else "not found")
                 self._set_check("rc", bool(rc), "link ok" if rc else "no signal")
+                if len(f) > 6 and not int(f[6]):
+                    self._set_check("gps", False, "no data")
+                    self.sens["gpsfix"].config(text="no data")
             elif kind == "ATT":
                 v = [int(x) for x in f[1:9]]
                 self.roll, self.pitch = v[0] / 100.0, v[1] / 100.0
@@ -420,6 +427,24 @@ class App:
                 self.sens["press"].config(text=str(p))
                 self.sens["temp"].config(text=f"{t/100:.1f}")
                 self.sens["alt"].config(text=str(a))
+            elif kind == "GPS":
+                fix, fix_ok, sats = int(f[1]), int(f[2]), int(f[3])
+                lat, lon = int(f[4]) / 1e7, int(f[5]) / 1e7
+                alt, hacc, spd = int(f[6]) / 1000.0, int(f[7]) / 1000.0, int(f[8]) / 1000.0
+                names = {0: "no fix", 1: "DR", 2: "2D", 3: "3D", 4: "3D+DR", 5: "time"}
+                good = fix >= 3 and fix_ok
+                self._set_check("gps", good if fix >= 2 else None,
+                                f"{names.get(fix, '?')}, {sats} sats")
+                self.sens["gpsfix"].config(text=f"{names.get(fix, '?')} / {sats}")
+                if fix >= 2:
+                    self.sens["lat"].config(text=f"{lat:+.7f}")
+                    self.sens["lon"].config(text=f"{lon:+.7f}")
+                    self.sens["galt"].config(text=f"{alt:.1f}")
+                    self.sens["hacc"].config(text=f"{hacc:.1f}")
+                    self.sens["gspd"].config(text=f"{spd:.2f}")
+                else:
+                    for k in ("lat", "lon", "galt", "hacc", "gspd"):
+                        self.sens[k].config(text="-")
             elif kind == "RC":
                 link = int(f[1])
                 chans = [int(x) for x in f[2:8]]

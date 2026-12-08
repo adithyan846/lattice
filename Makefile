@@ -133,6 +133,8 @@ LATTICE_INCLUDES := \
 	-I$(ROOT)/devices/mpu6050 \
 	-I$(ROOT)/interfaces/barometer \
 	-I$(ROOT)/interfaces/imu \
+	-I$(ROOT)/interfaces/gps \
+	-I$(ROOT)/devices/m10q \
 	-I$(ROOT)/hal/include \
 	-I$(ROOT)/utils/include \
 	-I$(ROOT)/platform/thejas32 \
@@ -178,10 +180,12 @@ C_SOURCES := \
   $(BSP)/drivers/uart/uart.c \
   $(ROOT)/interfaces/barometer/barometer.c \
   $(ROOT)/interfaces/imu/imu.c \
+  $(ROOT)/interfaces/gps/gps.c \
   $(ROOT)/devices/bmp280/bmp280.c \
   $(ROOT)/devices/esc/esc.c \
   $(ROOT)/devices/ibus/ibus.c \
   $(ROOT)/devices/lsm6dso/lsm6dso.c \
+  $(ROOT)/devices/m10q/m10q.c \
   $(wildcard $(ROOT)/devices/mpu6050/*.c) \
   $(FREERTOS)/tasks.c \
   $(FREERTOS)/list.c \

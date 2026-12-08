@@ -24,6 +24,8 @@
 #include "bmp280.h"
 #include "ibus.h"
 #include "esc.h"
+#include "gps.h"
+#include "m10q.h"
 
 /* ============================================================================
  * SETTINGS
@@ -399,6 +401,80 @@ static preflight_status_t check_baro(void)
 }
 
 /* ============================================================================
+ * 3b. GPS  (information only: nothing in flight control uses it yet)
+ * ========================================================================== */
+
+#define PF_GPS_WAIT_MS              2000U
+
+static preflight_status_t check_gps(void)
+{
+    pr("\r\n[3b] GPS (u-blox SAM-M10Q on UART2)\r\n");
+
+    int ret = gps_init();
+    if (ret != 0)
+    {
+        pr("  init code ");
+        pr_i32(ret);
+        if (ret == M10Q_ERR_NO_ACK)
+        {
+            pr(" - the module sends NMEA at ");
+            pr_i32((int32_t)gps_baud());
+            pr(" baud but never answered our setup:\r\n"
+               "     the board UART2 TX -> GPS RX wire is missing or swapped\r\n");
+        }
+        else if (ret == M10Q_ERR_NAK)
+            pr(" - the module rejected the configuration\r\n");
+        else
+            pr(" - nothing at 38400/9600/115200/57600 baud: check GPS TX -> UART2 RX,\r\n"
+               "     GPS RX -> UART2 TX, power (VCC) and GND\r\n");
+        pr_result("GPS", PREFLIGHT_WARN, "not working (not needed to fly yet)");
+        return PREFLIGHT_WARN;
+    }
+
+    pr("  found at ");
+    pr_i32((int32_t)gps_baud());
+    pr(" baud, configured for UBX NAV-PVT at 5 Hz\r\n");
+
+    gps_data_t d;
+    bool have = false;
+    uint32_t start = now_ms();
+    while (!elapsed(start, PF_GPS_WAIT_MS))
+    {
+        (void)gps_update();
+        if (gps_get_latest(&d))
+            have = true;
+    }
+
+    if (!have)
+    {
+        pr_result("GPS", PREFLIGHT_WARN, "configured, but no position messages arrive");
+        return PREFLIGHT_WARN;
+    }
+
+    pr("  fix ");
+    pr(gps_fix_name(d.fix));
+    pr(", satellites ");
+    pr_i32(d.num_sv);
+    if (d.fix >= GPS_FIX_2D)
+    {
+        pr(", accuracy ");
+        pr_i32((int32_t)(d.h_acc_mm / 10U));
+        pr(" cm");
+    }
+    pr("\r\n");
+
+    if (d.fix < GPS_FIX_3D || !d.fix_ok)
+    {
+        pr_result("GPS", PREFLIGHT_WARN,
+                  "no 3D fix yet (needs open sky; first fix can take 30 s+)");
+        return PREFLIGHT_WARN;
+    }
+
+    pr_result("GPS", PREFLIGHT_PASS, "3D fix");
+    return PREFLIGHT_PASS;
+}
+
+/* ============================================================================
  * 4. RECEIVER
  * ========================================================================== */
 
@@ -738,6 +814,7 @@ void preflight_print_summary(const preflight_result_t *r)
     pr_result("ESC outputs", r->esc, "");
     pr_result("IMU        ", r->imu, "");
     pr_result("Barometer  ", r->baro, "");
+    pr_result("GPS        ", r->gps, "");
     pr_result("Receiver   ", r->rc, "");
     pr_result("Sticks     ", r->sticks, "");
     pr_result("Motor test ", r->motors, "");
@@ -767,6 +844,7 @@ void preflight_run(preflight_result_t *r)
 
     r->imu  = check_imu();
     r->baro = check_baro();
+    r->gps  = check_gps();
 
     bool rc_running = false;
     r->rc = check_rc(&rc_running);
