@@ -86,4 +86,7 @@ const char *orchestrator_state_name(void);
 const char *orchestrator_imu_name(void);
 bool orchestrator_is_armed(void);
 
+/* Periodic text status line on UART0 on/off (default on). */
+void orchestrator_set_text_status(bool on);
+
 #endif

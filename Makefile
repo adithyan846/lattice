@@ -92,6 +92,8 @@ CHIP_EXT    := $(FREERTOS)/portable/GCC/RISC-V/chip_specific_extensions/VEGA-THE
 LATTICE_SRCS := \
 	app/src/main.c \
 	app/src/orchestrator.c \
+	app/src/preflight.c \
+	app/src/gcs_link.c \
 	$(wildcard core/*.c) \
 	$(wildcard devices/*.c) \
 	$(wildcard interfaces/*.c) \

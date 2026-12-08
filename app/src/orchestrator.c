@@ -180,6 +180,16 @@ typedef struct
 
 static orchestrator_t g_orch;
 
+/* Periodic text status line on the console. The GCS link turns it off so its
+ * own machine-readable lines are not interleaved with it. Event messages
+ * ([ORCH] ...) are always printed. */
+static bool g_text_status = true;
+
+void orchestrator_set_text_status(bool on)
+{
+    g_text_status = on;
+}
+
 /* ============================================================================
  * CONSOLE HELPERS
  * ========================================================================== */
@@ -936,6 +946,9 @@ static void telemetry_service(uint32_t now)
         return;
 
     g_orch.last_telemetry_us = now;
+
+    if (!g_text_status)
+        return;
 
     console_print("state=");
     console_print(orchestrator_state_name());
