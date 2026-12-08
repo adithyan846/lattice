@@ -69,13 +69,15 @@ typedef struct
 /* Snapshot for telemetry, logging and SITL.  Safe to call from the loop. */
 void orchestrator_get_status(orchestrator_status_t *status);
 
-/* Command inputs.  The app has no RC input yet; these are the hook for it.
+/* Command inputs.  The iBUS receiver drives these every tick when its link is
+ * up (orchestrator.c, rc_service); SITL and tests call them directly.
  * Call them from the control loop/task context, not from an ISR. */
 void orchestrator_set_attitude_setpoint(fix16_t roll_deg,
                                         fix16_t pitch_deg,
                                         fix16_t yaw_rate_dps);
 void orchestrator_set_throttle(fix16_t throttle);   /* 0..1 */
-/* Arming is refused unless throttle is zero.  Leaving ARMED for any reason
+/* Arming is accepted only from DISARMED with throttle at zero; while ARMED a
+ * repeated arm request just keeps it armed.  Leaving ARMED for any reason
  * (disarm, IMU fault, ESC fault) cancels the request, so recovery from
  * FAILSAFE never re-arms on its own. */
 void orchestrator_request_arm(bool arm);

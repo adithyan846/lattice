@@ -25,6 +25,7 @@
 #include "barometer.h"
 #include "ibus.h"
 #include "esc.h"
+#include "fix16.h"
 
 #define GCS_VERSION             "1"
 #define GCS_UART                HAL_UART_0
@@ -57,6 +58,10 @@ static struct
     bool     rx_overflow;
 
     uint32_t last_hb, last_att, last_rc, last_mot, last_bar;
+
+    bool     standalone;        /* flight control not running */
+    bool     pc_connected;      /* HELLO received from the PC app */
+    uint32_t last_baro_poll;
 
     int8_t   test_motor;        /* -1 = none, else 0..3 */
     uint16_t test_us;
@@ -176,7 +181,7 @@ static bool rc_arm_switch_on(void)
 static const char *motor_block_reason(void)
 {
     orchestrator_state_t s = orchestrator_state();
-    if (s != ORCH_STATE_DISARMED && s != ORCH_STATE_BOOT)
+    if (!g.standalone && s != ORCH_STATE_DISARMED && s != ORCH_STATE_BOOT)
         return "not disarmed";
     if (rc_arm_switch_on())
         return "arm switch on";
@@ -272,6 +277,7 @@ static void handle_line(char *line)
     if (!strcmp(cmd, "HELLO"))
     {
         orchestrator_set_text_status(false);
+        g.pc_connected = true;
         send_ack("HELLO");
     }
     else if (!strcmp(cmd, "PING"))
@@ -374,16 +380,50 @@ static int32_t fix_to_centi(fix16_t v)
     return (int32_t)(((int64_t)v * 100) >> 16);
 }
 
+/* Standalone mode: poll the sensors ourselves and estimate tilt from
+ * gravity only (no gyro fusion - enough to see the board move). */
+static void standalone_poll(uint32_t now_ms, orchestrator_status_t *st)
+{
+    imu_data_t d;
+
+    (void)imu_update();
+    (void)ibus_update();
+    if ((uint32_t)(now_ms - g.last_baro_poll) >= 50U)
+    {
+        g.last_baro_poll = now_ms;
+        (void)barometer_update();
+    }
+
+    st->imu_ok = imu_get_latest(&d) && d.valid;
+    st->imu_name = imu_device_name();
+    st->roll_deg = 0;
+    st->pitch_deg = 0;
+    if (st->imu_ok)
+    {
+        fix16_t ax = (fix16_t)(((int64_t)d.accel_mg[0] << 16) / 1000);
+        fix16_t ay = (fix16_t)(((int64_t)d.accel_mg[1] << 16) / 1000);
+        fix16_t az = (fix16_t)(((int64_t)d.accel_mg[2] << 16) / 1000);
+        fix16_t yz = fix16_sqrt(fix16_add(fix16_mul(ay, ay), fix16_mul(az, az)));
+        /* same formulas as control/attitude.c (FRD, z down) */
+        st->roll_deg  = fix16_atan2(fix16_sub(0, ay), fix16_sub(0, az));
+        st->pitch_deg = fix16_atan2(ax, yz);
+    }
+    barometer_data_t b;
+    st->baro_ok = barometer_get_latest(&b) && b.valid;
+}
+
 static void send_periodic(uint32_t now_ms)
 {
     line_t l;
     orchestrator_status_t st;
     orchestrator_get_status(&st);
+    if (g.standalone)
+        standalone_poll(now_ms, &st);
 
     if (due(&g.last_hb, now_ms, GCS_HB_PERIOD_MS))
     {
         ln_begin(&l, "HB");
-        ln_field_s(&l, orchestrator_state_name());
+        ln_field_s(&l, g.standalone ? "NOT_SAFE" : orchestrator_state_name());
         ln_field_i(&l, (int32_t)(now_ms / 1000U));
         ln_field_s(&l, GCS_VERSION);
         ln_send(&l);
@@ -456,6 +496,16 @@ void gcs_link_init(void)
     memset(&g, 0, sizeof(g));
     g.test_motor = -1;
     g.test_us = 1000U;
+}
+
+bool gcs_link_pc_connected(void)
+{
+    return g.pc_connected;
+}
+
+void gcs_link_set_standalone(bool on)
+{
+    g.standalone = on;
 }
 
 void gcs_link_service(void)

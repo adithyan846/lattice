@@ -21,6 +21,7 @@
 #include "hal_timer.h"
 #include "imu.h"
 #include "barometer.h"
+#include "bmp280.h"
 #include "ibus.h"
 #include "esc.h"
 
@@ -305,12 +306,38 @@ static preflight_status_t check_baro(void)
 {
     pr("\r\n[3/5] Barometer\r\n");
 
-    if (barometer_init() != 0)
+    int ret = barometer_init();
+    if (ret != 0)
     {
+        /* One retry: the sensor may still be powering up. */
+        wait_ms(20, false);
+        ret = barometer_init();
+    }
+    uint8_t id = bmp280_last_chip_id();
+    if (ret != 0)
+    {
+        pr("  init code ");
+        pr_i32(ret);
+        pr(", chip ID read 0x");
+        pr_hex8(id);
+        if (id == 0x00 || id == 0xFF)
+            pr(" -> nothing answering on SPI2 (J4): check MISO, MOSI, SCK,\r\n"
+               "     CS on SPI2CSN, 3.3 V and GND; CSB must not be tied high\r\n"
+               "     and SDO must not float\r\n");
+        else if (ret == BMP280_ERR_CHIP_ID)
+            pr(" -> a chip answers but it is not a BMP280/BME280\r\n");
+        else
+            pr(" -> chip found, but reset / calibration / setup failed\r\n");
         pr_result("Barometer", PREFLIGHT_FAIL,
-                  "BMP280 not found (no altitude hold; manual flight still possible)");
+                  "BMP280 not working (no altitude hold; manual flight still possible)");
         return PREFLIGHT_FAIL;
     }
+
+    pr("  found ");
+    pr(bmp280_is_bme280() ? "BME280" : "BMP280");
+    pr(", chip ID 0x");
+    pr_hex8(id);
+    pr("\r\n");
 
     uint32_t samples = 0;
     int32_t min_alt = 0, max_alt = 0;

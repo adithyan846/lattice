@@ -26,9 +26,9 @@
  *     byte  2..29  : 14 channels x 2 bytes, each ~1000..2000 (us)
  *     byte 30..31  : checksum = 0xFFFF - sum(byte[0..29])
  *
- * The receiver streams one frame about every 7 ms.  A gap of more than
- * IBUS_FRAME_GAP_MS between bytes is treated as a frame boundary so the parser
- * can always resynchronise to the start of the next frame.
+ * The receiver streams one frame about every 7 ms.  The parser syncs on the
+ * 0x20 0x40 header and the checksum, so it does not depend on the gap
+ * between frames (bytes may arrive in bursts from a UART buffer).
  *
  *   >>> VERIFY STICK -> CHANNEL MAPPING AND DIRECTIONS WITH PROPS OFF <<<
  * ========================================================================== */
@@ -44,8 +44,6 @@
 #define IBUS_US_MID             1500U
 #define IBUS_US_MAX             2000U
 
-/* Inter-byte gap (ms) that forces a resync to the next frame start. */
-#define IBUS_FRAME_GAP_MS       3U
 
 /* Link is considered lost if no valid frame arrives within this window. */
 #define IBUS_LINK_TIMEOUT_MS    500U
@@ -112,5 +110,9 @@ bool ibus_link_ok(uint32_t now_ms);
 /* Timestamp (ms) of the last valid frame, and total valid frame count. */
 uint32_t ibus_last_frame_ms(void);
 uint32_t ibus_frame_count(void);
+
+/* 32-byte windows that looked like a frame but failed the checksum.  Many of
+ * these with no good frames = wrong baud rate or a noisy / inverted signal. */
+uint32_t ibus_bad_checksum_count(void);
 
 #endif /* LATTICE_IBUS_H */

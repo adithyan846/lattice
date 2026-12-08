@@ -241,7 +241,9 @@ endif
 # include path, so ASM gets INCLUDES too (harmless, and keeps it simple).
 ASMFLAGS    := $(COMMON_FLAGS) $(INCLUDES) $(OPT) -MMD -MP
 
-LDSCRIPT := $(DEMO)/riscv-thejas32.ld
+# Project copy of the demo script, linked at 0x202000 where the ARIES v3
+# bootloader really places the image (see the header of the .ld file).
+LDSCRIPT := $(ROOT)/platform/thejas32/thejas32.ld
 
 LDFLAGS := \
   $(ARCH) $(ABI) $(CMODEL) \

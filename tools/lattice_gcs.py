@@ -387,7 +387,11 @@ class App:
         try:
             if kind == "HB":
                 self.last_hb = time.time()
-                self.state_lbl.config(text=f"state: {f[1]}")
+                if f[1] == "NOT_SAFE":
+                    self.state_lbl.config(text="state: NOT SAFE - pre-flight check failed",
+                                          foreground=RED)
+                else:
+                    self.state_lbl.config(text=f"state: {f[1]}", foreground="black")
                 self.uptime_lbl.config(text=f"uptime: {f[2]} s")
             elif kind == "SYS":
                 esc, imu, name, baro, rc = int(f[1]), int(f[2]), f[3], int(f[4]), int(f[5])

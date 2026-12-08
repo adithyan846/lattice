@@ -116,6 +116,7 @@
 #define ORCH_RC_UART                HAL_UART_1  /* console stays on UART0      */
 #define ORCH_RC_DEADBAND_US         8U          /* ignore tiny stick jitter    */
 #define ORCH_RC_ARM_THRESHOLD_US    1500U       /* AUX1 above this = arm        */
+#define ORCH_RC_THROTTLE_LOW_US     1030U       /* at or below = zero throttle  */
 
 #define ORCH_RC_ROLL_INVERT         0
 #define ORCH_RC_PITCH_INVERT        1           /* stick fwd = nose down        */
@@ -154,6 +155,8 @@ typedef struct
     fix16_t setpoint_yaw_dps;
     fix16_t throttle;
     bool arm_request;
+    bool arm_refused_reported;  /* "arm refused" printed once per attempt */
+    bool rc_arm_switch_prev;    /* AUX1 last tick, to arm on OFF -> ON only */
 
     /* Sensors */
     imu_data_t imu;
@@ -392,16 +395,49 @@ static void set_state(orchestrator_state_t state)
     }
 }
 
+static void arm_refused(const char *why)
+{
+    g_orch.arm_request = false;
+    if (g_orch.arm_refused_reported)
+        return;                         /* once per attempt, not every tick */
+    g_orch.arm_refused_reported = true;
+    console_print("[ORCH] arm refused: ");
+    console_print(why);
+    console_print("\r\n");
+}
+
 void orchestrator_request_arm(bool arm)
 {
-    if (arm && g_orch.throttle > 0)
+    if (!arm)
     {
-        console_print("[ORCH] arm refused: throttle must be zero\r\n");
         g_orch.arm_request = false;
+        g_orch.arm_refused_reported = false;
         return;
     }
 
-    g_orch.arm_request = arm;
+    /* Already armed: keep it.  The throttle-zero rule is for ARMING only;
+     * checking it here used to disarm the drone the moment throttle rose. */
+    if (g_orch.state == ORCH_STATE_ARMED)
+    {
+        g_orch.arm_request = true;
+        return;
+    }
+
+    /* Only from DISARMED: a request made during calibration (or failsafe)
+     * must not be remembered and fire later on its own. */
+    if (g_orch.state != ORCH_STATE_DISARMED)
+    {
+        arm_refused("not ready (calibrating or failsafe)");
+        return;
+    }
+
+    if (g_orch.throttle > 0)
+    {
+        arm_refused("throttle must be zero");
+        return;
+    }
+
+    g_orch.arm_request = true;
 }
 
 void orchestrator_set_attitude_setpoint(fix16_t roll_deg,
@@ -846,15 +882,18 @@ static fix16_t rc_norm_centered(uint16_t us)
     return (fix16_t)(((int64_t)centered << 16) / 500);
 }
 
-/* Throttle channel (1000..2000 us) -> [0, 1] in Q16.16. */
+/* Throttle channel -> [0, 1] in Q16.16.  The bottom ORCH_RC_THROTTLE_LOW_US
+ * reads as exactly zero: many transmitters rest at 1005..1020 us, and any
+ * non-zero value blocks arming. */
 static fix16_t rc_norm_throttle(uint16_t us)
 {
-    int32_t value = (int32_t)us - (int32_t)IBUS_US_MIN;
+    const int32_t span = (int32_t)IBUS_US_MAX - (int32_t)ORCH_RC_THROTTLE_LOW_US;
+    int32_t value = (int32_t)us - (int32_t)ORCH_RC_THROTTLE_LOW_US;
 
     if (value < 0)    value = 0;
-    if (value > 1000) value = 1000;
+    if (value > span) value = span;
 
-    return (fix16_t)(((int64_t)value << 16) / 1000);
+    return (fix16_t)(((int64_t)value << 16) / span);
 }
 
 static fix16_t rc_axis(uint16_t us, fix16_t limit, int invert)
@@ -920,8 +959,18 @@ static void rc_service(uint32_t now)
                                       ibus_read_channel(IBUS_CH_THROTTLE)));
         orchestrator_set_attitude_setpoint(roll, pitch, yaw);
 
-        bool arm = ibus_read_channel(IBUS_CH_AUX1) > ORCH_RC_ARM_THRESHOLD_US;
-        orchestrator_request_arm(arm);
+        /* Arm only on an OFF -> ON flip of the switch.  A switch that is
+         * already ON (left on, refused because throttle was up, or ON when
+         * the link came back) must be flipped off and on again: the drone
+         * never arms by itself when the throttle happens to reach zero. */
+        bool sw = ibus_read_channel(IBUS_CH_AUX1) > ORCH_RC_ARM_THRESHOLD_US;
+
+        if (!sw)
+            orchestrator_request_arm(false);
+        else if (!g_orch.rc_arm_switch_prev || g_orch.state == ORCH_STATE_ARMED)
+            orchestrator_request_arm(true);
+
+        g_orch.rc_arm_switch_prev = sw;
     }
     else if (g_orch.rc_link)
     {
@@ -932,6 +981,9 @@ static void rc_service(uint32_t now)
         orchestrator_set_attitude_setpoint(0, 0, 0);
         orchestrator_request_arm(false);
     }
+
+    if (!link)
+        g_orch.rc_arm_switch_prev = true;   /* re-arm needs a fresh flip */
 
     g_orch.rc_link = link;
 }

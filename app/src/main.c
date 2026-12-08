@@ -18,8 +18,9 @@
  *      see gcs_link.h and tools/lattice_gcs.py) and the heartbeat LED
  *
  * If the self test FAILs on something the drone cannot fly without, flight
- * control is never started: motors stay at 1000 us, the red LED blinks fast
- * and the summary is printed again every 5 s.
+ * control is never started: motors stay at 1000 us, the red LED blinks fast,
+ * the summary is printed again every 5 s, and the PC link keeps sending live
+ * sensor data (state "NOT_SAFE") so the fault can be found in Lattice GCS.
  *
  *   >>> PROPS OFF UNTIL CONTROL SIGNS AND GAINS ARE VERIFIED <<<
  ***********************************************************************************/
@@ -38,14 +39,22 @@
 #define APP_LED_FAULT_MS        100U    /* fast blink = not safe to fly */
 #define APP_FAULT_REPEAT_MS     5000U
 
+/* Not safe to fly: flight control is never started and motors stay at
+ * 1000 us, but the PC link keeps running (standalone) so Lattice GCS still
+ * shows live sensor data for finding the fault. */
 static void fault_loop(const preflight_result_t *result)
 {
+    gcs_link_init();
+    gcs_link_set_standalone(true);
+
     bool led_on = false;
     uint32_t last_led_ms = (uint32_t)hal_time_ms();
     uint32_t last_print_ms = last_led_ms;
 
     for (;;)
     {
+        gcs_link_service();
+
         uint32_t now_ms = (uint32_t)hal_time_ms();
 
         if ((uint32_t)(now_ms - last_led_ms) >= APP_LED_FAULT_MS)
@@ -55,7 +64,11 @@ static void fault_loop(const preflight_result_t *result)
             hal_gpio_write(BOARD_LED_RED_PIN,
                            led_on ? HAL_GPIO_LEVEL_HIGH : HAL_GPIO_LEVEL_LOW);
         }
-        if ((uint32_t)(now_ms - last_print_ms) >= APP_FAULT_REPEAT_MS)
+        /* Repeat the text summary for a plain serial terminal only: once the
+         * GCS app has said HELLO, free text would cut its lines in half (it
+         * shows the state as NOT_SAFE instead). */
+        if (!gcs_link_pc_connected() &&
+            (uint32_t)(now_ms - last_print_ms) >= APP_FAULT_REPEAT_MS)
         {
             last_print_ms = now_ms;
             preflight_print_summary(result);

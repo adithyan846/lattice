@@ -3,51 +3,66 @@
  * PROJECT         : LATTICE - ARIES V3
  * DESCRIPTION     : THEJAS32 UART HAL (UART0 / UART1 / UART2)
  *
- * Wraps the VEGA BSP 16550-style UART driver (bsp/drivers/uart/uart.c) so the
- * portable hal_uart API can drive any of the three controllers.
+ * Drives the three 16550-style UART controllers directly through the VEGA BSP
+ * register map (bsp/include/uart.h: UartReg(i) at UART_BASE + 0x100*i).
  *
- *   UART0 : console / printf.  Already brought up at 115200 8N1 by the
- *           bootloader, so init() leaves it alone and write() keeps using the
- *           debug_uart path to preserve exact console behaviour.
- *   UART1 : free header UART (used by the FlySky iBUS receiver, devices/ibus).
+ *   UART0 : console + Lattice GCS link.  Already running at 115200 8N1 from
+ *           the bootloader, so init() does not reprogram it.
+ *   UART1 : FlySky iBUS receiver (devices/ibus).
  *   UART2 : free header UART.
  *
- * Registers (bsp/include/uart.h): UartReg(i) lives at UART_BASE + 0x100*i.
- * Line Status Register bits used here:
- *     0x01  RX data ready
- *     0x20  TX holding register empty
+ * BAUD RATE
+ *   The UART clock is the 100 MHz system clock, so the divisor for 115200 is
+ *   100e6 / (16 * 115200) = 54 - the same formula the ARIES Arduino core uses
+ *   (HardwareSerial::begin, F_CPU = 100 MHz).  The BSP's uart_init() writes a
+ *   fixed divisor of 14, which is only right for an old 25 MHz FPGA build: on
+ *   ARIES v3 it runs the port at ~446 kbaud, so every receiver byte arrives as
+ *   garbage.  That is why uart_init() is no longer used here.
  *
- * READ SEMANTICS (this is the important part for byte-stream parsers):
+ * RECEIVE BUFFERING
+ *   The controller keeps only ONE received byte (FCR = 0, as the BSP and the
+ *   Arduino core leave it).  At 115200 baud the next byte lands 87 us later and
+ *   overwrites it, so anything that blocks for longer than that - a console
+ *   line, a barometer conversion, an I2C read - used to drop receiver bytes and
+ *   no iBUS frame ever passed its checksum.
  *
- *     hal_uart_read() returns the NUMBER OF BYTES READ (>= 0), or a negative
- *     errno.  It never reads a byte the controller has not received:
+ *   Every byte is therefore moved into a software ring buffer by
+ *   thejas32_uart_poll(), which the platform calls from every busy wait it has
+ *   (hal_time_us/ms, delays, SPI and I2C waits, UART0 transmit).  hal_uart_read()
+ *   reads from that ring.
  *
- *       timeout_ms == 0 : non-blocking.  Read only what is already in the FIFO
- *                         (0..len) and return immediately.
- *       timeout_ms  > 0 : wait up to timeout_ms (total) for up to len bytes;
- *                         return however many arrived.
- *
- * The iBUS driver relies on the timeout_ms == 0 path to poll the receiver from
- * inside the control loop without stalling it.
+ * READ SEMANTICS
+ *   hal_uart_read() returns the NUMBER OF BYTES READ (>= 0), or a negative
+ *   errno.  timeout_ms == 0: non-blocking.  timeout_ms > 0: wait up to that
+ *   long (total) for up to len bytes.
  ***********************************************************************************/
 
 #include "hal_uart.h"
 #include "hal_errno.h"
-#include "hal_timer.h"      /* hal_time_ms() for the read timeout */
+#include "hal_timer.h"
 
-#include "config.h"         /* UART_BASE                          */
-#include "uart.h"           /* UartReg(), uart_init(), uart_putchar(), ... */
-#include "debug_uart.h"     /* tx_uart() for the UART0 console    */
+#include "config.h"         /* UART_BASE, SYSTEM_FREQUENCY */
+#include "uart.h"           /* UartReg()                   */
+#include "uart_poll.h"
 
-/* ----------------------------------------------------------------------------
- * The bootloader/BSP program UART0 with divisor 14 (LCR 0x03 = 8N1), which is
- * exactly 115200 baud only if the UART input clock is 115200 * 16 * 14.  Use
- * that same effective clock so uart_set_baud_rate() reproduces the known-good
- * divisors for any other baud. uart_init() already gives 115200 directly.
- * -------------------------------------------------------------------------- */
-#define HAL_UART_INPUT_CLK_HZ   (115200UL * 16UL * 14UL)   /* 25,804,800 Hz */
-
+#define UART_COUNT              3U
 #define UART_LSR_RX_READY       0x01U
+#define UART_LSR_THR_EMPTY      0x20U
+
+#define UART_RX_RING            256U        /* power of two, per port */
+
+typedef struct
+{
+    volatile uint8_t  buf[UART_RX_RING];
+    volatile uint32_t head;                 /* written by the poller   */
+    volatile uint32_t tail;                 /* advanced by the reader  */
+    uint32_t          dropped;              /* ring full: byte lost    */
+    bool              active;
+} uart_rx_t;
+
+/* UART0 (console, already running) is buffered from boot. */
+static uart_rx_t g_rx[UART_COUNT] = { [0] = { .active = true } };
+static bool g_polling;                      /* re-entry guard */
 
 static bool uart_valid(hal_uart_t uart)
 {
@@ -55,32 +70,102 @@ static bool uart_valid(hal_uart_t uart)
 }
 
 /* ============================================================================
+ * RECEIVE PUMP
+ * ========================================================================== */
+
+void thejas32_uart_poll(void)
+{
+    if (g_polling)
+        return;
+    g_polling = true;
+
+    for (uint32_t u = 0; u < UART_COUNT; u++)
+    {
+        uart_rx_t *r = &g_rx[u];
+        if (!r->active)
+            continue;
+
+        /* Bounded: never more than a ring's worth per call. */
+        for (uint32_t n = 0; n < UART_RX_RING; n++)
+        {
+            if ((UartReg(u).UART_LSR & UART_LSR_RX_READY) == 0U)
+                break;
+
+            uint8_t b = (uint8_t)UartReg(u).UART_DR;
+
+            if ((uint32_t)(r->head - r->tail) >= UART_RX_RING)
+            {
+                r->dropped++;
+                continue;
+            }
+            r->buf[r->head & (UART_RX_RING - 1U)] = b;
+            r->head++;
+        }
+    }
+
+    g_polling = false;
+}
+
+uint32_t thejas32_uart_rx_dropped(hal_uart_t uart)
+{
+    return uart_valid(uart) ? g_rx[uart].dropped : 0U;
+}
+
+/* ============================================================================
  * INIT
  * ========================================================================== */
+
+static void uart_set_divisor(uint32_t u, uint32_t baud)
+{
+    uint32_t div = (uint32_t)SYSTEM_FREQUENCY / (16U * baud);
+    uint32_t rem = (uint32_t)SYSTEM_FREQUENCY % (16U * baud);
+    if (rem * 2U >= 16U * baud)
+        div++;                                  /* round to nearest */
+    if (div == 0U)
+        div = 1U;
+
+    UartReg(u).UART_LCR = 0x83;                 /* DLAB = 1, 8N1           */
+    UartReg(u).UART_DR  = div & 0xFFU;          /* divisor LSB             */
+    UartReg(u).UART_IE  = (div >> 8) & 0xFFU;   /* divisor MSB             */
+    UartReg(u).UART_LCR = 0x03;                 /* DLAB = 0, 8N1           */
+    UartReg(u).UART_IE  = 0x00;                 /* no UART interrupts      */
+    UartReg(u).UART_IIR_FCR = 0x00;             /* as BSP / Arduino core   */
+    __asm__ __volatile__ ("fence");
+}
 
 int hal_uart_init(hal_uart_t uart, const hal_uart_config_t *config)
 {
     if (!uart_valid(uart))
         return -ENOTSUP;
 
-    /* UART0 is the console: already live from the bootloader at 115200 8N1.
-     * Re-initialising it would disturb printf / the telemetry stream. */
-    if (uart == HAL_UART_0)
-        return 0;
+    uart_rx_t *r = &g_rx[uart];
 
-    /* UART1 / UART2: bring the controller up at 115200 8N1 (divisor 14), the
-     * same frame the console uses and what the iBUS receiver expects. */
-    uart_init((UC)uart);
+    if (uart != HAL_UART_0)
+    {
+        uint32_t baud = (config != NULL && config->baud_rate != 0U)
+                        ? config->baud_rate : 115200U;
+        r->active = false;
+        uart_set_divisor((uint32_t)uart, baud);
 
-    /* Honour a non-default baud rate if the caller asked for one. */
-    if (config != NULL && config->baud_rate != 0 && config->baud_rate != 115200)
-        uart_set_baud_rate((UC)uart, (UL)config->baud_rate, HAL_UART_INPUT_CLK_HZ);
+        /* Throw away whatever arrived at the wrong speed. */
+        for (uint32_t n = 0; n < 64U; n++)
+        {
+            if ((UartReg(uart).UART_LSR & UART_LSR_RX_READY) == 0U)
+                break;
+            (void)UartReg(uart).UART_DR;
+        }
+    }
+    /* UART0: console from the bootloader, left exactly as it is. */
 
+    r->head = 0;
+    r->tail = 0;
+    r->dropped = 0;
+    r->active = true;
     return 0;
 }
 
 /* ============================================================================
- * WRITE
+ * WRITE  (blocking per byte, but keeps receiving while it waits)
  * ========================================================================== */
 
 int hal_uart_write(hal_uart_t uart, const uint8_t *data, uint32_t len)
@@ -90,58 +175,49 @@ int hal_uart_write(hal_uart_t uart, const uint8_t *data, uint32_t len)
 
     for (uint32_t i = 0; i < len; i++)
     {
-        if (uart == HAL_UART_0)
-        {
-            /* Keep the console on the debug_uart path, unchanged. */
-            tx_uart((UC)data[i]);
-        }
-        else
-        {
-            char err = UART_NO_ERROR;
-            uart_putchar((UC)uart, (UC)data[i], &err);
+        while ((UartReg(uart).UART_LSR & UART_LSR_THR_EMPTY) == 0U)
+            thejas32_uart_poll();
 
-            if (err != UART_NO_ERROR)
-                return -EIO;
-        }
+        UartReg(uart).UART_DR = data[i];
+        __asm__ __volatile__ ("fence");
+        thejas32_uart_poll();
     }
 
     return 0;
 }
 
 /* ============================================================================
- * READ  (non-blocking by default; see header comment for semantics)
+ * READ
  * ========================================================================== */
-
-static inline bool uart_rx_ready(hal_uart_t uart)
-{
-    return (UartReg((UC)uart).UART_LSR & UART_LSR_RX_READY) == UART_LSR_RX_READY;
-}
 
 int hal_uart_read(hal_uart_t uart, uint8_t *data, uint32_t len, uint32_t timeout_ms)
 {
     if (!uart_valid(uart) || data == NULL)
         return -EINVAL;
-
     if (len == 0)
         return 0;
 
-    uint32_t count    = 0;
+    uart_rx_t *r = &g_rx[uart];
+    if (!r->active)
+        return -ENODEV;
+
+    uint32_t count = 0;
     uint32_t start_ms = (uint32_t)hal_time_ms();
 
-    while (count < len)
+    for (;;)
     {
-        if (uart_rx_ready(uart))
+        thejas32_uart_poll();
+
+        while (count < len && r->tail != r->head)
         {
-            data[count++] = (uint8_t)UartReg((UC)uart).UART_DR;
-            continue;
+            data[count++] = r->buf[r->tail & (UART_RX_RING - 1U)];
+            r->tail++;
         }
 
-        /* Nothing buffered right now. */
-        if (timeout_ms == 0)
-            break;   /* non-blocking: return what we have */
-
+        if (count >= len || timeout_ms == 0U)
+            break;
         if ((uint32_t)((uint32_t)hal_time_ms() - start_ms) >= timeout_ms)
-            break;   /* timed out waiting for the next byte */
+            break;
     }
 
     return (int)count;
@@ -156,6 +232,7 @@ int hal_uart_deinit(hal_uart_t uart)
     if (!uart_valid(uart))
         return -ENOTSUP;
 
-    /* Leave the console alone; nothing to tear down for the others. */
+    if (uart != HAL_UART_0)
+        g_rx[uart].active = false;
     return 0;
 }

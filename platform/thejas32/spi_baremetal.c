@@ -4,6 +4,7 @@
 #include "spi.h"
 #include "config.h"
 #include "gpio.h"
+#include "uart_poll.h"
 
 #define THEJAS32_SPI_CLK_HZ  100000000UL
 
@@ -54,6 +55,7 @@ static inline int spi_wait_status(uint8_t vega_spi, uint32_t mask, int want_set,
         if (((status & mask) != 0U) == (want_set != 0)) {
             return 0;
         }
+        thejas32_uart_poll();   /* keep the receiver UART drained */
     }
     return -ETIMEDOUT;
 }

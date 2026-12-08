@@ -132,12 +132,83 @@ uint8_t imu_last_device_id(void)
     }
 }
 
+/* ============================================================================
+ * BOARD MOUNTING -> FRD BODY FRAME
+ *
+ * The flight code (control/attitude.c) works in FRD: x = forward, y = right,
+ * z = DOWN. A chip lying flat reports +1 g on its own Z (Z up), so its axes
+ * must be turned into FRD here, once, for every driver.
+ *
+ * For each FRD axis: which chip axis feeds it (0 = X, 1 = Y, 2 = Z) and the
+ * sign.
+ *
+ * THIS DRONE: the LSM6DSO module is mounted CHIP FACING DOWN, with the chip's
+ * +X arrow pointing to the drone's FRONT (a 180 deg flip about X).  Then
+ * chip +Y points RIGHT and chip +Z points DOWN, which is already FRD:
+ *     forward = +X,  right = +Y,  down = +Z
+ * (Confirmed on hardware 2026-12-08: flat on the table the chip read
+ *  Z = -966 mg in its own frame, i.e. gravity on chip -Z.)
+ *
+ * A chip mounted FACING UP with +X forward would instead need
+ *     forward = +X,  right = -Y,  down = -Z   (Y and Z signs -1).
+ *
+ * CHECK IT (props off, Lattice GCS "Sensors" box, drone on a flat table):
+ *   flat                    -> accel z about -1000, roll and pitch about 0
+ *   tilt RIGHT side down    -> roll goes POSITIVE
+ *   lift the NOSE           -> pitch goes POSITIVE
+ *   turn nose RIGHT (CW from above) -> gyro z POSITIVE while turning
+ * If one is wrong, change the numbers below (keep an even number of '-1'
+ * flips when the axes are not swapped, otherwise left/right gets mirrored).
+ *
+ * The laptop simulators already produce FRD data and build with
+ * -DIMU_INPUT_IS_FRD, which skips this mapping.
+ * ========================================================================== */
+#define IMU_FRD_X_FROM   0      /* forward <- chip X  */
+#define IMU_FRD_X_SIGN   (+1)
+#define IMU_FRD_Y_FROM   1      /* right   <- chip +Y (chip upside down) */
+#define IMU_FRD_Y_SIGN   (+1)
+#define IMU_FRD_Z_FROM   2      /* down    <- chip +Z (chip upside down) */
+#define IMU_FRD_Z_SIGN   (+1)
+
+#ifndef IMU_INPUT_IS_FRD
+static void map_axes_i32(int32_t v[3])
+{
+    int32_t in[3] = { v[0], v[1], v[2] };
+    v[0] = IMU_FRD_X_SIGN * in[IMU_FRD_X_FROM];
+    v[1] = IMU_FRD_Y_SIGN * in[IMU_FRD_Y_FROM];
+    v[2] = IMU_FRD_Z_SIGN * in[IMU_FRD_Z_FROM];
+}
+
+static int16_t neg16(int32_t sign, int16_t x)
+{
+    if (sign >= 0)
+        return x;
+    return (x == INT16_MIN) ? INT16_MAX : (int16_t)(-x);
+}
+
+static void map_axes_i16(int16_t v[3])
+{
+    int16_t in[3] = { v[0], v[1], v[2] };
+    v[0] = neg16(IMU_FRD_X_SIGN, in[IMU_FRD_X_FROM]);
+    v[1] = neg16(IMU_FRD_Y_SIGN, in[IMU_FRD_Y_FROM]);
+    v[2] = neg16(IMU_FRD_Z_SIGN, in[IMU_FRD_Z_FROM]);
+}
+#endif
+
 void imu_publish(const imu_data_t *data)
 {
     if (data == NULL)
         return;
 
     latest_data = *data;
+
+#ifndef IMU_INPUT_IS_FRD
+    map_axes_i32(latest_data.accel_mg);
+    map_axes_i32(latest_data.gyro_mdps);
+    map_axes_i16(latest_data.accel_raw);
+    map_axes_i16(latest_data.gyro_raw);
+#endif
+
     latest_data.valid = true;
     data_available = true;
 }

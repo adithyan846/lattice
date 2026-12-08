@@ -31,8 +31,20 @@
 #define LATTICE_GCS_LINK_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 void gcs_link_init(void);
+
+/* Standalone mode: flight control is NOT running (the pre-flight check
+ * failed). The link then reads the IMU, barometer and receiver itself so the
+ * PC app still shows live data, reports state "NOT_SAFE", and works out
+ * roll/pitch straight from the accelerometer (FRD frame, like the flight
+ * code: a sensor with Z up will show about 180 deg of roll here). */
+void gcs_link_set_standalone(bool on);
+
+/* True once the PC app has sent HELLO.  Other code then stops printing free
+ * text on UART0, which would cut the GCS lines in half. */
+bool gcs_link_pc_connected(void);
 
 /* Call every main-loop pass, after orchestrator_step(). Never blocks for
  * more than a few bytes of UART output. */

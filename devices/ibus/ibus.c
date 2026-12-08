@@ -8,16 +8,8 @@
  * (Serial1) swapped for the Lattice HAL UART.  Only the receive / channel path
  * is implemented (no i-BUS telemetry sensor replies).
  *
- * Parser state machine (identical in spirit to IBusBM::loop):
- *
- *     GET_LENGTH  -> validate the 0x20 length byte, seed the checksum
- *     GET_DATA    -> collect command + 28 channel bytes, subtract from checksum
- *     GET_CHKSUML -> low  byte of the frame checksum
- *     GET_CHKSUMH -> high byte; if it matches, publish the 14 channels
- *     DISCARD     -> ignore the rest until the next inter-frame gap resyncs us
- *
- * A gap longer than IBUS_FRAME_GAP_MS between bytes forces the state back to
- * GET_LENGTH, which is how we lock onto the first byte of a frame.
+ * Frames are found with a sliding window (0x20 0x40 header + checksum), so
+ * the parser locks on from any point in the byte stream; see PARSER STATE.
  ***********************************************************************************/
 
 #include "ibus.h"
@@ -29,34 +21,29 @@
 
 /* ============================================================================
  * PARSER STATE
+ *
+ * Sliding window over the byte stream.  A frame is accepted when the window
+ * holds 32 bytes that start with 0x20 0x40 and whose checksum matches.  On a
+ * bad checksum the window slides by one byte and the search goes on, so the
+ * parser locks onto the stream from any starting point and never needs to
+ * see the gap between frames.
+ *
+ * (The first version found frame starts from a >= 3 ms silence between
+ * bytes.  That only works if every byte is timestamped the moment it
+ * arrives; the platform now buffers received bytes, so arrival times are not
+ * known here and gap detection would drop good frames.)
  * ========================================================================== */
-
-typedef enum
-{
-    IBUS_STATE_LENGTH = 0,
-    IBUS_STATE_DATA,
-    IBUS_STATE_CHKSUML,
-    IBUS_STATE_CHKSUMH,
-    IBUS_STATE_DISCARD,
-} ibus_state_t;
 
 typedef struct
 {
     bool          ready;
     hal_uart_t    port;
-
-    ibus_state_t  state;
-    uint8_t       buffer[IBUS_BUFFER_LEN];  /* command + channel bytes        */
-    uint32_t      index;                    /* write cursor into buffer       */
-    uint32_t      expect;                   /* bytes expected in GET_DATA      */
-    uint16_t      checksum;                 /* running 0xFFFF - sum            */
-    uint16_t      chksum_lo;                /* captured low checksum byte      */
-
-    uint32_t      last_byte_ms;             /* for the inter-frame gap resync  */
-
+    uint8_t       win[IBUS_FRAME_LEN];
+    uint32_t      len;
     uint16_t      channel[IBUS_MAX_CHANNELS];
     uint32_t      last_frame_ms;
     uint32_t      frame_count;
+    uint32_t      bad_checksum;
 } ibus_t;
 
 static ibus_t g_ibus;
@@ -68,9 +55,7 @@ static ibus_t g_ibus;
 int ibus_init(hal_uart_t port)
 {
     memset(&g_ibus, 0, sizeof(g_ibus));
-
-    g_ibus.port  = port;
-    g_ibus.state = IBUS_STATE_DISCARD;   /* wait for a gap before trusting a frame */
+    g_ibus.port = port;
 
     const hal_uart_config_t cfg =
     {
@@ -92,82 +77,70 @@ int ibus_init(hal_uart_t port)
  * FRAME DECODE
  * ========================================================================== */
 
-/* A full, checksum-valid frame sits in g_ibus.buffer[0..IBUS_BUFFER_LEN-1]:
- *     buffer[0]      = command byte (0x40 for channel data)
- *     buffer[1..28]  = 14 channels, little-endian
- */
+static void win_drop(uint32_t n)
+{
+    if (n >= g_ibus.len)
+    {
+        g_ibus.len = 0;
+        return;
+    }
+    memmove(g_ibus.win, g_ibus.win + n, g_ibus.len - n);
+    g_ibus.len -= n;
+}
+
+/* Drop bytes from the front until the window could be the start of a frame. */
+static void win_align(void)
+{
+    for (;;)
+    {
+        if (g_ibus.len >= 1U && g_ibus.win[0] != IBUS_FRAME_LEN)
+            win_drop(1);
+        else if (g_ibus.len >= 2U && g_ibus.win[1] != IBUS_COMMAND_CHANNELS)
+            win_drop(1);
+        else
+            return;
+    }
+}
+
+static bool win_frame_ok(void)
+{
+    uint16_t sum = 0xFFFFU;
+    for (uint32_t i = 0; i < IBUS_FRAME_LEN - 2U; i++)
+        sum = (uint16_t)(sum - g_ibus.win[i]);
+
+    uint16_t rx = (uint16_t)g_ibus.win[IBUS_FRAME_LEN - 2U]
+                | (uint16_t)((uint16_t)g_ibus.win[IBUS_FRAME_LEN - 1U] << 8);
+    return sum == rx;
+}
+
 static void ibus_commit_frame(uint32_t now_ms)
 {
-    if (g_ibus.buffer[0] != IBUS_COMMAND_CHANNELS)
-        return;   /* sensor-discovery / telemetry command: not handled here */
-
     for (uint32_t ch = 0; ch < IBUS_MAX_CHANNELS; ch++)
     {
-        uint32_t lo = 1U + ch * 2U;
-        uint16_t value = (uint16_t)g_ibus.buffer[lo]
-                       | (uint16_t)((uint16_t)g_ibus.buffer[lo + 1U] << 8);
-
-        g_ibus.channel[ch] = value;
+        uint32_t lo = 2U + ch * 2U;
+        g_ibus.channel[ch] = (uint16_t)g_ibus.win[lo]
+                           | (uint16_t)((uint16_t)g_ibus.win[lo + 1U] << 8);
     }
-
     g_ibus.last_frame_ms = now_ms;
     g_ibus.frame_count++;
 }
 
-/* Feed one received byte through the state machine. */
 static void ibus_feed(uint8_t v, uint32_t now_ms)
 {
-    /* Any silence longer than one frame gap means the next byte starts a
-     * frame; snap back to the length state regardless of where we were. */
-    if ((uint32_t)(now_ms - g_ibus.last_byte_ms) >= IBUS_FRAME_GAP_MS)
-        g_ibus.state = IBUS_STATE_LENGTH;
+    g_ibus.win[g_ibus.len++] = v;
+    win_align();
 
-    g_ibus.last_byte_ms = now_ms;
-
-    switch (g_ibus.state)
+    while (g_ibus.len == IBUS_FRAME_LEN)
     {
-    case IBUS_STATE_LENGTH:
-        if (v == IBUS_FRAME_LEN)
+        if (win_frame_ok())
         {
-            g_ibus.index    = 0;
-            g_ibus.expect   = IBUS_BUFFER_LEN;          /* 29 bytes to follow */
-            g_ibus.checksum = (uint16_t)(0xFFFFU - v);  /* seed with length   */
-            g_ibus.state    = IBUS_STATE_DATA;
-        }
-        else
-        {
-            g_ibus.state = IBUS_STATE_DISCARD;
-        }
-        break;
-
-    case IBUS_STATE_DATA:
-        g_ibus.buffer[g_ibus.index++] = v;
-        g_ibus.checksum = (uint16_t)(g_ibus.checksum - v);
-
-        if (g_ibus.index >= g_ibus.expect)
-            g_ibus.state = IBUS_STATE_CHKSUML;
-        break;
-
-    case IBUS_STATE_CHKSUML:
-        g_ibus.chksum_lo = v;
-        g_ibus.state     = IBUS_STATE_CHKSUMH;
-        break;
-
-    case IBUS_STATE_CHKSUMH:
-    {
-        uint16_t received = (uint16_t)(((uint16_t)v << 8) | g_ibus.chksum_lo);
-
-        if (received == g_ibus.checksum)
             ibus_commit_frame(now_ms);
-
-        g_ibus.state = IBUS_STATE_DISCARD;  /* gap will resync the next frame */
-        break;
-    }
-
-    case IBUS_STATE_DISCARD:
-    default:
-        /* Drop bytes until the inter-frame gap re-arms GET_LENGTH. */
-        break;
+            g_ibus.len = 0;
+            return;
+        }
+        g_ibus.bad_checksum++;
+        win_drop(1);        /* not a frame here: slide and look again */
+        win_align();
     }
 }
 
@@ -226,4 +199,9 @@ uint32_t ibus_last_frame_ms(void)
 uint32_t ibus_frame_count(void)
 {
     return g_ibus.frame_count;
+}
+
+uint32_t ibus_bad_checksum_count(void)
+{
+    return g_ibus.bad_checksum;
 }

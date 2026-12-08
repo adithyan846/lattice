@@ -15,6 +15,9 @@
  * ========================================================================== */
 
 #define BMP280_CHIP_ID              0x58
+#define BMP280_CHIP_ID_SAMPLE1      0x56    /* pre-production BMP280   */
+#define BMP280_CHIP_ID_SAMPLE2      0x57
+#define BME280_CHIP_ID              0x60    /* same P/T map, + humidity */
 
 #define BMP280_REG_ID               0xD0
 #define BMP280_REG_RESET            0xE0
@@ -107,7 +110,7 @@
 #define BMP280_OK                0
 #define BMP280_ERR_NOT_READY    -1   /* bmp280_update() before a good init   */
 #define BMP280_ERR_BUS          -2   /* SPI transaction failed / timed out   */
-#define BMP280_ERR_CHIP_ID      -3   /* register 0xD0 did not read 0x58      */
+#define BMP280_ERR_CHIP_ID      -3   /* 0xD0 not 0x56/0x57/0x58 (BMP) or 0x60 (BME) */
 #define BMP280_ERR_CALIB        -4   /* calibration block all 0x00 / 0xFF    */
 #define BMP280_ERR_TIMEOUT      -5   /* measurement never finished           */
 #define BMP280_ERR_DATA         -6   /* ADC values look like a dead bus      */
@@ -122,5 +125,8 @@ int bmp280_update(void);
 
 /* Last chip ID byte read during bmp280_init(), for diagnostics. */
 uint8_t bmp280_last_chip_id(void);
+
+/* True when the part found is a BME280 (used here for pressure/temp only). */
+bool bmp280_is_bme280(void);
 
 #endif
