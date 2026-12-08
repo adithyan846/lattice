@@ -1,87 +1,145 @@
 /***********************************************************************************
  * FILE ID         : main.c
- * VERSION         : 1.3.0 (HAL)
+ * VERSION         : 2.0.0 (HW bring-up test)
  * PROJECT         : LATTICE - ARIES V3
- * DESCRIPTION     : HAL bring-up test. Same behaviour as tests/motors_sensors.c
- *                   (BMP280 + LSM6DSO + one-shot 4x ESC bench test) but every
- *                   hardware access goes through the Lattice HAL:
+ * DESCRIPTION     : Physical-hardware bring-up test for the modules ported from
+ *                   the sitl branch onto main.
  *
- *                     hal_gpio  -> LED heartbeat
- *                     hal_uart  -> console
- *                     hal_timer -> loop pacing
- *                     hal_pwm   -> ESC output (no BSP pwmc here)
- *                     board_init -> hal_i2c + hal_spi sensor buses
- *                     barometer / imu interfaces -> BMP280 / LSM6DSO drivers
+ *   This is NOT the flight orchestrator.  It is a standalone superloop test that
+ *   exercises each new driver on real THEJAS32 hardware:
  *
- *                   Nothing in this file includes pwmc.h, config.h or any other
- *                   VEGA BSP header. If it builds and runs, the HAL works.
+ *     * esc        - four ESCs on PWM CH0..CH3 (1000 us disarmed at boot)
+ *     * ibus       - FlySky iBUS RC receiver on UART1
+ *     * imu        - auto-detect LSM6DSO (SPI1) / MPU6050 (I2C0), with calibration
+ *     * attitude   - complementary filter (FRD body frame)
+ *     * angle/pid  - cascade: angle P loop -> rate PIDs
+ *     * mixer      - Quad-X mixer -> esc_write()
+ *     * hal_uart   - UART0 console (left running from the bootloader)
+ *     * hal_gpio   - heartbeat LED
+ *     * hal_timer  - loop pacing
  *
- * MOTOR TEST (runs once after boot, then motors stay at 1000 us):
- *   1. All ESCs 1000 us for 5 s            -> ESCs arm (arming tones)
- *   2. M1 1100 us 2 s, pause 1 s           -> check motor order / direction
- *   3. M2 1100 us 2 s, pause 1 s
- *   4. M3 1100 us 2 s, pause 1 s
- *   5. M4 1100 us 2 s, pause 1 s
- *   6. All 1100 us 2 s
- *   7. All step up 1150 -> 1200 -> 1250 us, 2 s each, then 1000 us
- *   8. All 1000 us forever                 -> "motor test done"
+ *   Safety: motors are held at 1000 us (disarmed) until an explicit arm request
+ *   through the iBUS AUX1 switch with throttle at minimum.  Link loss or throttle
+ *   at minimum immediately disarms.
  *
- *   Steps are timed by counting main-loop passes (LOOP_PERIOD_MS each), not
- *   hal_time_ms(). Max output is MOTOR_STEP3_US (1250 us); no full-throttle ramp.
- *   Set MOTOR_TEST_ENABLE to 0 to keep the ESCs at 1000 us only.
- *
- *   >>> PROPS OFF <<<
+ *   >>> PROPS OFF UNTIL STICK DIRECTIONS AND GAINS ARE VERIFIED <<<
  ***********************************************************************************/
 
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
 
+#include "board.h"
 #include "hal_gpio.h"
 #include "hal_timer.h"
 #include "hal_uart.h"
-#include "hal_pwm.h"
+
+#include "esc.h"
+#include "ibus.h"
+#include "imu.h"
 
 #include "barometer.h"
-#include "bmp280.h"
-#include "imu.h"
-#include "lsm6dso.h"
 
-#include "board.h"
+#include "attitude.h"
+#include "angle.h"
+#include "gyro_cal.h"
+#include "mixer.h"
+#include "pid.h"
+
+#include "fix16.h"
 
 /* ============================================================================
- * APPLICATION CONFIGURATION
+ * CONFIGURATION
  * ========================================================================== */
 
-#define APP_VERSION             "1.3.0 (HAL)"
-#define LED_PIN                 BOARD_LED_RED_PIN
-#define LOOP_PERIOD_MS          500
-#define IMU_RETRY_LOOPS         6       /* retry a failed IMU init every ~3 s */
+#define APP_VERSION            "2.0.0 (HW bring-up test)"
+
+#define LED_PIN                BOARD_LED_RED_PIN
+#define LED_PERIOD_MS          500U
+
+#define CTRL_HZ                250U                 /* 4 ms control tick   */
+#define CTRL_PERIOD_US         (1000000U / CTRL_HZ)
+#define DT_FIX16               F16(0.004)           /* seconds, fix16      */
+
+/* iBUS wiring (FlySky AETR).  Channel indices are 0-based. */
+#define RC_CH_ROLL             IBUS_CH_ROLL         /* 0  CH1 aileron    */
+#define RC_CH_PITCH            IBUS_CH_PITCH        /* 1  CH2 elevator   */
+#define RC_CH_THROTTLE         IBUS_CH_THROTTLE     /* 2  CH3 throttle   */
+#define RC_CH_YAW              IBUS_CH_YAW          /* 3  CH4 rudder     */
+#define RC_CH_AUX1             IBUS_CH_AUX1         /* 4  CH5 arm switch */
+
+/* Arm / disarm thresholds (microseconds). */
+#define RC_ARM_AUX1_US         1500U                /* AUX1 above = arm  */
+#define RC_ARM_THROTTLE_MAX_US 1100U                /* throttle must be  */
+                                                    /* at/below this to  */
+                                                    /* be allowed to arm */
+#define RC_DISARM_THROTTLE_US  1050U                /* throttle at/below */
+                                                    /* this = disarm     */
+
+/* Stick -> control ranges.  Edit these to match your frame / transmitter. */
+#define ROLL_PITCH_SP_DEG      45.0                 /* full stick = 45 deg */
+#define YAW_RATE_SP_DPS        120.0                /* full stick = 120 dps*/
+
+#define ROLL_PITCH_KP          2.0                  /* deg/s per deg error */
+#define ROLL_PITCH_MAX_RATE    60.0                 /* deg/s rate limit    */
+
+#define RATE_KP                0.006
+#define RATE_KI                0.003
+#define RATE_KD                0.0002
+#define RATE_I_LIMIT           0.30
+#define RATE_OUT_LIMIT         0.50
+
+#define YAW_KP                 0.008
+#define YAW_KI                 0.004
+#define YAW_KD                 0.0001
+#define YAW_I_LIMIT            0.30
+#define YAW_OUT_LIMIT          0.50
+
+#define MIXER_IDLE             0.05                 /* 1050 us at zero     */
+#define TELEMETRY_PERIOD_MS    200U
 
 /* ============================================================================
- * MOTOR / ESC CONFIGURATION
+ * FIX16 HELPERS (integer-only, no runtime float)
  * ========================================================================== */
 
-#define MOTOR_TEST_ENABLE       1       /* 0 = hold all ESCs at 1000 us only   */
+static fix16_t s32_to_fix16(int32_t x)
+{
+    return (fix16_t)((int64_t)x * 65536LL);
+}
 
-#define NUM_MOTORS              4       /* hal_pwm CH0..CH3 = header PWM0..PWM3 */
+static fix16_t mdps_to_fix16(int32_t mdps)    /* milli-deg/s -> deg/s */
+{
+    return (fix16_t)((int64_t)mdps * 65536LL / 1000LL);
+}
 
-#define ESC_MIN_US              1000U   /* disarmed / zero throttle            */
-#define ESC_MAX_US              2000U   /* hard clamp, never reached in test   */
-#define MOTOR_TEST_US           1100U   /* low spin; raise to 1150-1200 if a
-                                           motor does not start                */
-#define MOTOR_STEP1_US          1150U   /* short all-motor step-up             */
-#define MOTOR_STEP2_US          1200U
-#define MOTOR_STEP3_US          1250U   /* highest value the test ever sends   */
+static fix16_t mg_to_fix16(int32_t mg)        /* milli-g -> g         */
+{
+    return (fix16_t)((int64_t)mg * 65536LL / 1000LL);
+}
 
-#define ESC_ARM_HOLD_MS         5000U
-#define MOTOR_SPIN_MS           2000U
-#define MOTOR_PAUSE_MS          1000U
+/* Map an iBUS channel (1000..2000 us) to a signed fix16 in [-range, +range],
+ * with a deadband around mid-stick. */
+static fix16_t rc_to_signed(uint16_t us, fix16_t range)
+{
+    int32_t d = (int32_t)us - (int32_t)IBUS_US_MID;
+    if (d < -8) d = -8;   /* small deadband, in us */
+    if (d >  8) d =  8;   /* (kept narrow so test is responsive) */
 
-#define PWM_PERIOD_US           20000U  /* 50 Hz, ESC/servo standard frame     */
+    /* (d / 500) * range */
+    return fix16_mul(fix16_div(s32_to_fix16(d), s32_to_fix16(500)), range);
+}
+
+/* Map throttle channel (1000..2000 us) to fix16 in [0, 1]. */
+static fix16_t rc_to_throttle(uint16_t us)
+{
+    int32_t d = (int32_t)us - (int32_t)ESC_MIN_US;
+    if (d < 0)   d = 0;
+    if (d > 1000) d = 1000;
+    return fix16_div(s32_to_fix16(d), s32_to_fix16(1000));
+}
 
 /* ============================================================================
- * UART PRINT HELPERS
+ * UART CONSOLE HELPERS (UART0 = console, already running from bootloader)
  * ========================================================================== */
 
 static void uart_print(const char *s)
@@ -89,371 +147,375 @@ static void uart_print(const char *s)
     hal_uart_write(HAL_UART_0, (const uint8_t *)s, strlen(s));
 }
 
-static void uart_print_int(int32_t v)
-{
-    char buf[16];
-    if (v < 0) {
-        uart_print("-");
-        v = -v;
-    }
-    int i = 0;
-    do { buf[i++] = '0' + (v % 10); v /= 10; } while (v > 0);
-    while (i--) hal_uart_write(HAL_UART_0, (const uint8_t *)&buf[i], 1);
-}
-
-static void uart_print_centi(int32_t centi)
-{
-    uint32_t mag = (centi < 0) ? (uint32_t)(-centi) : (uint32_t)centi;
-    if (centi < 0) uart_print("-");
-    uart_print_int(mag / 100);
-    uart_print(".");
-    uart_print_int((mag % 100) / 10);
-    uart_print_int(mag % 10);
-}
-
 static void uart_print_u32(uint32_t v)
 {
     char buf[12];
     int i = 0;
-    do { buf[i++] = '0' + (v % 10); v /= 10; } while (v > 0);
+    do { buf[i++] = (char)('0' + v % 10); v /= 10; } while (v > 0);
     while (i--) hal_uart_write(HAL_UART_0, (const uint8_t *)&buf[i], 1);
 }
 
-static void uart_print_hex8(uint8_t v)
+static void uart_print_i32(int32_t v)
 {
-    static const char hex[] = "0123456789ABCDEF";
-    char text[2] = { hex[(v >> 4) & 0x0F], hex[v & 0x0F] };
-    hal_uart_write(HAL_UART_0, (const uint8_t *)text, 2);
+    if (v < 0) { uart_print("-"); v = -v; }
+    uart_print_u32((uint32_t)v);
 }
 
-/* Print three milli-unit values with two decimals (e.g. 1234 -> 1.23). */
-static void uart_print_milli3(const char *label, const int32_t v[3])
+static void uart_print_fix16(const char *label, fix16_t v)
 {
-    static const char axis[3] = { 'X', 'Y', 'Z' };
-
+    int32_t whole = (int32_t)v >> 16;
+    int32_t frac  = (int32_t)((uint32_t)v & 0xFFFFu) * 1000 / 65536;
     uart_print(label);
-    for (int i = 0; i < 3; i++) {
-        char name[4] = { ' ', axis[i], '=', '\0' };
-        uart_print(name);
-        uart_print_centi(v[i] / 10);
-    }
+    uart_print_i32(whole);
+    uart_print(".");
+    if (frac < 100) uart_print("0");
+    if (frac < 10)  uart_print("0");
+    uart_print_i32(frac);
+}
+
+static void uart_print_crlf(void)
+{
+    uart_print("\r\n");
 }
 
 /* ============================================================================
- * ESC OUTPUT (hal_pwm)
- *
- * hal_pwm_write() applies all four pulse widths in one controller cycle,
- * which is what the hardware requires: the PWMC does not latch a new value on
- * a running channel, so every update is a single disable -> reload -> enable.
- * Only called when the output actually changes, not every loop.
+ * STATE
  * ========================================================================== */
 
-static uint16_t g_motor_us[NUM_MOTORS];
-static bool     g_pwm_ready = false;
-static int      g_pwm_error = 0;
+static bool           g_armed       = false;
+static bool           g_imu_ok      = false;
+static bool           g_baro_ok     = false;
+static bool           g_rc_link_ok  = false;
+static imu_device_t   g_imu_device  = IMU_DEVICE_NONE;
 
-static void esc_write(const uint16_t us[NUM_MOTORS])
+static attitude_t     g_att;
+static angle_ctrl_t   g_angle_roll;
+static angle_ctrl_t   g_angle_pitch;
+static pid_ctrl_t     g_pid_roll;
+static pid_ctrl_t     g_pid_pitch;
+static pid_ctrl_t     g_pid_yaw;
+static mixer_t        g_mixer;
+
+static gyro_cal_t     g_gyro_cal;
+static bool           g_gyro_cal_done = false;
+
+/* ============================================================================
+ * INIT
+ * ========================================================================== */
+
+static void print_banner(void)
 {
-    uint32_t frame[NUM_MOTORS];
-
-    for (uint32_t ch = 0; ch < NUM_MOTORS; ch++) {
-        uint32_t v = us[ch];
-        if (v < ESC_MIN_US) v = ESC_MIN_US;
-        if (v > ESC_MAX_US) v = ESC_MAX_US;
-        g_motor_us[ch] = (uint16_t)v;
-        frame[ch] = v;
-    }
-
-    if (!g_pwm_ready) return;
-
-    int ret = hal_pwm_write(frame, NUM_MOTORS);
-    if (ret != 0 && g_pwm_error == 0) g_pwm_error = ret;
+    uart_print("\r\n========================================\r\n");
+    uart_print("Lattice HW bring-up test ");
+    uart_print(APP_VERSION);
+    uart_print("\r\n");
+    uart_print("THEJAS32  |  props MUST be OFF\r\n");
+    uart_print("========================================\r\n");
 }
 
-static void esc_write_all(uint16_t us)
+static void print_imu_diagnostic(void)
 {
-    const uint16_t v[NUM_MOTORS] = { us, us, us, us };
-    esc_write(v);
+    uart_print("IMU: ");
+    uart_print(imu_device_name());
+    uart_print(" (WHO_AM_I 0x");
+    uart_print_u32(imu_last_device_id());
+    uart_print(")\r\n");
 }
 
-/* Programme the four ESC channels. Must run before anything slow (sensor init,
- * UART banners) so the ESCs see a valid 1000 us pulse as early as possible. */
-static void esc_init(void)
+static void control_init(void)
 {
-    g_pwm_ready = true;
+    /* Attitude complementary filter (FRD). */
+    attitude_init(&g_att, F16(0.98), F16(20.0), DT_FIX16);
 
-    for (uint32_t ch = 0; ch < NUM_MOTORS; ch++) {
-        hal_pwm_config_t cfg = {
-            .period_us = PWM_PERIOD_US,
-            .pulse_us  = ESC_MIN_US,
-            .idle_high = false,
+    /* Outer angle loops: angle error -> rate setpoint. */
+    angle_init(&g_angle_roll,  F16(ROLL_PITCH_KP),  F16(ROLL_PITCH_MAX_RATE));
+    angle_init(&g_angle_pitch, F16(ROLL_PITCH_KP),  F16(ROLL_PITCH_MAX_RATE));
+
+    /* Rate PIDs: rate setpoint -> torque command. */
+    {
+        pid_params_t pr = {
+            .kp = F16(RATE_KP), .ki = F16(RATE_KI), .kd = F16(RATE_KD),
+            .i_limit = F16(RATE_I_LIMIT), .out_limit = F16(RATE_OUT_LIMIT),
+            .dterm_cutoff_hz = F16(40.0),
         };
-
-        int ret = hal_pwm_init((hal_pwm_ch_t)ch, &cfg);
-        if (ret != 0) {
-            g_pwm_ready = false;
-            if (g_pwm_error == 0) g_pwm_error = ret;
-        }
+        pid_init(&g_pid_roll,  &pr, DT_FIX16);
+        pid_init(&g_pid_pitch, &pr, DT_FIX16);
+    }
+    {
+        pid_params_t py = {
+            .kp = F16(YAW_KP), .ki = F16(YAW_KI), .kd = F16(YAW_KD),
+            .i_limit = F16(YAW_I_LIMIT), .out_limit = F16(YAW_OUT_LIMIT),
+            .dterm_cutoff_hz = F16(40.0),
+        };
+        pid_init(&g_pid_yaw, &py, DT_FIX16);
     }
 
-    /* One frame across all channels (and a no-op re-arm if init failed). */
-    esc_write_all(ESC_MIN_US);
+    mixer_init_quadx(&g_mixer, F16(MIXER_IDLE));
+
+    gyro_cal_init(&g_gyro_cal, 500, F16(8.0));   /* reject if moved */
 }
 
-static void uart_print_motors(void)
+static void reset_rate_pids(void)
 {
-    uart_print("motors[us] M1=");
-    uart_print_u32(g_motor_us[0]);
-    uart_print(" M2=");
-    uart_print_u32(g_motor_us[1]);
-    uart_print(" M3=");
-    uart_print_u32(g_motor_us[2]);
-    uart_print(" M4=");
-    uart_print_u32(g_motor_us[3]);
-    uart_print("\r\n");
-}
-
-/* ============================================================================
- * MOTOR TEST SEQUENCE (non-blocking, one-shot)
- * ========================================================================== */
-
-typedef struct {
-    const char *label;
-    uint16_t    us[NUM_MOTORS];
-    uint32_t    duration_ms;
-} motor_step_t;
-
-#define L   ESC_MIN_US
-#define T   MOTOR_TEST_US
-#define S1  MOTOR_STEP1_US
-#define S2  MOTOR_STEP2_US
-#define S3  MOTOR_STEP3_US
-
-static const motor_step_t motor_steps[] = {
-    { "arming: all 1000 us",  { L, L, L, L }, ESC_ARM_HOLD_MS },
-    { "M1 spin",              { T, L, L, L }, MOTOR_SPIN_MS   },
-    { "pause",                { L, L, L, L }, MOTOR_PAUSE_MS  },
-    { "M2 spin",              { L, T, L, L }, MOTOR_SPIN_MS   },
-    { "pause",                { L, L, L, L }, MOTOR_PAUSE_MS  },
-    { "M3 spin",              { L, L, T, L }, MOTOR_SPIN_MS   },
-    { "pause",                { L, L, L, L }, MOTOR_PAUSE_MS  },
-    { "M4 spin",              { L, L, L, T }, MOTOR_SPIN_MS   },
-    { "pause",                { L, L, L, L }, MOTOR_PAUSE_MS  },
-    { "all spin",             { T, T, T, T }, MOTOR_SPIN_MS   },
-    { "all step-up 1150 us",  { S1, S1, S1, S1 }, MOTOR_SPIN_MS },
-    { "all step-up 1200 us",  { S2, S2, S2, S2 }, MOTOR_SPIN_MS },
-    { "all step-up 1250 us",  { S3, S3, S3, S3 }, MOTOR_SPIN_MS },
-};
-
-#undef L
-#undef T
-#undef S1
-#undef S2
-#undef S3
-
-#define MOTOR_STEP_COUNT  (sizeof(motor_steps) / sizeof(motor_steps[0]))
-
-/* Loop passes needed for a duration (rounded up, at least 1) */
-#define MS_TO_LOOPS(ms)   (((ms) + LOOP_PERIOD_MS - 1U) / LOOP_PERIOD_MS)
-
-static uint32_t g_step = 0;
-static uint32_t g_step_loops = 0;     /* loop passes spent in current step */
-static bool     g_motor_test_done = false;
-
-static void motor_test_enter_step(uint32_t step)
-{
-    g_step = step;
-    g_step_loops = 0;
-    esc_write(motor_steps[step].us);
-
-    uart_print("MOTOR TEST step ");
-    uart_print_u32(step + 1);
-    uart_print("/");
-    uart_print_u32(MOTOR_STEP_COUNT);
-    uart_print(": ");
-    uart_print(motor_steps[step].label);
-    uart_print("\r\n");
-}
-
-static void motor_test_start(void)
-{
-#if MOTOR_TEST_ENABLE
-    if (!g_pwm_ready) {
-        g_motor_test_done = true;
-        uart_print("MOTOR TEST skipped: hal_pwm not ready\r\n");
-        return;
+    pid_params_t zero = { 0 };
+    /* Re-initialise to clear integral terms.  Keep same params. */
+    {
+        pid_params_t pr = {
+            .kp = F16(RATE_KP), .ki = F16(RATE_KI), .kd = F16(RATE_KD),
+            .i_limit = F16(RATE_I_LIMIT), .out_limit = F16(RATE_OUT_LIMIT),
+            .dterm_cutoff_hz = F16(40.0),
+        };
+        pid_init(&g_pid_roll,  &pr, DT_FIX16);
+        pid_init(&g_pid_pitch, &pr, DT_FIX16);
     }
-    uart_print("MOTOR TEST: PROPS OFF! starting in arming hold\r\n");
-    motor_test_enter_step(0);
-#else
-    g_motor_test_done = true;
-    uart_print("MOTOR TEST disabled: ESCs held at 1000 us\r\n");
-#endif
-}
-
-/* Called once per main-loop pass */
-static void motor_test_update(void)
-{
-    if (g_motor_test_done) return;
-
-    if (++g_step_loops < MS_TO_LOOPS(motor_steps[g_step].duration_ms)) return;
-
-    if (g_step + 1 < MOTOR_STEP_COUNT) {
-        motor_test_enter_step(g_step + 1);
-    } else {
-        esc_write_all(ESC_MIN_US);
-        g_motor_test_done = true;
-        uart_print("MOTOR TEST done: all motors 1000 us\r\n");
+    {
+        pid_params_t py = {
+            .kp = F16(YAW_KP), .ki = F16(YAW_KI), .kd = F16(YAW_KD),
+            .i_limit = F16(YAW_I_LIMIT), .out_limit = F16(YAW_OUT_LIMIT),
+            .dterm_cutoff_hz = F16(40.0),
+        };
+        pid_init(&g_pid_yaw, &py, DT_FIX16);
     }
 }
 
-/* ============================================================================
- * APPLICATION INITIALISATION
- * ========================================================================== */
-
-static bool baro_ok = false;
-static bool imu_ok = false;
-
-static void imu_try_init(void)
-{
-    int ret = imu_init();
-    if (ret != 0) {
-        uart_print("ERROR: IMU init failed (code ");
-        uart_print_int(ret);
-        uart_print(", WHO_AM_I 0x");
-        uart_print_hex8(lsm6dso_last_who_am_i());
-        uart_print(", expected 0x6C)\r\n");
-    } else {
-        imu_ok = true;
-        uart_print("IMU ready: 1666 Hz, +/-16 g, +/-2000 dps\r\n");
-    }
-}
-
-static void app_init(void)
+static int system_init(void)
 {
     int ret;
 
-    /* ESC lines to a valid 1000 us pulse before anything slow happens */
-    esc_init();
+    /* 1. ESCs FIRST: stable 1000 us before anything slow, so they arm. */
+    ret = esc_init();
+    if (ret != 0) {
+        uart_print("ERROR: esc_init() failed\r\n");
+        return ret;
+    }
+    uart_print("ESC: initialised, all motors 1000 us (disarmed)\r\n");
 
-    /* GPIO + sensor SPI buses (SPI1 = IMU, SPI2 = barometer) + I2C bus 0 */
+    /* 2. Board GPIO + sensor SPI buses (SPI1 IMU, SPI2 barometer) + I2C0. */
     ret = board_init();
     if (ret != 0) {
-        uart_print("ERROR: board_init failed (code ");
-        uart_print_int(ret);
-        uart_print(")\r\n");
+        uart_print("ERROR: board_init() failed\r\n");
+        return ret;
     }
+    uart_print("Board: GPIO + sensor buses up\r\n");
 
-    /* UART_0 is already running at 115200 from the bootloader; hal_uart_init
-     * only applies the software config and must not re-programme the divisor. */
-    hal_uart_config_t ucfg = {
-        .baud_rate = 115200,
-        .data_bits = 8,
-        .stop_bits = 1,
-        .parity = false
-    };
-    hal_uart_init(HAL_UART_0, &ucfg);
+    /* 3. UART0 console (already live from bootloader at 115200 8N1;
+     *    hal_uart_init only applies the software config). */
+    {
+        hal_uart_config_t ucfg = {
+            .baud_rate = 115200,
+            .data_bits = 8,
+            .stop_bits = 1,
+            .parity = false,
+        };
+        hal_uart_init(HAL_UART_0, &ucfg);
+    }
+    print_banner();
 
-    uart_print("\r\nLattice HAL bring-up " APP_VERSION "\r\n");
-    uart_print("BMP280 (SPI2) + LSM6DSO (SPI1) + 4x ESC (hal_pwm)\r\n");
-
-    /* PWM state was established before the UART could report, so print now. */
-    uart_print("PWM: ");
-    uart_print_u32(1000000U / PWM_PERIOD_US);
-    uart_print(" Hz, period=");
-    uart_print_u32(PWM_PERIOD_US);
-    uart_print(" us, idle=");
-    uart_print_u32(ESC_MIN_US);
-    uart_print(" us, max=");
-    uart_print_u32(ESC_MAX_US);
-    uart_print(" us -> ");
-    if (g_pwm_error == 0 && g_pwm_ready) {
-        uart_print("OK\r\n");
+    /* 4. iBUS RC receiver on UART1 (console stays on UART0). */
+    ret = ibus_init(HAL_UART_1);
+    if (ret != IBUS_OK) {
+        uart_print("WARNING: ibus_init() failed, RC link will be down\r\n");
     } else {
-        uart_print("FAILED (code ");
-        uart_print_int(g_pwm_error);
-        uart_print(")\r\n");
+        uart_print("iBUS: started on UART1\r\n");
     }
 
+    /* 5. IMU: auto-detect LSM6DSO (SPI) then MPU6050 (I2C). */
+    ret = imu_init();
+    if (ret != 0) {
+        uart_print("ERROR: imu_init() failed, IMU unavailable\r\n");
+    } else {
+        g_imu_ok = true;
+        g_imu_device = imu_device_selected();
+        print_imu_diagnostic();
+
+        /* MPU6050 needs a gyro/accel bias calibration with the board flat. */
+        if (g_imu_device == IMU_DEVICE_MPU6050) {
+            uart_print("MPU6050: calibrating - KEEP BOARD FLAT AND STILL\r\n");
+            ret = imu_calibrate();
+            if (ret != 0)
+                uart_print("WARNING: imu_calibrate() returned error, using zero offsets\r\n");
+            else
+                uart_print("MPU6050: calibration done\r\n");
+        }
+    }
+
+    /* 6. Barometer (BMP280) - non-fatal, telemetry only. */
     ret = barometer_init();
     if (ret != 0) {
-        uart_print("ERROR: barometer init failed (code ");
-        uart_print_int(ret);
-        uart_print(", chip ID 0x");
-        uart_print_hex8(bmp280_last_chip_id());
-        uart_print(", expected 0x58)\r\n");
+        uart_print("WARNING: barometer_init() failed, baro telemetry off\r\n");
     } else {
-        baro_ok = true;
-        uart_print("Barometer ready: forced mode, temp x2, pressure x16, IIR x16\r\n");
+        g_baro_ok = true;
+        uart_print("Barometer: up\r\n");
     }
 
-    imu_try_init();
+    /* 7. Control law initialisation. */
+    control_init();
+    uart_print("Control: angle + rate PIDs + Quad-X mixer ready\r\n");
 
-    motor_test_start();
+    return 0;
 }
 
 /* ============================================================================
- * APPLICATION UPDATE
+ * ARM / DISARM STATE MACHINE
  * ========================================================================== */
 
-static void app_update(void)
+static void update_arm_state(uint16_t throttle_us, uint16_t aux1_us, bool link_ok)
 {
+    if (!link_ok) {
+        if (g_armed) {
+            uart_print("SAFE: RC link lost, disarming\r\n");
+            g_armed = false;
+            reset_rate_pids();
+            esc_disarm();
+        }
+        return;
+    }
+
+    if (!g_armed) {
+        /* Arm: AUX1 high AND throttle at minimum. */
+        if (aux1_us > RC_ARM_AUX1_US && throttle_us <= RC_ARM_THROTTLE_MAX_US) {
+            uart_print("ARMED\r\n");
+            g_armed = true;
+            reset_rate_pids();
+        }
+    } else {
+        /* Disarm: throttle at minimum or AUX1 low. */
+        if (throttle_us <= RC_DISARM_THROTTLE_US || aux1_us <= RC_ARM_AUX1_US) {
+            uart_print("SAFE: disarmed\r\n");
+            g_armed = false;
+            reset_rate_pids();
+            esc_disarm();
+        }
+    }
+}
+
+/* ============================================================================
+ * CONTROL TICK (runs at CTRL_HZ)
+ * ========================================================================== */
+
+static void control_tick(uint32_t now_ms)
+{
+    static fix16_t g_roll_sp  = 0;
+    static fix16_t g_pitch_sp = 0;
+    static fix16_t g_yaw_rate_sp = 0;
+    static uint32_t g_last_telem = 0;
+
     int ret;
+    imu_data_t imu;
+    uint16_t ch[6];
+    bool link_ok;
+    uint32_t now_us;
 
-    if (baro_ok) {
-        barometer_data_t baro;
-
-        ret = barometer_update();
-        if (ret != 0) {
-            uart_print("ERROR: barometer read failed (code ");
-            uart_print_int(ret);
-            uart_print(")\r\n");
-        } else if (barometer_get_latest(&baro)) {
-            uart_print("temp=");
-            uart_print_centi(baro.temperature_centi_c);
-            uart_print(" C  pressure=");
-            uart_print_u32(baro.pressure_pa);
-            uart_print(" Pa  altitude=");
-            uart_print_int(baro.altitude_cm);
-            uart_print(" cm\r\n");
-        }
+    /* --- RC input -------------------------------------------------------- */
+    ret = ibus_update();                 /* never blocks (zero timeout) */
+    if (ret < 0 && ret != IBUS_OK) {
+        uart_print("WARNING: ibus_update() error\r\n");
     }
 
-    if (!imu_ok) {
-        static uint32_t retry_count = 0;
+    link_ok = ibus_link_ok(now_ms);
+    for (int i = 0; i < 6; i++)
+        ch[i] = ibus_read_channel((uint8_t)i);
 
-        if (++retry_count >= IMU_RETRY_LOOPS) {
-            retry_count = 0;
-            imu_try_init();
-        }
-    }
+    g_rc_link_ok = link_ok;
 
-    if (imu_ok) {
-        imu_data_t imu;
+    uint16_t throttle_us = ch[RC_CH_THROTTLE];
+    uint16_t aux1_us     = ch[RC_CH_AUX1];
 
+    update_arm_state(throttle_us, aux1_us, link_ok);
+
+    /* --- Sensors ---------------------------------------------------------- */
+    fix16_t gx = 0, gy = 0, gz = 0;
+    fix16_t ax = 0, ay = 0, az = 0;
+
+    if (g_imu_ok) {
         ret = imu_update();
-        if (ret < 0) {
-            uart_print("ERROR: IMU read failed (code ");
-            uart_print_int(ret);
-            uart_print(")\r\n");
-        } else if (imu_get_latest(&imu)) {
-            uart_print_milli3("gyro[dps]", imu.gyro_mdps);
-            uart_print_milli3(" | accel[g]", imu.accel_mg);
-            uart_print("\r\n");
+        if (ret >= 0) {   /* 0 = new data, positive = no new data, <0 = error */
+            if (imu_get_latest(&imu) && imu.valid) {
+                gx = mdps_to_fix16(imu.gyro_mdps[0]);
+                gy = mdps_to_fix16(imu.gyro_mdps[1]);
+                gz = mdps_to_fix16(imu.gyro_mdps[2]);
+                ax = mg_to_fix16(imu.accel_mg[0]);
+                ay = mg_to_fix16(imu.accel_mg[1]);
+                az = mg_to_fix16(imu.accel_mg[2]);
+            }
         }
     }
 
-    /* Report a PWM write failure once, when it first happens. */
-    if (g_pwm_error != 0 && g_pwm_ready) {
-        uart_print("ERROR: hal_pwm_write failed (code ");
-        uart_print_int(g_pwm_error);
-        uart_print(")\r\n");
-        g_pwm_ready = false;
+    attitude_update(&g_att, gx, gy, gz, ax, ay, az, DT_FIX16);
+
+    /* --- Setpoints from sticks ------------------------------------------ */
+    g_roll_sp  = rc_to_signed(ch[RC_CH_ROLL],    F16(ROLL_PITCH_SP_DEG));
+    g_pitch_sp = rc_to_signed(ch[RC_CH_PITCH],   F16(ROLL_PITCH_SP_DEG));
+    g_yaw_rate_sp = rc_to_signed(ch[RC_CH_YAW],  F16(YAW_RATE_SP_DPS));
+
+    /* --- Cascade: angle -> rate ----------------------------------------- */
+    fix16_t roll_rate_sp  = angle_update(&g_angle_roll,  g_roll_sp,  g_att.roll);
+    fix16_t pitch_rate_sp = angle_update(&g_angle_pitch, g_pitch_sp, g_att.pitch);
+    fix16_t yaw_rate_sp   = g_yaw_rate_sp;   /* direct yaw-rate command */
+
+    /* --- Rate PIDs: rate error -> torque command (-1..+1) -------------- */
+    fix16_t roll_cmd  = pid_update(&g_pid_roll,  roll_rate_sp,  gx, DT_FIX16);
+    fix16_t pitch_cmd = pid_update(&g_pid_pitch, pitch_rate_sp, gy, DT_FIX16);
+    fix16_t yaw_cmd   = pid_update(&g_pid_yaw,   yaw_rate_sp,   gz, DT_FIX16);
+
+    /* --- Mixer + ESC output -------------------------------------------- */
+    fix16_t throttle = g_armed ? rc_to_throttle(throttle_us) : 0;
+    fix16_t out[MIXER_MOTORS];
+
+    mixer_update(&g_mixer, throttle, roll_cmd, pitch_cmd, yaw_cmd, out);
+
+    uint16_t motor_us[ESC_MOTOR_COUNT];
+    for (int i = 0; i < MIXER_MOTORS; i++) {
+        int32_t us = mixer_to_us(out[i]);
+        if (us < (int32_t)ESC_MIN_US) us = (int32_t)ESC_MIN_US;
+        if (us > (int32_t)ESC_MAX_US) us = (int32_t)ESC_MAX_US;
+        motor_us[i] = (uint16_t)us;
     }
 
-    /* Motor test step machine + current outputs */
-    motor_test_update();
-    uart_print_motors();
+    if (g_armed && g_rc_link_ok)
+        esc_write(motor_us);
+    else
+        esc_write_all(ESC_MIN_US);
+
+    /* --- Telemetry ------------------------------------------------------- */
+    now_us = hal_time_us();
+    if ((uint32_t)(now_us - g_last_telem) >= (uint32_t)TELEMETRY_PERIOD_MS * 1000U) {
+        g_last_telem = now_us;
+
+        uart_print("rc[roll=");
+        uart_print_u32(ch[RC_CH_ROLL]);
+        uart_print(" pitch=");
+        uart_print_u32(ch[RC_CH_PITCH]);
+        uart_print(" thr=");
+        uart_print_u32(ch[RC_CH_THROTTLE]);
+        uart_print(" yaw=");
+        uart_print_u32(ch[RC_CH_YAW]);
+        uart_print(" aux1=");
+        uart_print_u32(ch[RC_CH_AUX1]);
+        uart_print("] ");
+
+        uart_print("imu_dev=");
+        uart_print(imu_device_name());
+        uart_print(" armed=");
+        uart_print(g_armed ? "1" : "0");
+        uart_print(" link=");
+        uart_print(g_rc_link_ok ? "1" : "0");
+        uart_print("\r\n");
+
+        if (g_baro_ok) {
+            barometer_update();
+            barometer_data_t baro;
+            if (barometer_get_latest(&baro)) {
+                uart_print("baro temp=");
+                uart_print_i32(baro.temperature_centi_c);
+                uart_print(" cPa press=");
+                uart_print_u32(baro.pressure_pa);
+                uart_print(" Pa alt=");
+                uart_print_i32(baro.altitude_cm);
+                uart_print(" cm\r\n");
+            }
+        }
+    }
 }
 
 /* ============================================================================
@@ -463,30 +525,48 @@ static void app_update(void)
 int main(void)
 {
     bool led_on = false;
+    uint32_t last_led_ms;
+    uint32_t next_tick_us;
 
-    app_init();
+    /* System initialisation (ESCs first, then sensors, then control laws). */
+    if (system_init() != 0) {
+        uart_print("FATAL: system_init() failed, halting with motors disarmed\r\n");
+        esc_disarm();
+        for (;;) {
+            hal_gpio_write(LED_PIN, led_on ? HAL_GPIO_LEVEL_HIGH
+                                           : HAL_GPIO_LEVEL_LOW);
+            hal_timer_delay_ms(200);
+            led_on = !led_on;
+        }
+    }
 
-    while (1) {
-        app_update();
+    uart_print("Entering control loop (4 ms tick).  Sticks: arm with AUX1 + throttle down.\r\n");
 
-        /*
-         * Heartbeat LED.  State is tracked here rather than with
-         * hal_gpio_toggle(): the BSP's GPIO_read_pin() switches the pin to
-         * input, which would leave the LED floating.
-         */
-        led_on = !led_on;
-        hal_gpio_write(LED_PIN, led_on ? HAL_GPIO_LEVEL_HIGH : HAL_GPIO_LEVEL_LOW);
-        hal_timer_delay_ms(LOOP_PERIOD_MS);
+    last_led_ms = (uint32_t)hal_time_ms();
+    next_tick_us = hal_time_us();
+
+    for (;;)
+    {
+        /* Fixed-rate control tick.  Spin until the next tick is due so the
+         * loop runs at CTRL_HZ regardless of how long the tick takes. */
+        uint32_t now_us = hal_time_us();
+        if ((uint32_t)(now_us - next_tick_us) < CTRL_PERIOD_US)
+            continue;
+
+        next_tick_us += CTRL_PERIOD_US;
+
+        control_tick((uint32_t)(hal_time_ms()));
+
+        /* --- Heartbeat LED --------------------------------------------- */
+        uint32_t now_ms = (uint32_t)hal_time_ms();
+        if ((uint32_t)(now_ms - last_led_ms) >= LED_PERIOD_MS) {
+            last_led_ms = now_ms;
+            led_on = !led_on;
+            hal_gpio_write(LED_PIN,
+                           led_on ? HAL_GPIO_LEVEL_HIGH
+                                  : HAL_GPIO_LEVEL_LOW);
+        }
     }
 
     return 0;
 }
-
-/* ============================================================================
- * FREERTOS HOOKS
- * ========================================================================== */
-
-void vApplicationMallocFailedHook(void) { for (;;); }
-void vApplicationIdleHook(void) { }
-void vApplicationTickHook(void) { }
-/* vApplicationStackOverflowHook is provided by platform/thejas32/board/board.c */
