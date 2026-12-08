@@ -99,6 +99,13 @@
 #define ORCH_YAW_D_CUTOFF_HZ        F16(40.0)
 
 #define ORCH_MIXER_IDLE             F16(0.05)   /* 1050 us at zero throttle   */
+
+/* Below this throttle the attitude corrections are not applied and the PID
+ * integrators are held at zero: armed with the stick at the bottom, every
+ * motor sits at idle.  Without it the controller fights any angle error
+ * (uneven ground, untrimmed sticks) at zero throttle - measured props-off:
+ * 1800..2000 us on some motors with the throttle stick down. */
+#define ORCH_LOW_THROTTLE           F16(0.05)
 #define ORCH_SETPOINT_LIMIT_DEG     F16(45.0)
 #define ORCH_YAW_RATE_LIMIT_DPS     F16(180.0)
 
@@ -634,6 +641,18 @@ static void control_update(uint32_t dt_us)
 
     fix16_t throttle =
         (g_orch.state == ORCH_STATE_ARMED) ? g_orch.throttle : 0;
+
+    /* Not armed, or armed with the throttle at the bottom: motors at idle,
+     * no corrections, and no integral build-up while sitting on the ground. */
+    if (throttle < ORCH_LOW_THROTTLE)
+    {
+        roll_cmd  = 0;
+        pitch_cmd = 0;
+        yaw_cmd   = 0;
+        g_orch.rate_roll.integral  = 0;
+        g_orch.rate_pitch.integral = 0;
+        g_orch.rate_yaw.integral   = 0;
+    }
 
     mixer_update(&g_orch.mixer, throttle,
                  roll_cmd, pitch_cmd, yaw_cmd,
