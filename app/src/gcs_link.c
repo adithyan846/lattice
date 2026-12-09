@@ -328,6 +328,24 @@ static void handle_line(char *line)
             send_ack("MOTOR");
         }
     }
+#ifdef LATTICE_HANG_TEST
+    /* Bench test of the ESC hang guard, PROPS OFF.  Only in a build made with
+     * EXTRA_CFLAGS=-DLATTICE_HANG_TEST.  Freezes the firmware while armed:
+     * the motors must stop within ~0.2 s + the ESC's signal-loss time. */
+    else if (!strcmp(cmd, "HANGTEST"))
+    {
+        if (!orchestrator_is_armed())
+        {
+            send_nak("HANGTEST", "arm first (PROPS OFF)");
+        }
+        else
+        {
+            static const char msg[] = "\r\n[HANGTEST] firmware frozen now - motors must stop\r\n";
+            hal_uart_write(GCS_UART, (const uint8_t *)msg, sizeof(msg) - 1U);
+            for (;;) { }
+        }
+    }
+#endif
     else
     {
         send_nak(cmd, "unknown, try HELP");

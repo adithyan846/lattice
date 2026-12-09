@@ -233,7 +233,7 @@ COMMON_FLAGS := \
 
 OPT ?= -Og -g
 
-CFLAGS      := $(COMMON_FLAGS) $(INCLUDES) $(OPT) -std=gnu11 -MMD -MP
+CFLAGS      := $(COMMON_FLAGS) $(INCLUDES) $(OPT) -std=gnu11 -MMD -MP $(EXTRA_CFLAGS)
 ifeq ($(WITH_FREERTOS),1)
     CFLAGS += -DWITH_FREERTOS
 endif

@@ -171,7 +171,7 @@ static preflight_status_t check_esc(bool init_ok)
         return PREFLIGHT_FAIL;
     }
 
-    pr_result("ESC", PREFLIGHT_PASS, "4 outputs at 1000 us (motors stopped), 50 Hz");
+    pr_result("ESC", PREFLIGHT_PASS, "4 outputs at 1000 us (motors stopped)");
     return PREFLIGHT_PASS;
 }
 

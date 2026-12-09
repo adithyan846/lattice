@@ -35,6 +35,9 @@ typedef struct {
 
 static pwm_state_t g_pwm[HAL_PWM_CHANNEL_COUNT];
 
+/* 0 = continuous, else frames per write in one-shot mode (hang guard). */
+static uint32_t g_auto_stop_frames = 0;
+
 static bool pwm_ch_valid(hal_pwm_ch_t ch)
 {
     return (unsigned)ch < HAL_PWM_CHANNEL_COUNT;
@@ -51,8 +54,9 @@ static void pwm_program(uint32_t ch)
     const pwm_state_t *s = &g_pwm[ch];
 
     PWMC_Set_OnOffTime((UC)ch, us_to_ticks(s->pulse_us));
-    PWMC_init((UC)ch, PWM_CONTINUOUS_MODE, PWM_LEFT_ALIGN, PWM_LOC_INTR_DIS,
-              s->idle_high ? PWM_OPC_HIGH : PWM_OPC_LOW, (US)0);
+    UC mode = (g_auto_stop_frames != 0U) ? PWM_ONE_SHORT_MODE : PWM_CONTINUOUS_MODE;
+    PWMC_init((UC)ch, mode, PWM_LEFT_ALIGN, PWM_LOC_INTR_DIS,
+              s->idle_high ? PWM_OPC_HIGH : PWM_OPC_LOW, (US)g_auto_stop_frames);
     PWMC_Set_Period((UC)ch, us_to_ticks(s->period_us));
 }
 
@@ -120,6 +124,14 @@ int hal_pwm_set_pulse_us(hal_pwm_ch_t ch, uint32_t pulse_us)
 
     g_pwm[ch].pulse_us = pulse_us;
     pwm_reload(1UL << ch);
+    return 0;
+}
+
+int hal_pwm_set_auto_stop(uint32_t frames)
+{
+    if (frames > 0xFFFFU)                       /* 16-bit RepeatCount field */
+        return -EINVAL;
+    g_auto_stop_frames = frames;
     return 0;
 }
 

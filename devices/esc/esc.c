@@ -5,7 +5,7 @@
  * DESCRIPTION     : Quad ESC output device driver
  *
  * Responsibilities:
- *   - Configure four PWM channels as 50 Hz ESC outputs
+ *   - Configure four PWM channels as ESC outputs (5 ms frame, see esc.h)
  *   - Clamp pulse widths to the safe 1000..2000 us range
  *   - Update all motors together in one controller cycle
  *   - Keep the last written pulse widths for diagnostics / control code
@@ -155,6 +155,12 @@ int esc_set_pulse_us(uint8_t motor, uint16_t pulse_us)
     frame[motor] = pulse_us;
 
     return esc_write(frame);
+}
+
+int esc_set_hang_guard(bool on)
+{
+    return hal_pwm_set_auto_stop(on ? ESC_HANG_GUARD_FRAMES : 0U) == 0
+           ? ESC_OK : ESC_ERR_PWM;
 }
 
 int esc_disarm(void)

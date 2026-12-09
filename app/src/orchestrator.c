@@ -11,9 +11,9 @@
  *
  *   barometer interface -> pressure / temperature / altitude telemetry
  *
- * The loop runs at ORCH_CONTROL_HZ.  ESC frames are refreshed at 50 Hz, which
- * matches the 20 ms servo/ESC period.  Motors are held at 1000 us until the
- * application explicitly arms them.
+ * The loop runs at ORCH_CONTROL_HZ.  While armed the ESCs are written every
+ * 2nd tick (250 Hz, see devices/esc/esc.h FRAME TIMING).  Motors are held at
+ * 1000 us until the application explicitly arms them.
  *
  * Everything is integer-only.  No floating point is used at run time.
  *
@@ -52,7 +52,13 @@
 #define ORCH_CONTROL_HZ             500U
 #define ORCH_CONTROL_PERIOD_US      (1000000U / ORCH_CONTROL_HZ)
 
-#define ORCH_ESC_PERIOD_US          20000U      /* 50 Hz, one ESC frame       */
+/* ESC writes every 2nd tick = 4 ms (250 Hz).  The threshold is 1.5 ticks so
+ * tick jitter of a few us can never turn "2 ticks" into "3 ticks".  A write
+ * restarts the PWM frame, so writes must stay > 2 ms (longest pulse) apart:
+ * never write every tick.  (Was 20 ms / 50 Hz: up to 20 ms motor latency.) */
+#define ORCH_ESC_WRITE_TICKS        2U
+#define ORCH_ESC_PERIOD_US          (ORCH_CONTROL_PERIOD_US * ORCH_ESC_WRITE_TICKS)
+#define ORCH_ESC_MIN_GAP_US         (ORCH_CONTROL_PERIOD_US * 3U / 2U)
 #define ORCH_TELEMETRY_PERIOD_US    500000U     /* 2 Hz console status        */
 #define ORCH_BARO_PERIOD_US         1000000U    /* 1 Hz slow sensor           */
 #define ORCH_BARO_RETRY_US          5000000U
@@ -60,7 +66,7 @@
 
 #define ORCH_IMU_ERROR_LIMIT        5U
 #define ORCH_DT_MIN_US              500U
-#define ORCH_DT_MAX_US              20000U      /* 50 Hz, the ESC frame       */
+#define ORCH_DT_MAX_US              20000U      /* clamp after a stall        */
 
 /* ============================================================================
  * GYRO CALIBRATION
@@ -90,6 +96,17 @@
 #define ORCH_RATE_I_LIMIT           F16(0.30)
 #define ORCH_RATE_OUT_LIMIT         F16(0.50)
 #define ORCH_RATE_D_CUTOFF_HZ       F16(40.0)
+
+/* Gyro low-pass before the attitude estimate and the rate PIDs.  With props
+ * on, motor/prop vibration (hundreds of Hz) reaches the IMU; sampled at the
+ * 500 Hz loop rate it would alias into the control band and make the PIDs
+ * (and motors) twitch.  80 Hz keeps the delay small (~2 ms) for a small quad.
+ * First-order only: tune or add a notch after looking at real flight data. */
+#define ORCH_GYRO_LPF_HZ            F16(80.0)
+
+/* Refuse to arm when the frame is tilted more than this: arming on a slope
+ * makes the angle loop lean the drone into the take-off. */
+#define ORCH_ARM_MAX_TILT_DEG       F16(25.0)
 
 #define ORCH_YAW_KP                 F16(0.008)
 #define ORCH_YAW_KI                 F16(0.004)
@@ -171,6 +188,8 @@ typedef struct
 
     /* Control stack */
     attitude_t attitude;
+    pt1_t gyro_lpf[3];
+    bool gyro_lpf_primed;
     gyro_cal_t gyro_cal[3];
     angle_ctrl_t angle_roll;
     angle_ctrl_t angle_pitch;
@@ -380,6 +399,9 @@ static void set_state(orchestrator_state_t state)
 
         g_orch.last_esc_us = 0;
         g_orch.esc_disarmed = false;
+
+        /* Pulses stop by themselves 200 ms after the last write. */
+        (void)esc_set_hang_guard(true);
     }
     else
     {
@@ -387,6 +409,10 @@ static void set_state(orchestrator_state_t state)
          * or a disarm cannot be followed by an automatic re-arm. */
         g_orch.arm_request = false;
     }
+
+    /* Continuous output again BEFORE the disarm write below. */
+    if (state != ORCH_STATE_ARMED)
+        (void)esc_set_hang_guard(false);
 
     if (state != ORCH_STATE_ARMED && g_orch.esc_ok)
     {
@@ -441,6 +467,14 @@ void orchestrator_request_arm(bool arm)
     if (g_orch.throttle > 0)
     {
         arm_refused("throttle must be zero");
+        return;
+    }
+
+    fix16_t roll  = g_orch.attitude.roll  < 0 ? -g_orch.attitude.roll  : g_orch.attitude.roll;
+    fix16_t pitch = g_orch.attitude.pitch < 0 ? -g_orch.attitude.pitch : g_orch.attitude.pitch;
+    if (roll > ORCH_ARM_MAX_TILT_DEG || pitch > ORCH_ARM_MAX_TILT_DEG)
+    {
+        arm_refused("tilted more than 25 deg - put it on level ground");
         return;
     }
 
@@ -539,6 +573,10 @@ static void control_init(void)
 
     mixer_init_quadx(&g_orch.mixer, ORCH_MIXER_IDLE);
 
+    for (uint32_t axis = 0; axis < 3; axis++)
+        pt1_init(&g_orch.gyro_lpf[axis], ORCH_GYRO_LPF_HZ, dt);
+    g_orch.gyro_lpf_primed = false;
+
     reset_pids();
 }
 
@@ -613,6 +651,18 @@ static void control_update(uint32_t dt_us)
                                 milli_to_fix16(g_orch.imu.gyro_mdps[1]));
     fix16_t gz = gyro_cal_apply(&g_orch.gyro_cal[2],
                                 milli_to_fix16(g_orch.imu.gyro_mdps[2]));
+
+    /* Start the filters from the first reading, not from zero. */
+    if (!g_orch.gyro_lpf_primed)
+    {
+        g_orch.gyro_lpf[0].state = gx;
+        g_orch.gyro_lpf[1].state = gy;
+        g_orch.gyro_lpf[2].state = gz;
+        g_orch.gyro_lpf_primed = true;
+    }
+    gx = pt1_apply(&g_orch.gyro_lpf[0], gx);
+    gy = pt1_apply(&g_orch.gyro_lpf[1], gy);
+    gz = pt1_apply(&g_orch.gyro_lpf[2], gz);
 
     fix16_t ax = milli_to_fix16(g_orch.imu.accel_mg[0]);
     fix16_t ay = milli_to_fix16(g_orch.imu.accel_mg[1]);
@@ -794,7 +844,7 @@ static void imu_service(uint32_t now, bool *new_sample)
 static void baro_service(uint32_t now)
 {
     /* A forced BMP280 conversion blocks for ~50 ms.  While armed that would
-     * starve the 500 Hz control loop and the 50 Hz ESC frame, and altitude is
+     * starve the 500 Hz control loop and the 250 Hz ESC writes, and altitude is
      * not used by the control cascade yet, so sample only when disarmed. */
     if (g_orch.state == ORCH_STATE_ARMED)
         return;
@@ -846,7 +896,7 @@ static void esc_service(uint32_t now)
     if (g_orch.state == ORCH_STATE_ARMED)
     {
         if (g_orch.last_esc_us != 0 &&
-            !time_reached(now, g_orch.last_esc_us + ORCH_ESC_PERIOD_US))
+            !time_reached(now, g_orch.last_esc_us + ORCH_ESC_MIN_GAP_US))
         {
             return;
         }
@@ -1018,7 +1068,11 @@ static void telemetry_service(uint32_t now)
 
     g_orch.last_telemetry_us = now;
 
-    if (!g_text_status)
+    /* Never while armed: hal_uart_write() blocks per byte, and a ~180-char
+     * line at 115200 baud stalls the control loop for ~15 ms twice a second
+     * (a twitch in flight).  The GCS link keeps streaming while armed - it
+     * sends a few bytes per loop pass without blocking. */
+    if (!g_text_status || g_orch.state == ORCH_STATE_ARMED)
         return;
 
     console_print("state=");
