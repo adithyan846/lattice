@@ -1,0 +1,537 @@
+/***********************************************************************************
+ * FILE ID         : gcs_link.c
+ * PROJECT         : LATTICE - ARIES V3
+ * DESCRIPTION     : Simple ground-station link (see gcs_link.h for the protocol)
+ *
+ * Motor test safety rules (all must hold, checked on every command and every
+ * loop pass while a motor is spinning):
+ *   - flight control is DISARMED (or still in BOOT with no IMU)
+ *   - the RC arm switch is not on
+ *   - pulse is limited to 1000..GCS_MOTOR_MAX_US
+ *   - only one motor at a time
+ *   - stops by itself if the PC goes quiet for GCS_MOTOR_TIMEOUT_MS
+ *   >>> PROPS OFF <<<
+ ***********************************************************************************/
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+
+#include "gcs_link.h"
+#include "orchestrator.h"
+#include "hal_uart.h"
+#include "hal_timer.h"
+#include "imu.h"
+#include "barometer.h"
+#include "ibus.h"
+#include "esc.h"
+#include "fix16.h"
+
+#define GCS_VERSION             "1"
+#define GCS_UART                HAL_UART_0
+
+#define GCS_HB_PERIOD_MS        500U
+#define GCS_ATT_PERIOD_MS       100U
+#define GCS_RC_PERIOD_MS        100U
+#define GCS_MOT_PERIOD_MS       200U
+#define GCS_BAR_PERIOD_MS       500U
+
+#define GCS_MOTOR_MAX_US        1300U
+#define GCS_MOTOR_TIMEOUT_MS    2000U
+#define GCS_ARM_SWITCH_US       1500U
+
+#define GCS_TX_BYTES_PER_PASS   8U      /* keeps each loop pass short */
+#define GCS_TX_BUF              1024U   /* power of two */
+#define GCS_RX_LINE             48U
+
+/* ============================================================================
+ * STATE
+ * ========================================================================== */
+
+static struct
+{
+    uint8_t  tx[GCS_TX_BUF];
+    uint32_t tx_head, tx_tail;
+
+    char     rx[GCS_RX_LINE];
+    uint32_t rx_len;
+    bool     rx_overflow;
+
+    uint32_t last_hb, last_att, last_rc, last_mot, last_bar;
+
+    bool     standalone;        /* flight control not running */
+    bool     pc_connected;      /* HELLO received from the PC app */
+    uint32_t last_baro_poll;
+
+    int8_t   test_motor;        /* -1 = none, else 0..3 */
+    uint16_t test_us;
+    uint32_t test_last_cmd_ms;
+} g;
+
+/* ============================================================================
+ * OUTPUT: ring buffer drained a few bytes per loop pass
+ * ========================================================================== */
+
+static uint32_t tx_free(void)
+{
+    return GCS_TX_BUF - (g.tx_head - g.tx_tail);
+}
+
+static void tx_push(const char *s, uint32_t n)
+{
+    if (n > tx_free())
+        return;                         /* drop whole line rather than split it */
+    for (uint32_t i = 0; i < n; i++)
+        g.tx[(g.tx_head++) & (GCS_TX_BUF - 1U)] = (uint8_t)s[i];
+}
+
+static void tx_drain(void)
+{
+    uint8_t chunk[GCS_TX_BYTES_PER_PASS];
+    uint32_t n = 0;
+    while (n < GCS_TX_BYTES_PER_PASS && g.tx_tail != g.tx_head)
+        chunk[n++] = g.tx[(g.tx_tail++) & (GCS_TX_BUF - 1U)];
+    if (n > 0)
+        hal_uart_write(GCS_UART, chunk, n);
+}
+
+/* Line builder: $TYPE,a,b,c*CS\r\n */
+typedef struct
+{
+    char     buf[128];
+    uint32_t len;
+} line_t;
+
+static void ln_char(line_t *l, char c)
+{
+    if (l->len < sizeof(l->buf) - 6U)
+        l->buf[l->len++] = c;
+}
+
+static void ln_str(line_t *l, const char *s)
+{
+    while (s != NULL && *s)
+        ln_char(l, *s++);
+}
+
+static void ln_i32(line_t *l, int32_t v)
+{
+    char t[12];
+    int i = 0;
+    uint32_t u = (v < 0) ? (uint32_t)(-(int64_t)v) : (uint32_t)v;
+    if (v < 0)
+        ln_char(l, '-');
+    do { t[i++] = (char)('0' + (u % 10U)); u /= 10U; } while (u);
+    while (i)
+        ln_char(l, t[--i]);
+}
+
+static void ln_begin(line_t *l, const char *type)
+{
+    l->len = 0;
+    ln_char(l, '$');
+    ln_str(l, type);
+}
+
+static void ln_field_i(line_t *l, int32_t v)  { ln_char(l, ','); ln_i32(l, v); }
+static void ln_field_s(line_t *l, const char *s) { ln_char(l, ','); ln_str(l, s); }
+
+static void ln_send(line_t *l)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    uint8_t cs = 0;
+    for (uint32_t i = 1; i < l->len; i++)
+        cs ^= (uint8_t)l->buf[i];
+    l->buf[l->len++] = '*';
+    l->buf[l->len++] = hex[cs >> 4];
+    l->buf[l->len++] = hex[cs & 15U];
+    l->buf[l->len++] = '\r';
+    l->buf[l->len++] = '\n';
+    tx_push(l->buf, l->len);
+}
+
+static void send_ack(const char *cmd)
+{
+    line_t l;
+    ln_begin(&l, "ACK");
+    ln_field_s(&l, cmd);
+    ln_send(&l);
+}
+
+static void send_nak(const char *cmd, const char *why)
+{
+    line_t l;
+    ln_begin(&l, "NAK");
+    ln_field_s(&l, cmd);
+    ln_field_s(&l, why);
+    ln_send(&l);
+}
+
+/* ============================================================================
+ * MOTOR TEST
+ * ========================================================================== */
+
+static bool rc_arm_switch_on(void)
+{
+    return ibus_link_ok((uint32_t)hal_time_ms()) &&
+           ibus_read_channel(IBUS_CH_AUX1) > GCS_ARM_SWITCH_US;
+}
+
+/* NULL if a motor may spin now, else the reason it may not. */
+static const char *motor_block_reason(void)
+{
+    orchestrator_state_t s = orchestrator_state();
+    if (!g.standalone && s != ORCH_STATE_DISARMED && s != ORCH_STATE_BOOT)
+        return "not disarmed";
+    if (rc_arm_switch_on())
+        return "arm switch on";
+    if (!esc_is_ready())
+        return "esc not ready";
+    return NULL;
+}
+
+static void motor_stop(void)
+{
+    if (g.test_motor >= 0)
+        (void)esc_disarm();
+    g.test_motor = -1;
+    g.test_us = 1000U;
+}
+
+static void motor_service(uint32_t now_ms)
+{
+    if (g.test_motor < 0)
+        return;
+
+    if (motor_block_reason() != NULL ||
+        (uint32_t)(now_ms - g.test_last_cmd_ms) > GCS_MOTOR_TIMEOUT_MS)
+    {
+        motor_stop();
+        send_nak("MOTOR", "stopped");
+    }
+}
+
+/* ============================================================================
+ * INPUT: commands
+ * ========================================================================== */
+
+static void upcase(char *s)
+{
+    for (; *s; s++)
+        if (*s >= 'a' && *s <= 'z')
+            *s = (char)(*s - 'a' + 'A');
+}
+
+/* Next space-separated word; returns pointer after it. */
+static char *word(char *s, char **out)
+{
+    while (*s == ' ')
+        s++;
+    *out = s;
+    while (*s && *s != ' ')
+        s++;
+    if (*s)
+        *s++ = '\0';
+    return s;
+}
+
+static bool parse_u32(const char *s, uint32_t *v)
+{
+    uint32_t r = 0;
+    if (*s == '\0')
+        return false;
+    for (; *s; s++)
+    {
+        if (*s < '0' || *s > '9' || r > 100000U)
+            return false;
+        r = r * 10U + (uint32_t)(*s - '0');
+    }
+    *v = r;
+    return true;
+}
+
+static void cmd_help(void)
+{
+    static const char *const help =
+        "Lattice GCS link commands:\r\n"
+        "  HELLO        start link (quiet text status)\r\n"
+        "  PING         check the link\r\n"
+        "  MOTOR n us   spin motor n=1..4 at 1000..1300 us, PROPS OFF\r\n"
+        "               (repeat within 2 s or it stops)\r\n"
+        "  STOP         all motors to 1000 us\r\n"
+        "  TEXT ON|OFF  orchestrator text status lines\r\n";
+    tx_push(help, (uint32_t)strlen(help));
+}
+
+static void handle_line(char *line)
+{
+    char *cmd, *a1, *a2;
+    upcase(line);
+    char *rest = word(line, &cmd);
+    rest = word(rest, &a1);
+    (void)word(rest, &a2);
+
+    if (cmd[0] == '\0')
+        return;
+
+    if (!strcmp(cmd, "HELLO"))
+    {
+        orchestrator_set_text_status(false);
+        g.pc_connected = true;
+        send_ack("HELLO");
+    }
+    else if (!strcmp(cmd, "PING"))
+    {
+        send_ack("PING");
+    }
+    else if (!strcmp(cmd, "HELP"))
+    {
+        cmd_help();
+    }
+    else if (!strcmp(cmd, "TEXT"))
+    {
+        if (!strcmp(a1, "ON"))       { orchestrator_set_text_status(true);  send_ack("TEXT"); }
+        else if (!strcmp(a1, "OFF")) { orchestrator_set_text_status(false); send_ack("TEXT"); }
+        else                         send_nak("TEXT", "use ON or OFF");
+    }
+    else if (!strcmp(cmd, "STOP"))
+    {
+        motor_stop();
+        (void)esc_disarm();
+        send_ack("STOP");
+    }
+    else if (!strcmp(cmd, "MOTOR"))
+    {
+        uint32_t n, us;
+        const char *why = motor_block_reason();
+
+        if (!parse_u32(a1, &n) || n < 1U || n > 4U)
+            send_nak("MOTOR", "motor must be 1..4");
+        else if (!parse_u32(a2, &us) || us < 1000U || us > GCS_MOTOR_MAX_US)
+            send_nak("MOTOR", "us must be 1000..1300");
+        else if (why != NULL)
+            send_nak("MOTOR", why);
+        else
+        {
+            int8_t m = (int8_t)(n - 1U);
+            if (g.test_motor >= 0 && g.test_motor != m)
+                (void)esc_disarm();             /* one motor at a time */
+            if (esc_set_pulse_us((uint8_t)m, (uint16_t)us) != ESC_OK)
+            {
+                send_nak("MOTOR", "esc write failed");
+                motor_stop();
+                return;
+            }
+            g.test_motor = (us > 1000U) ? m : -1;
+            g.test_us = (uint16_t)us;
+            g.test_last_cmd_ms = (uint32_t)hal_time_ms();
+            send_ack("MOTOR");
+        }
+    }
+#ifdef LATTICE_HANG_TEST
+    /* Bench test of the ESC hang guard, PROPS OFF.  Only in a build made with
+     * EXTRA_CFLAGS=-DLATTICE_HANG_TEST.  Freezes the firmware while armed:
+     * the motors must stop within ~0.2 s + the ESC's signal-loss time. */
+    else if (!strcmp(cmd, "HANGTEST"))
+    {
+        if (!orchestrator_is_armed())
+        {
+            send_nak("HANGTEST", "arm first (PROPS OFF)");
+        }
+        else
+        {
+            static const char msg[] = "\r\n[HANGTEST] firmware frozen now - motors must stop\r\n";
+            hal_uart_write(GCS_UART, (const uint8_t *)msg, sizeof(msg) - 1U);
+            for (;;) { }
+        }
+    }
+#endif
+    else
+    {
+        send_nak(cmd, "unknown, try HELP");
+    }
+}
+
+static void rx_service(void)
+{
+    uint8_t buf[16];
+    int n = hal_uart_read(GCS_UART, buf, sizeof(buf), 0);
+
+    for (int i = 0; i < n; i++)
+    {
+        char c = (char)buf[i];
+        if (c == '\r' || c == '\n')
+        {
+            if (g.rx_len > 0 && !g.rx_overflow)
+            {
+                g.rx[g.rx_len] = '\0';
+                handle_line(g.rx);
+            }
+            g.rx_len = 0;
+            g.rx_overflow = false;
+        }
+        else if (g.rx_len < GCS_RX_LINE - 1U)
+        {
+            g.rx[g.rx_len++] = c;
+        }
+        else
+        {
+            g.rx_overflow = true;       /* ignore over-long lines */
+        }
+    }
+}
+
+/* ============================================================================
+ * PERIODIC MESSAGES
+ * ========================================================================== */
+
+static bool due(uint32_t *last, uint32_t now, uint32_t period)
+{
+    if ((uint32_t)(now - *last) < period)
+        return false;
+    *last = now;
+    return true;
+}
+
+static int32_t fix_to_centi(fix16_t v)
+{
+    return (int32_t)(((int64_t)v * 100) >> 16);
+}
+
+/* Standalone mode: poll the sensors ourselves and estimate tilt from
+ * gravity only (no gyro fusion - enough to see the board move). */
+static void standalone_poll(uint32_t now_ms, orchestrator_status_t *st)
+{
+    imu_data_t d;
+
+    (void)imu_update();
+    (void)ibus_update();
+    if ((uint32_t)(now_ms - g.last_baro_poll) >= 50U)
+    {
+        g.last_baro_poll = now_ms;
+        (void)barometer_update();
+    }
+
+    st->imu_ok = imu_get_latest(&d) && d.valid;
+    st->imu_name = imu_device_name();
+    st->roll_deg = 0;
+    st->pitch_deg = 0;
+    if (st->imu_ok)
+    {
+        fix16_t ax = (fix16_t)(((int64_t)d.accel_mg[0] << 16) / 1000);
+        fix16_t ay = (fix16_t)(((int64_t)d.accel_mg[1] << 16) / 1000);
+        fix16_t az = (fix16_t)(((int64_t)d.accel_mg[2] << 16) / 1000);
+        fix16_t yz = fix16_sqrt(fix16_add(fix16_mul(ay, ay), fix16_mul(az, az)));
+        /* same formulas as control/attitude.c (FRD, z down) */
+        st->roll_deg  = fix16_atan2(fix16_sub(0, ay), fix16_sub(0, az));
+        st->pitch_deg = fix16_atan2(ax, yz);
+    }
+    barometer_data_t b;
+    st->baro_ok = barometer_get_latest(&b) && b.valid;
+}
+
+static void send_periodic(uint32_t now_ms)
+{
+    line_t l;
+    orchestrator_status_t st;
+    orchestrator_get_status(&st);
+    if (g.standalone)
+        standalone_poll(now_ms, &st);
+
+    if (due(&g.last_hb, now_ms, GCS_HB_PERIOD_MS))
+    {
+        ln_begin(&l, "HB");
+        ln_field_s(&l, g.standalone ? "NOT_SAFE" : orchestrator_state_name());
+        ln_field_i(&l, (int32_t)(now_ms / 1000U));
+        ln_field_s(&l, GCS_VERSION);
+        ln_send(&l);
+
+        ln_begin(&l, "SYS");
+        ln_field_i(&l, esc_is_ready() ? 1 : 0);
+        ln_field_i(&l, st.imu_ok ? 1 : 0);
+        ln_field_s(&l, st.imu_ok ? st.imu_name : "none");
+        ln_field_i(&l, st.baro_ok ? 1 : 0);
+        ln_field_i(&l, ibus_link_ok(now_ms) ? 1 : 0);
+        ln_send(&l);
+    }
+
+    if (due(&g.last_att, now_ms, GCS_ATT_PERIOD_MS))
+    {
+        imu_data_t d;
+        bool have = imu_get_latest(&d) && d.valid;
+        ln_begin(&l, "ATT");
+        ln_field_i(&l, fix_to_centi(st.roll_deg));
+        ln_field_i(&l, fix_to_centi(st.pitch_deg));
+        for (int i = 0; i < 3; i++)
+            ln_field_i(&l, have ? d.gyro_mdps[i] / 100 : 0);
+        for (int i = 0; i < 3; i++)
+            ln_field_i(&l, have ? d.accel_mg[i] : 0);
+        ln_send(&l);
+    }
+
+    if (due(&g.last_rc, now_ms, GCS_RC_PERIOD_MS))
+    {
+        ln_begin(&l, "RC");
+        ln_field_i(&l, ibus_link_ok(now_ms) ? 1 : 0);
+        for (uint8_t c = 0; c < 6; c++)
+            ln_field_i(&l, ibus_read_channel(c));
+        ln_send(&l);
+    }
+
+    if (due(&g.last_mot, now_ms, GCS_MOT_PERIOD_MS))
+    {
+        ln_begin(&l, "MOT");
+        for (uint8_t m = 0; m < ESC_MOTOR_COUNT; m++)
+        {
+            uint16_t us = 0;
+            (void)esc_get_pulse_us(m, &us);
+            ln_field_i(&l, us);
+        }
+        ln_field_i(&l, g.test_motor + 1);
+        ln_send(&l);
+    }
+
+    if (due(&g.last_bar, now_ms, GCS_BAR_PERIOD_MS))
+    {
+        barometer_data_t b;
+        if (barometer_get_latest(&b) && b.valid)
+        {
+            ln_begin(&l, "BAR");
+            ln_field_i(&l, (int32_t)b.pressure_pa);
+            ln_field_i(&l, b.temperature_centi_c);
+            ln_field_i(&l, b.altitude_cm);
+            ln_send(&l);
+        }
+    }
+}
+
+/* ============================================================================
+ * PUBLIC
+ * ========================================================================== */
+
+void gcs_link_init(void)
+{
+    memset(&g, 0, sizeof(g));
+    g.test_motor = -1;
+    g.test_us = 1000U;
+}
+
+bool gcs_link_pc_connected(void)
+{
+    return g.pc_connected;
+}
+
+void gcs_link_set_standalone(bool on)
+{
+    g.standalone = on;
+}
+
+void gcs_link_service(void)
+{
+    uint32_t now_ms = (uint32_t)hal_time_ms();
+
+    rx_service();
+    motor_service(now_ms);
+    send_periodic(now_ms);
+    tx_drain();
+}

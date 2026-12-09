@@ -22,6 +22,7 @@
 
 #include "hal_i2c.h"
 #include "hal_errno.h"
+#include "uart_poll.h"
 #include "stdlib.h"             /* VEGA SDK printf */
 
 #define THEJAS32_I2C_CLK_HZ     100000000UL
@@ -85,7 +86,8 @@ static inline uint32_t cycles(void)
 static void delay_us(uint32_t us)
 {
     uint32_t start = cycles(), n = us * (THEJAS32_I2C_CLK_HZ / 1000000UL);
-    while ((uint32_t)(cycles() - start) < n) { }
+    while ((uint32_t)(cycles() - start) < n)
+        thejas32_uart_poll();
 }
 
 /* ---------------- bounded waits ---------------- */
@@ -93,14 +95,20 @@ static void delay_us(uint32_t us)
 static int wait_set(hal_i2c_bus_t bus, uint8_t mask)
 {
     for (uint32_t i = 0; i < TIMEOUT_LOOPS; i++)
+    {
         if ((REG(bus, REG_SR0) & mask) == mask) return 0;
+        thejas32_uart_poll();
+    }
     return -ETIMEDOUT;
 }
 
 static int wait_clear(hal_i2c_bus_t bus, uint8_t mask)
 {
     for (uint32_t i = 0; i < TIMEOUT_LOOPS; i++)
+    {
         if ((REG(bus, REG_SR0) & mask) == 0) return 0;
+        thejas32_uart_poll();
+    }
     return -ETIMEDOUT;
 }
 

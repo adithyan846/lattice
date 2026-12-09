@@ -91,6 +91,9 @@ CHIP_EXT    := $(FREERTOS)/portable/GCC/RISC-V/chip_specific_extensions/VEGA-THE
 # Explicit Lattice sources (using wildcard function for subdirs)
 LATTICE_SRCS := \
 	app/src/main.c \
+	app/src/orchestrator.c \
+	app/src/preflight.c \
+	app/src/gcs_link.c \
 	$(wildcard core/*.c) \
 	$(wildcard devices/*.c) \
 	$(wildcard interfaces/*.c) \
@@ -120,8 +123,11 @@ endif
 
 LATTICE_INCLUDES := \
 	-I$(ROOT)/app/include \
+	-I$(ROOT)/app/src \
 	-I$(ROOT)/core/include \
 	-I$(ROOT)/devices/bmp280 \
+	-I$(ROOT)/devices/esc \
+	-I$(ROOT)/devices/ibus \
 	-I$(ROOT)/devices/lsm6dso \
 	-I$(ROOT)/control \
 	-I$(ROOT)/devices/mpu6050 \
@@ -173,6 +179,8 @@ C_SOURCES := \
   $(ROOT)/interfaces/barometer/barometer.c \
   $(ROOT)/interfaces/imu/imu.c \
   $(ROOT)/devices/bmp280/bmp280.c \
+  $(ROOT)/devices/esc/esc.c \
+  $(ROOT)/devices/ibus/ibus.c \
   $(ROOT)/devices/lsm6dso/lsm6dso.c \
   $(wildcard $(ROOT)/devices/mpu6050/*.c) \
   $(FREERTOS)/tasks.c \
@@ -225,7 +233,7 @@ COMMON_FLAGS := \
 
 OPT ?= -Og -g
 
-CFLAGS      := $(COMMON_FLAGS) $(INCLUDES) $(OPT) -std=gnu11 -MMD -MP
+CFLAGS      := $(COMMON_FLAGS) $(INCLUDES) $(OPT) -std=gnu11 -MMD -MP $(EXTRA_CFLAGS)
 ifeq ($(WITH_FREERTOS),1)
     CFLAGS += -DWITH_FREERTOS
 endif
@@ -233,7 +241,9 @@ endif
 # include path, so ASM gets INCLUDES too (harmless, and keeps it simple).
 ASMFLAGS    := $(COMMON_FLAGS) $(INCLUDES) $(OPT) -MMD -MP
 
-LDSCRIPT := $(DEMO)/riscv-thejas32.ld
+# Project copy of the demo script, linked at 0x202000 where the ARIES v3
+# bootloader really places the image (see the header of the .ld file).
+LDSCRIPT := $(ROOT)/platform/thejas32/thejas32.ld
 
 LDFLAGS := \
   $(ARCH) $(ABI) $(CMODEL) \

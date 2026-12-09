@@ -3,6 +3,7 @@
 #include "timer.h"
 #include "config.h"
 #include <stdbool.h>
+#include "uart_poll.h"
 
 /*
  * Timebase for hal_time_us() / hal_time_ms()
@@ -12,7 +13,7 @@
  * Each call works out how many counts passed since the previous call and
  * adds them to a 64-bit microsecond total, so time keeps going past the wrap.
  *
- * TIMER_0 stays free for hal_timer_delay_*(), which reprograms it each call.
+ * Delays spin on this same timebase (TIMER_0 is no longer used).
  *
  * Rule: something must call hal_time_us() or hal_time_ms() at least once
  * every 42 s, or one wrap is missed. The flight loop calls it 500x a second.
@@ -79,14 +80,27 @@ int hal_timer_start(hal_timer_t timer) { (void)timer; return 0; }
 int hal_timer_stop(hal_timer_t timer) { (void)timer; return 0; }
 int hal_timer_deinit(hal_timer_t timer) { (void)timer; return 0; }
 
-uint32_t hal_time_us(void) { return (uint32_t)timebase_now_us(); }
-uint64_t hal_time_ms(void) { return timebase_now_us() / 1000U; }
+/* Every time read also drains the UARTs: almost every wait loop in the
+ * firmware spins on hal_time_us()/hal_time_ms(), and a UART holds only one
+ * received byte (see uart.c). */
+uint32_t hal_time_us(void) {
+    thejas32_uart_poll();
+    return (uint32_t)timebase_now_us();
+}
+uint64_t hal_time_ms(void) {
+    thejas32_uart_poll();
+    return timebase_now_us() / 1000U;
+}
 
+/* Delays spin on the free-running timebase instead of the BSP's
+ * timer_put_delay(): that one blocks on TIMER_0 with no way to keep the
+ * UARTs drained, so a 50 ms barometer conversion lost ~570 receiver bytes. */
 int hal_timer_delay_us(uint32_t us) {
-    timer_put_delay(TIMER_0, COUNTS_PER_US * us);
+    uint64_t start = timebase_now_us();
+    while ((timebase_now_us() - start) < (uint64_t)us)
+        thejas32_uart_poll();
     return 0;
 }
 int hal_timer_delay_ms(uint32_t ms) {
-    timer_put_delay(TIMER_0, (SYSTEM_FREQUENCY / 1000U) * ms);
-    return 0;
+    return hal_timer_delay_us(ms * 1000U);
 }
