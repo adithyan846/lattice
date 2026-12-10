@@ -79,21 +79,28 @@
 /* ============================================================================
  * ATTITUDE / CONTROL GAINS
  *
- * These are safe starting values for a small quad.  They are intentionally
- * conservative; tune them props-off, with the frame restrained, before any
- * flight attempt.
+ * Starting values for an F450 frame, 2210 920 KV motors, 3S, ~10" props,
+ * derived from ArduPilot's default copter gains (designed as a safe first-
+ * flight point for frames like this):
+ *   ArduPilot ATC_RAT_RLL/PIT  P 0.135  I 0.135  D 0.0036  IMAX 0.5  (rad/s)
+ *   ArduPilot ATC_RAT_YAW      P 0.18   I 0.018  D 0     IMAX 0.5
+ *   ArduPilot ATC_ANG_*_P      4.5
+ * Converted: x pi/180 for deg/s, then x 0.5 because a mixer command of 1 here
+ * moves a motor by the full 0..1 range, where ArduPilot's moves it by 0.5.
+ * The previous values (rate P 0.006) were ~5x higher - likely to oscillate.
+ * They are NOT flight-proven: first hover low/tethered, then tune.
  * ========================================================================== */
 
 #define ORCH_ATT_ALPHA              F16(0.98)
 #define ORCH_ACC_CUTOFF_HZ          F16(20.0)
 
-#define ORCH_ANGLE_KP               F16(2.0)
-#define ORCH_ANGLE_MAX_RATE_DPS     F16(60.0)
+#define ORCH_ANGLE_KP               F16(3.0)
+#define ORCH_ANGLE_MAX_RATE_DPS     F16(90.0)
 
-#define ORCH_RATE_KP                F16(0.006)
-#define ORCH_RATE_KI                F16(0.003)
-#define ORCH_RATE_KD                F16(0.0002)
-#define ORCH_RATE_I_LIMIT           F16(0.30)
+#define ORCH_RATE_KP                F16(0.0012)
+#define ORCH_RATE_KI                F16(0.0012)
+#define ORCH_RATE_KD                F16(0.00003)
+#define ORCH_RATE_I_LIMIT           F16(0.25)   /* max I-term output */
 #define ORCH_RATE_OUT_LIMIT         F16(0.50)
 #define ORCH_RATE_D_CUTOFF_HZ       F16(40.0)
 
@@ -108,10 +115,10 @@
  * makes the angle loop lean the drone into the take-off. */
 #define ORCH_ARM_MAX_TILT_DEG       F16(25.0)
 
-#define ORCH_YAW_KP                 F16(0.008)
-#define ORCH_YAW_KI                 F16(0.004)
-#define ORCH_YAW_KD                 F16(0.0001)
-#define ORCH_YAW_I_LIMIT            F16(0.30)
+#define ORCH_YAW_KP                 F16(0.0016)
+#define ORCH_YAW_KI                 F16(0.00016)
+#define ORCH_YAW_KD                 F16(0.0)
+#define ORCH_YAW_I_LIMIT            F16(0.25)   /* max I-term output */
 #define ORCH_YAW_OUT_LIMIT          F16(0.50)
 #define ORCH_YAW_D_CUTOFF_HZ        F16(40.0)
 
@@ -123,8 +130,8 @@
  * (uneven ground, untrimmed sticks) at zero throttle - measured props-off:
  * 1800..2000 us on some motors with the throttle stick down. */
 #define ORCH_LOW_THROTTLE           F16(0.05)
-#define ORCH_SETPOINT_LIMIT_DEG     F16(45.0)
-#define ORCH_YAW_RATE_LIMIT_DPS     F16(180.0)
+#define ORCH_SETPOINT_LIMIT_DEG     F16(30.0)   /* full stick = 30 deg tilt  */
+#define ORCH_YAW_RATE_LIMIT_DPS     F16(90.0)   /* full stick = 90 deg/s yaw */
 
 /* ============================================================================
  * RC INPUT (FlySky iBUS receiver)

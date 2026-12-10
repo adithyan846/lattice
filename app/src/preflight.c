@@ -54,9 +54,13 @@
 #define PF_BARO_MAX_SPREAD_CM       200         /* 2 m of noise in 1 s = bad */
 
 /* Receiver */
-#define PF_RC_WAIT_MS               5000U
+#define PF_RC_WAIT_MS               10000U
 #define PF_RC_LOW_THROTTLE_US       1050U
 #define PF_RC_SWITCH_ON_US          1500U
+/* Hands-off, roll / pitch / yaw must rest this close to 1500 us.  Off-centre
+ * trims command a tilt and a yaw spin with the sticks released (bench: 1592 /
+ * 1428 / 1587 us = ~6 deg roll, ~4 deg pitch, ~16 deg/s yaw). */
+#define PF_RC_CENTRE_TOL_US         40
 
 /* Live stick test: every stick must reach both ends */
 #define PF_STICK_TIME_MS            30000U      /* give up after 30 s */
@@ -444,8 +448,19 @@ static preflight_status_t check_rc(bool *rc_running)
 
     if (!rc_link())
     {
-        pr("  no iBUS frames in 5 s. Check: transmitter on, receiver bound (LED solid),\r\n"
-           "  i-BUS output selected, signal wire on UART1 RX, common GND.\r\n");
+        pr("  no live link in 10 s: frames ");
+        pr_i32((int32_t)ibus_frame_count());
+        pr(", failsafe frames ");
+        pr_i32((int32_t)ibus_failsafe_frame_count());
+        pr(", bad checksums ");
+        pr_i32((int32_t)ibus_bad_checksum_count());
+        pr("\r\n");
+        if (ibus_failsafe_frame_count() > 0U)
+            pr("  The receiver is in FAILSAFE: it gets no transmitter signal.\r\n"
+               "  Transmitter on? Bound (receiver LED solid, not blinking)?\r\n");
+        else
+            pr("  Check: transmitter on, receiver bound (LED solid),\r\n"
+               "  i-BUS output selected, signal wire on UART1 RX, common GND.\r\n");
         pr_result("Receiver", PREFLIGHT_FAIL, "no signal");
         return PREFLIGHT_FAIL;
     }
@@ -454,6 +469,51 @@ static preflight_status_t check_rc(bool *rc_running)
     pr_channels();
 
     preflight_status_t s = PREFLIGHT_PASS;
+
+    /* Stick centres (sticks released), averaged over 0.5 s so one bump or
+     * one noisy frame does not fail the check. */
+    {
+        static const uint8_t ch[3] = { IBUS_CH_ROLL, IBUS_CH_PITCH, IBUS_CH_YAW };
+        static const char *const nm[3] = { "roll", "pitch", "yaw" };
+        int32_t sum[3] = { 0, 0, 0 };
+        int32_t n = 0;
+        uint32_t t0 = now_ms(), last = 0;
+        while (!elapsed(t0, 500U))
+        {
+            (void)ibus_update();
+            uint32_t f = ibus_frame_count();
+            if (f != last)
+            {
+                last = f;
+                for (int i = 0; i < 3; i++)
+                    sum[i] += (int32_t)ibus_read_channel(ch[i]);
+                n++;
+            }
+        }
+        bool off = false;
+        for (int i = 0; i < 3 && n > 0; i++)
+        {
+            int32_t avg = sum[i] / n;
+            int32_t d = avg - 1500;
+            if (d > PF_RC_CENTRE_TOL_US || d < -PF_RC_CENTRE_TOL_US)
+            {
+                pr("  ");
+                pr(nm[i]);
+                pr(" rests at ");
+                pr_i32(avg);
+                pr(" us (average over 0.5 s, should be 1500 +/- 40)\r\n");
+                off = true;
+            }
+        }
+        if (off)
+        {
+            pr("  Let go of the sticks and centre the transmitter TRIMS (or sub-trims)\r\n"
+               "  until roll, pitch and yaw read ~1500. Off-centre = the drone leans\r\n"
+               "  and spins by itself.\r\n");
+            pr_result("Receiver", PREFLIGHT_FAIL, "stick centres off - fix trims");
+            return PREFLIGHT_FAIL;
+        }
+    }
 
     if (ibus_read_channel(IBUS_CH_THROTTLE) > PF_RC_LOW_THROTTLE_US)
     {

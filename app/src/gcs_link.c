@@ -204,7 +204,11 @@ static void motor_service(uint32_t now_ms)
         return;
 
     if (motor_block_reason() != NULL ||
-        (uint32_t)(now_ms - g.test_last_cmd_ms) > GCS_MOTOR_TIMEOUT_MS)
+        (int32_t)(now_ms - g.test_last_cmd_ms) > (int32_t)GCS_MOTOR_TIMEOUT_MS)
+        /* Signed: now_ms is read before the command that stamps
+         * test_last_cmd_ms is handled, so the stamp can be 1 ms "newer" and
+         * an unsigned difference wrapped to ~4e9 - the motor test stopped
+         * at random (seen on the bench). */
     {
         motor_stop();
         send_nak("MOTOR", "stopped");

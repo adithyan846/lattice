@@ -27,9 +27,15 @@ fix16_t pid_update(pid_ctrl_t *pid, fix16_t setpoint, fix16_t measurement, fix16
     fix16_t d_term = fix16_mul(p->kd, fix16_sub(0, derivative));
 
     /* I: work out what the integral would become */
+    /* i_limit bounds the I-term OUTPUT (ki * integral), like ArduPilot's
+     * IMAX.  It used to clamp the integral itself, so with ki = 0.003 and
+     * i_limit = 0.3 the I-term could never exceed 0.0009 - integral action
+     * was effectively off and a steady lean (CG offset) was never trimmed
+     * out.  Clamp the integral to i_limit / ki instead. */
+    fix16_t i_max = (p->ki > 0) ? fix16_div(p->i_limit, p->ki) : 0;
     fix16_t new_integral = fix16_add(pid->integral, fix16_mul(error, dt));
-    if (new_integral >  p->i_limit) new_integral =  p->i_limit;
-    if (new_integral < fix16_sub(0, p->i_limit)) new_integral = fix16_sub(0, p->i_limit);
+    if (new_integral >  i_max) new_integral =  i_max;
+    if (new_integral < fix16_sub(0, i_max)) new_integral = fix16_sub(0, i_max);
 
     fix16_t i_term = fix16_mul(p->ki, new_integral);
     fix16_t output = fix16_add(fix16_add(p_term, i_term), d_term);
