@@ -533,3 +533,16 @@ halt:
     for (;;) { }
     return 0;
 }
+
+/* ============================================================================
+ * FREERTOS HOOKS
+ *
+ * The FreeRTOS kernel is always linked, and FreeRTOSConfig.h enables the idle
+ * and malloc-failed hooks, so these must be provided by the application.
+ * vApplicationStackOverflowHook is provided by platform/thejas32/board/board.c.
+ * ========================================================================== */
+
+void vApplicationMallocFailedHook(void) { for (;;); }
+void vApplicationIdleHook(void) { }
+void vApplicationTickHook(void) { }
+/* vApplicationStackOverflowHook is provided by platform/thejas32/board/board.c */
