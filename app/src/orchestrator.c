@@ -97,30 +97,39 @@
 #define ORCH_ANGLE_KP               F16(3.0)
 #define ORCH_ANGLE_MAX_RATE_DPS     F16(90.0)
 
-#define ORCH_RATE_KP                F16(0.0012)
-#define ORCH_RATE_KI                F16(0.0012)
-#define ORCH_RATE_KD                F16(0.00003)
+/* Rate gains are Q4.28 (PID_GAIN): in Q16.16 Kd 0.00003 was 1 count, i.e.
+ * half its value.  These are the boot defaults; the tuner link (app/src/
+ * params.c) can change them at run time, in RAM only. */
+#define ORCH_RATE_KP                PID_GAIN(0.0012)
+#define ORCH_RATE_KI                PID_GAIN(0.0012)
+#define ORCH_RATE_KD                PID_GAIN(0.00003)
 #define ORCH_RATE_I_LIMIT           F16(0.25)   /* max I-term output */
 #define ORCH_RATE_OUT_LIMIT         F16(0.50)
-#define ORCH_RATE_D_CUTOFF_HZ       F16(40.0)
+/* D-term low-pass, roll and pitch.  ArduPilot's starting point for 10" props
+ * is ATC_RAT_RLL/PIT_FLTD = INS_GYRO_FILTER / 2 = 20 Hz (ardupilot.org/copter/
+ * docs/setting-up-for-tuning.html).  Was 40 Hz.  Tunable: RATE_*_DLPF. */
+#define ORCH_RATE_D_CUTOFF_HZ       F16(20.0)
 
 /* Gyro low-pass before the attitude estimate and the rate PIDs.  With props
- * on, motor/prop vibration (hundreds of Hz) reaches the IMU; sampled at the
- * 500 Hz loop rate it would alias into the control band and make the PIDs
- * (and motors) twitch.  80 Hz keeps the delay small (~2 ms) for a small quad.
- * First-order only: tune or add a notch after looking at real flight data. */
-#define ORCH_GYRO_LPF_HZ            F16(80.0)
+ * on, motor/prop vibration reaches the IMU; sampled at the 500 Hz loop rate
+ * it would alias into the control band and make the PIDs (and motors)
+ * twitch.  40 Hz is ArduPilot's INS_GYRO_FILTER starting value for 10" props
+ * (80 Hz is its 5" value) - bigger props, slower and lower-frequency
+ * vibration.  First-order PT1: ~4 ms delay at 40 Hz.  Was 80 Hz.  Revisit
+ * with a gyro FFT from a real hover (a notch may then allow raising it).
+ * Tunable: GYRO_LPF_HZ.  See notes/wiki/PID Tuning Notes.md. */
+#define ORCH_GYRO_LPF_HZ            F16(40.0)
 
 /* Refuse to arm when the frame is tilted more than this: arming on a slope
  * makes the angle loop lean the drone into the take-off. */
 #define ORCH_ARM_MAX_TILT_DEG       F16(25.0)
 
-#define ORCH_YAW_KP                 F16(0.0016)
-#define ORCH_YAW_KI                 F16(0.00016)
-#define ORCH_YAW_KD                 F16(0.0)
+#define ORCH_YAW_KP                 PID_GAIN(0.0016)
+#define ORCH_YAW_KI                 PID_GAIN(0.00016)
+#define ORCH_YAW_KD                 PID_GAIN(0.0)
 #define ORCH_YAW_I_LIMIT            F16(0.25)   /* max I-term output */
 #define ORCH_YAW_OUT_LIMIT          F16(0.50)
-#define ORCH_YAW_D_CUTOFF_HZ        F16(40.0)
+#define ORCH_YAW_D_CUTOFF_HZ        F16(40.0)  /* yaw D is 0: no effect yet */
 
 #define ORCH_MIXER_IDLE             F16(0.05)   /* 1050 us at zero throttle   */
 
@@ -130,6 +139,33 @@
  * (uneven ground, untrimmed sticks) at zero throttle - measured props-off:
  * 1800..2000 us on some motors with the throttle stick down. */
 #define ORCH_LOW_THROTTLE           F16(0.05)
+
+/* I-term hold until takeoff.  On the ground the frame cannot rotate, so any
+ * attitude error (uneven ground, level offset) winds the integrators up and
+ * the drone tips over as it lifts off - seen on the bench: pitch I reached
+ * 0.20 at 19% throttle.  The I-terms stay at zero until the throttle first
+ * reaches this level after arming (or after dropping below
+ * ORCH_LOW_THROTTLE, e.g. on landing).  Must stay below hover throttle.
+ * Tunable: ITERM_TAKEOFF. */
+#define ORCH_ITERM_TAKEOFF_THR      F16(0.25)
+
+/* Level trim: subtracted from the estimated roll/pitch everywhere (angle loop,
+ * arm tilt check, telemetry).  Measured by the level calibration below, or
+ * set with ACC_TRIM_ROLL / ACC_TRIM_PITCH.  Degrees. */
+/* Measured on this airframe 2026-12-17 (level calibration, drone on a level
+ * surface): the IMU reads +1.55 deg roll / -0.40 deg pitch when level. */
+#define ORCH_ACC_TRIM_ROLL_DEG      F16(1.55)
+#define ORCH_ACC_TRIM_PITCH_DEG     F16(-0.40)
+
+/* Level calibration: average the attitude for 1 s while disarmed.  Refused if
+ * the frame moves (gyro) or is tilted more than ORCH_LEVEL_CAL_MAX_TILT_DEG -
+ * that is not a level surface.  Started by the tuner app or by the sticks:
+ * throttle down + yaw full left + pitch full back for ORCH_LEVEL_STICK_MS. */
+#define ORCH_LEVEL_CAL_SAMPLES      500
+#define ORCH_LEVEL_CAL_MAX_RATE_DPS F16(3.0)
+#define ORCH_LEVEL_CAL_MAX_TILT_DEG F16(10.0)
+#define ORCH_LEVEL_STICK_MS         2000U
+#define ORCH_LEVEL_STICK_FRACTION   F16(0.8)    /* of full stick deflection */
 #define ORCH_SETPOINT_LIMIT_DEG     F16(30.0)   /* full stick = 30 deg tilt  */
 #define ORCH_YAW_RATE_LIMIT_DPS     F16(90.0)   /* full stick = 90 deg/s yaw */
 
@@ -204,6 +240,34 @@ typedef struct
     pid_ctrl_t rate_pitch;
     pid_ctrl_t rate_yaw;
     mixer_t mixer;
+
+    /* Tunable settings (defaults from the #defines, changed by the tuner) */
+    pid_params_t rate_params[ORCH_AXIS_COUNT];
+    fix16_t angle_kp;
+    fix16_t angle_max_rate;
+    fix16_t gyro_lpf_hz;
+    fix16_t iterm_takeoff;      /* throttle that releases the I-term hold */
+    fix16_t trim_roll;          /* level trim, degrees */
+    fix16_t trim_pitch;
+
+    bool airborne;              /* I-term released since takeoff throttle */
+
+    /* Level calibration */
+    bool     level_active;
+    int32_t  level_n;
+    int64_t  level_sum_roll;
+    int64_t  level_sum_pitch;
+    orchestrator_level_result_t level_result;
+    uint32_t level_seq;         /* +1 every time a calibration ends */
+    uint32_t level_stick_since; /* ms the stick command started, 0 = not held */
+    bool     level_stick_fired;
+
+    /* Tuning telemetry */
+    fix16_t gyro_filt[3];       /* gyro after calibration and LPF, dps */
+    uint32_t control_count;     /* control updates since boot */
+    uint32_t control_time_us;   /* time of the last control update */
+    uint32_t tick_us_max;       /* longest orchestrator_tick() since read */
+    uint32_t late_us_max;       /* latest tick start since read */
 
     fix16_t roll_rate_sp;
     fix16_t pitch_rate_sp;
@@ -313,6 +377,8 @@ static void console_motors(const uint16_t us[MIXER_MOTORS])
  * ========================================================================== */
 
 static void reset_pids(void);
+static fix16_t level_roll(void);
+static fix16_t level_pitch(void);
 
 static bool time_reached(uint32_t now, uint32_t deadline)
 {
@@ -403,6 +469,13 @@ static void set_state(orchestrator_state_t state)
         /* Start from a clean controller state; the disarmed loop may have
          * accumulated angle or rate error while the frame was sitting tilted. */
         reset_pids();
+        g_orch.airborne = false;            /* I-term held until takeoff */
+        if (g_orch.level_active)
+        {
+            g_orch.level_active = false;    /* never calibrate while armed */
+            g_orch.level_result = ORCH_LEVEL_ABORTED;
+            g_orch.level_seq++;
+        }
 
         g_orch.last_esc_us = 0;
         g_orch.esc_disarmed = false;
@@ -477,8 +550,8 @@ void orchestrator_request_arm(bool arm)
         return;
     }
 
-    fix16_t roll  = g_orch.attitude.roll  < 0 ? -g_orch.attitude.roll  : g_orch.attitude.roll;
-    fix16_t pitch = g_orch.attitude.pitch < 0 ? -g_orch.attitude.pitch : g_orch.attitude.pitch;
+    fix16_t roll  = level_roll()  < 0 ? -level_roll()  : level_roll();
+    fix16_t pitch = level_pitch() < 0 ? -level_pitch() : level_pitch();
     if (roll > ORCH_ARM_MAX_TILT_DEG || pitch > ORCH_ARM_MAX_TILT_DEG)
     {
         arm_refused("tilted more than 25 deg - put it on level ground");
@@ -522,10 +595,8 @@ static fix16_t nominal_dt(void)
     return us_to_fix16(ORCH_CONTROL_PERIOD_US);
 }
 
-static void reset_pids(void)
+static void load_default_settings(void)
 {
-    fix16_t dt = nominal_dt();
-
     const pid_params_t roll_pitch =
     {
         .kp = ORCH_RATE_KP,
@@ -546,9 +617,46 @@ static void reset_pids(void)
         .dterm_cutoff_hz = ORCH_YAW_D_CUTOFF_HZ,
     };
 
-    pid_init(&g_orch.rate_roll, &roll_pitch, dt);
-    pid_init(&g_orch.rate_pitch, &roll_pitch, dt);
-    pid_init(&g_orch.rate_yaw, &yaw, dt);
+    g_orch.rate_params[ORCH_AXIS_ROLL]  = roll_pitch;
+    g_orch.rate_params[ORCH_AXIS_PITCH] = roll_pitch;
+    g_orch.rate_params[ORCH_AXIS_YAW]   = yaw;
+    g_orch.angle_kp       = ORCH_ANGLE_KP;
+    g_orch.angle_max_rate = ORCH_ANGLE_MAX_RATE_DPS;
+    g_orch.gyro_lpf_hz    = ORCH_GYRO_LPF_HZ;
+    g_orch.iterm_takeoff  = ORCH_ITERM_TAKEOFF_THR;
+    g_orch.trim_roll      = ORCH_ACC_TRIM_ROLL_DEG;
+    g_orch.trim_pitch     = ORCH_ACC_TRIM_PITCH_DEG;
+}
+
+/* Attitude with the level trim applied: what "level" means to the pilot. */
+static fix16_t level_roll(void)
+{
+    return fix16_sub(g_orch.attitude.roll, g_orch.trim_roll);
+}
+
+static fix16_t level_pitch(void)
+{
+    return fix16_sub(g_orch.attitude.pitch, g_orch.trim_pitch);
+}
+
+static pid_ctrl_t *rate_pid(orch_axis_t axis)
+{
+    switch (axis)
+    {
+    case ORCH_AXIS_ROLL:  return &g_orch.rate_roll;
+    case ORCH_AXIS_PITCH: return &g_orch.rate_pitch;
+    default:              return &g_orch.rate_yaw;
+    }
+}
+
+/* Clean controller state with the CURRENT settings (tuned values survive a
+ * re-arm or an IMU re-calibration). */
+static void reset_pids(void)
+{
+    fix16_t dt = nominal_dt();
+
+    for (uint32_t axis = 0; axis < ORCH_AXIS_COUNT; axis++)
+        pid_init(rate_pid((orch_axis_t)axis), &g_orch.rate_params[axis], dt);
 }
 
 static void reset_gyro_calibration(int32_t attempt)
@@ -571,17 +679,17 @@ static void control_init(void)
                   dt);
 
     angle_init(&g_orch.angle_roll,
-               ORCH_ANGLE_KP,
-               ORCH_ANGLE_MAX_RATE_DPS);
+               g_orch.angle_kp,
+               g_orch.angle_max_rate);
 
     angle_init(&g_orch.angle_pitch,
-               ORCH_ANGLE_KP,
-               ORCH_ANGLE_MAX_RATE_DPS);
+               g_orch.angle_kp,
+               g_orch.angle_max_rate);
 
     mixer_init_quadx(&g_orch.mixer, ORCH_MIXER_IDLE);
 
     for (uint32_t axis = 0; axis < 3; axis++)
-        pt1_init(&g_orch.gyro_lpf[axis], ORCH_GYRO_LPF_HZ, dt);
+        pt1_init(&g_orch.gyro_lpf[axis], g_orch.gyro_lpf_hz, dt);
     g_orch.gyro_lpf_primed = false;
 
     reset_pids();
@@ -643,6 +751,107 @@ static void gyro_calibration_feed(void)
         gyro_calibration_done();
 }
 
+/* ============================================================================
+ * LEVEL CALIBRATION
+ * ========================================================================== */
+
+static fix16_t abs_fix16(fix16_t v)
+{
+    return v < 0 ? -v : v;
+}
+
+static void level_cal_finish(orchestrator_level_result_t result)
+{
+    g_orch.level_active = false;
+    g_orch.level_result = result;
+    g_orch.level_seq++;
+
+    switch (result)
+    {
+    case ORCH_LEVEL_OK:
+        g_orch.trim_roll  = (fix16_t)(g_orch.level_sum_roll  / g_orch.level_n);
+        g_orch.trim_pitch = (fix16_t)(g_orch.level_sum_pitch / g_orch.level_n);
+        console_print("[ORCH] level calibration done: trim roll ");
+        console_fix2(g_orch.trim_roll);
+        console_print(" pitch ");
+        console_fix2(g_orch.trim_pitch);
+        console_print(" deg (RAM only: save it in the tuner profile)\r\n");
+        break;
+    case ORCH_LEVEL_MOVED:
+        console_print("[ORCH] level calibration failed: the drone moved\r\n");
+        break;
+    case ORCH_LEVEL_TILTED:
+        console_print("[ORCH] level calibration failed: tilted more than 10 deg\r\n");
+        break;
+    default:
+        console_print("[ORCH] level calibration stopped\r\n");
+        break;
+    }
+}
+
+/* One control update while calibrating: raw (untrimmed) attitude. */
+static void level_cal_feed(void)
+{
+    if (g_orch.state != ORCH_STATE_DISARMED)
+    {
+        level_cal_finish(ORCH_LEVEL_ABORTED);
+        return;
+    }
+
+    for (uint32_t axis = 0; axis < 3; axis++)
+    {
+        if (abs_fix16(g_orch.gyro_filt[axis]) > ORCH_LEVEL_CAL_MAX_RATE_DPS)
+        {
+            level_cal_finish(ORCH_LEVEL_MOVED);
+            return;
+        }
+    }
+
+    if (abs_fix16(g_orch.attitude.roll)  > ORCH_LEVEL_CAL_MAX_TILT_DEG ||
+        abs_fix16(g_orch.attitude.pitch) > ORCH_LEVEL_CAL_MAX_TILT_DEG)
+    {
+        level_cal_finish(ORCH_LEVEL_TILTED);
+        return;
+    }
+
+    g_orch.level_sum_roll  += g_orch.attitude.roll;
+    g_orch.level_sum_pitch += g_orch.attitude.pitch;
+    if (++g_orch.level_n >= ORCH_LEVEL_CAL_SAMPLES)
+        level_cal_finish(ORCH_LEVEL_OK);
+}
+
+/* Stick command (disarmed, arm switch off): throttle down + yaw full left +
+ * pitch full back, held ORCH_LEVEL_STICK_MS.  Fires once per hold. */
+static void level_stick_check(bool arm_switch, uint32_t now_ms)
+{
+    fix16_t pitch_back = fix16_mul(ORCH_SETPOINT_LIMIT_DEG, ORCH_LEVEL_STICK_FRACTION);
+    fix16_t yaw_left   = fix16_sub(0, fix16_mul(ORCH_YAW_RATE_LIMIT_DPS, ORCH_LEVEL_STICK_FRACTION));
+
+    bool held = !arm_switch &&
+                g_orch.state == ORCH_STATE_DISARMED &&
+                g_orch.throttle == 0 &&
+                g_orch.setpoint_pitch_deg >= pitch_back &&     /* nose up  */
+                g_orch.setpoint_yaw_dps   <= yaw_left;         /* nose left */
+
+    if (!held)
+    {
+        g_orch.level_stick_since = 0;
+        g_orch.level_stick_fired = false;
+        return;
+    }
+
+    if (g_orch.level_stick_since == 0)
+        g_orch.level_stick_since = now_ms | 1U;     /* 0 means "not held" */
+
+    if (!g_orch.level_stick_fired &&
+        (uint32_t)(now_ms - g_orch.level_stick_since) >= ORCH_LEVEL_STICK_MS)
+    {
+        g_orch.level_stick_fired = true;
+        console_print("[ORCH] level calibration from sticks: release them, keep still\r\n");
+        (void)orchestrator_level_cal_start();
+    }
+}
+
 static void control_update(uint32_t dt_us)
 {
     if (dt_us < ORCH_DT_MIN_US)
@@ -671,6 +880,10 @@ static void control_update(uint32_t dt_us)
     gy = pt1_apply(&g_orch.gyro_lpf[1], gy);
     gz = pt1_apply(&g_orch.gyro_lpf[2], gz);
 
+    g_orch.gyro_filt[0] = gx;
+    g_orch.gyro_filt[1] = gy;
+    g_orch.gyro_filt[2] = gz;
+
     fix16_t ax = milli_to_fix16(g_orch.imu.accel_mg[0]);
     fix16_t ay = milli_to_fix16(g_orch.imu.accel_mg[1]);
     fix16_t az = milli_to_fix16(g_orch.imu.accel_mg[2]);
@@ -680,12 +893,12 @@ static void control_update(uint32_t dt_us)
     g_orch.roll_rate_sp =
         angle_update(&g_orch.angle_roll,
                      g_orch.setpoint_roll_deg,
-                     g_orch.attitude.roll);
+                     level_roll());
 
     g_orch.pitch_rate_sp =
         angle_update(&g_orch.angle_pitch,
                      g_orch.setpoint_pitch_deg,
-                     g_orch.attitude.pitch);
+                     level_pitch());
 
     fix16_t roll_cmd =
         pid_update(&g_orch.rate_roll, g_orch.roll_rate_sp, gx, dt);
@@ -701,6 +914,19 @@ static void control_update(uint32_t dt_us)
 
     /* Not armed, or armed with the throttle at the bottom: motors at idle,
      * no corrections, and no integral build-up while sitting on the ground. */
+    /* I-term hold: released at takeoff throttle, held again at the bottom. */
+    if (throttle < ORCH_LOW_THROTTLE)
+        g_orch.airborne = false;
+    else if (throttle >= g_orch.iterm_takeoff)
+        g_orch.airborne = true;
+
+    if (!g_orch.airborne)
+    {
+        g_orch.rate_roll.integral  = 0;
+        g_orch.rate_pitch.integral = 0;
+        g_orch.rate_yaw.integral   = 0;
+    }
+
     if (throttle < ORCH_LOW_THROTTLE)
     {
         roll_cmd  = 0;
@@ -1041,6 +1267,8 @@ static void rc_service(uint32_t now)
          * never arms by itself when the throttle happens to reach zero. */
         bool sw = ibus_read_channel(IBUS_CH_AUX1) > ORCH_RC_ARM_THRESHOLD_US;
 
+        level_stick_check(sw, now_ms);
+
         if (!sw)
             orchestrator_request_arm(false);
         else if (!g_orch.rc_arm_switch_prev || g_orch.state == ORCH_STATE_ARMED)
@@ -1106,9 +1334,9 @@ static void telemetry_service(uint32_t now)
     else if (g_orch.imu_ok)
     {
         console_print(" roll=");
-        console_fix2(g_orch.attitude.roll);
+        console_fix2(level_roll());
         console_print(" pitch=");
-        console_fix2(g_orch.attitude.pitch);
+        console_fix2(level_pitch());
 
         console_print(" gyro=");
         console_fix2(gyro_cal_apply(&g_orch.gyro_cal[0],
@@ -1157,6 +1385,7 @@ int orchestrator_init(void)
 
     g_orch.state = ORCH_STATE_BOOT;
     g_orch.esc_disarmed = false;
+    load_default_settings();
 
     for (uint32_t motor = 0; motor < MIXER_MOTORS; motor++)
         g_orch.applied_us[motor] = ESC_MIN_US;
@@ -1251,6 +1480,11 @@ void orchestrator_tick(uint32_t now_us)
 
                 control_update(dt_us);
                 g_orch.last_control_us = now_us;
+                g_orch.control_time_us = now_us;
+                g_orch.control_count++;
+
+                if (g_orch.level_active)
+                    level_cal_feed();
             }
         }
     }
@@ -1277,7 +1511,17 @@ void orchestrator_step(void)
         now = hal_time_us();
     } while ((int32_t)(now - g_orch.next_tick_us) < 0);
 
+    /* How late this tick starts = time the rest of the main loop (GCS and
+     * tuner links) took beyond the tick period. */
+    uint32_t late = now - g_orch.next_tick_us;
+    if (late > g_orch.late_us_max)
+        g_orch.late_us_max = late;
+
     orchestrator_tick(now);
+
+    uint32_t took = hal_time_us() - now;
+    if (took > g_orch.tick_us_max)
+        g_orch.tick_us_max = took;
 }
 
 void orchestrator_get_status(orchestrator_status_t *status)
@@ -1291,8 +1535,8 @@ void orchestrator_get_status(orchestrator_status_t *status)
     status->baro_ok = g_orch.baro_ok;
     status->rc_ok = g_orch.rc_link;
 
-    status->roll_deg = g_orch.attitude.roll;
-    status->pitch_deg = g_orch.attitude.pitch;
+    status->roll_deg = level_roll();
+    status->pitch_deg = level_pitch();
     status->roll_rate_sp_dps = g_orch.roll_rate_sp;
     status->pitch_rate_sp_dps = g_orch.pitch_rate_sp;
     status->yaw_rate_sp_dps = g_orch.setpoint_yaw_dps;
@@ -1305,4 +1549,130 @@ void orchestrator_get_status(orchestrator_status_t *status)
     }
 
     status->imu_name = imu_device_name();
+}
+
+/* ============================================================================
+ * TUNING API (see orchestrator.h)
+ * ========================================================================== */
+
+void orchestrator_get_rate_pid(orch_axis_t axis, pid_params_t *params)
+{
+    if (params != NULL && (uint32_t)axis < ORCH_AXIS_COUNT)
+        *params = g_orch.rate_params[axis];
+}
+
+void orchestrator_set_rate_pid(orch_axis_t axis, const pid_params_t *params)
+{
+    if (params == NULL || (uint32_t)axis >= ORCH_AXIS_COUNT)
+        return;
+
+    g_orch.rate_params[axis] = *params;
+    pid_set_params(rate_pid(axis), params, nominal_dt());
+}
+
+fix16_t orchestrator_get_angle_kp(void)       { return g_orch.angle_kp; }
+fix16_t orchestrator_get_angle_max_rate(void) { return g_orch.angle_max_rate; }
+fix16_t orchestrator_get_gyro_lpf_hz(void)    { return g_orch.gyro_lpf_hz; }
+
+void orchestrator_set_angle(fix16_t kp, fix16_t max_rate_dps)
+{
+    g_orch.angle_kp = kp;
+    g_orch.angle_max_rate = max_rate_dps;
+    angle_init(&g_orch.angle_roll, kp, max_rate_dps);
+    angle_init(&g_orch.angle_pitch, kp, max_rate_dps);
+}
+
+void orchestrator_set_gyro_lpf_hz(fix16_t hz)
+{
+    g_orch.gyro_lpf_hz = hz;
+    for (uint32_t axis = 0; axis < 3; axis++)
+        pt1_set_cutoff(&g_orch.gyro_lpf[axis], hz, nominal_dt());
+}
+
+void orchestrator_get_tuning(orchestrator_tuning_t *t)
+{
+    if (t == NULL)
+        return;
+
+    const fix16_t sp[3] = { g_orch.roll_rate_sp, g_orch.pitch_rate_sp,
+                            g_orch.setpoint_yaw_dps };
+
+    t->count   = g_orch.control_count;
+    t->time_us = g_orch.control_time_us;
+
+    for (uint32_t axis = 0; axis < ORCH_AXIS_COUNT; axis++)
+    {
+        const pid_ctrl_t *pid = rate_pid((orch_axis_t)axis);
+        t->rate_sp[axis] = sp[axis];
+        t->gyro[axis]    = g_orch.gyro_filt[axis];
+        t->p[axis]       = pid->p_term;
+        t->i[axis]       = pid->i_term;
+        t->d[axis]       = pid->d_term;
+        t->out[axis]     = pid->output;
+    }
+
+    t->roll_deg  = level_roll();
+    t->pitch_deg = level_pitch();
+    t->throttle  = (g_orch.state == ORCH_STATE_ARMED) ? g_orch.throttle : 0;
+
+    for (uint32_t motor = 0; motor < MIXER_MOTORS; motor++)
+        t->motor_us[motor] = g_orch.applied_us[motor];
+}
+
+void orchestrator_take_loop_stats(uint32_t *tick_us_max, uint32_t *late_us_max)
+{
+    if (tick_us_max != NULL)
+        *tick_us_max = g_orch.tick_us_max;
+    if (late_us_max != NULL)
+        *late_us_max = g_orch.late_us_max;
+    g_orch.tick_us_max = 0;
+    g_orch.late_us_max = 0;
+}
+
+fix16_t orchestrator_get_iterm_takeoff(void) { return g_orch.iterm_takeoff; }
+void    orchestrator_set_iterm_takeoff(fix16_t throttle) { g_orch.iterm_takeoff = throttle; }
+
+void orchestrator_get_level_trim(fix16_t *roll_deg, fix16_t *pitch_deg)
+{
+    if (roll_deg != NULL)  *roll_deg  = g_orch.trim_roll;
+    if (pitch_deg != NULL) *pitch_deg = g_orch.trim_pitch;
+}
+
+void orchestrator_set_level_trim(fix16_t roll_deg, fix16_t pitch_deg)
+{
+    g_orch.trim_roll  = roll_deg;
+    g_orch.trim_pitch = pitch_deg;
+}
+
+bool orchestrator_is_airborne(void)
+{
+    return g_orch.state == ORCH_STATE_ARMED && g_orch.airborne;
+}
+
+int orchestrator_level_cal_start(void)
+{
+    if (g_orch.state != ORCH_STATE_DISARMED)
+        return -1;
+    if (!g_orch.imu_ok)
+        return -2;
+
+    g_orch.level_active = true;
+    g_orch.level_n = 0;
+    g_orch.level_sum_roll = 0;
+    g_orch.level_sum_pitch = 0;
+    g_orch.level_result = ORCH_LEVEL_RUNNING;
+    console_print("[ORCH] level calibration: keep the drone still on a level surface\r\n");
+    return 0;
+}
+
+bool orchestrator_level_cal_active(void)
+{
+    return g_orch.level_active;
+}
+
+orchestrator_level_result_t orchestrator_level_cal_result(uint32_t *seq)
+{
+    if (seq != NULL)
+        *seq = g_orch.level_seq;
+    return g_orch.level_result;
 }

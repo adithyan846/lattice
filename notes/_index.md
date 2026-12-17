@@ -4,7 +4,7 @@
 tags: [index, architecture, makefile, hal]
 status: active
 created: 2026-11-01
-updated: 2026-11-18
+updated: 2026-12-17
 ---
 
 # Lattice Flight Controller — Developer Knowledge Base
@@ -15,6 +15,7 @@ updated: 2026-11-18
 ## Table of Contents
 
 - [[Developer Notes]] — **current status, full project history, the BMP280 merge story, workflow, what works/broken**
+- [[PID Tuning Notes]] — controller defaults and why, filters for 10" props, I-term hold, level trim, tuning procedure, PID Tuner app
 - [[01-hal-i2c-port|HAL I2C Port]] — register-level I2C driver
 - [[Architecture Details]]
 - [[Makefile Evolution]]

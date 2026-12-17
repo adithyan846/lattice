@@ -21,3 +21,6 @@
 #ifndef ENXIO
 #define ENXIO 6
 #endif
+#ifndef EAGAIN
+#define EAGAIN 11
+#endif

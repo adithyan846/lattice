@@ -48,6 +48,7 @@ THEJAS32 (ARIES v3) RISC-V board.
 | Host viewer | ✅ works | `sim/drone_viz` **binary is tracked** so friends can run it without compiling (x86-64) |
 
 Detailed I2C write-up: **[[01-hal-i2c-port|HAL I2C Port]]**.
+Flight-controller tuning (defaults and why, 10" filters, I-term hold, level trim, PID Tuner): **[[PID Tuning Notes]]**.
 
 ---
 

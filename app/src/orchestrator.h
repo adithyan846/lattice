@@ -5,6 +5,7 @@
 #include <stdbool.h>
 
 #include "fix16.h"
+#include "pid.h"
 
 /* ============================================================================
  * FLIGHT ORCHESTRATOR
@@ -90,5 +91,79 @@ bool orchestrator_is_armed(void);
 
 /* Periodic text status line on UART0 on/off (default on). */
 void orchestrator_set_text_status(bool on);
+
+/* ============================================================================
+ * TUNING (used by app/src/params.c and app/src/tune_link.c)
+ *
+ * The setters apply at once (call them from the main loop, between ticks).
+ * They do no range or armed checks: params.c owns that policy.  Settings live
+ * in RAM; orchestrator_init() loads the compiled-in defaults.
+ * ========================================================================== */
+
+typedef enum
+{
+    ORCH_AXIS_ROLL = 0,
+    ORCH_AXIS_PITCH,
+    ORCH_AXIS_YAW,
+    ORCH_AXIS_COUNT
+} orch_axis_t;
+
+void orchestrator_get_rate_pid(orch_axis_t axis, pid_params_t *params);
+void orchestrator_set_rate_pid(orch_axis_t axis, const pid_params_t *params);
+
+fix16_t orchestrator_get_angle_kp(void);
+fix16_t orchestrator_get_angle_max_rate(void);
+void    orchestrator_set_angle(fix16_t kp, fix16_t max_rate_dps);
+
+fix16_t orchestrator_get_gyro_lpf_hz(void);
+void    orchestrator_set_gyro_lpf_hz(fix16_t hz);
+
+typedef struct
+{
+    uint32_t count;              /* control updates since boot */
+    uint32_t time_us;            /* time of that update        */
+    fix16_t  rate_sp[3];         /* rate setpoint, dps (roll, pitch, yaw) */
+    fix16_t  gyro[3];            /* filtered gyro, dps         */
+    fix16_t  p[3], i[3], d[3];   /* PID terms (mixer units)    */
+    fix16_t  out[3];             /* PID output after clamp     */
+    fix16_t  roll_deg;
+    fix16_t  pitch_deg;
+    fix16_t  throttle;           /* 0..1, 0 when not armed     */
+    uint16_t motor_us[4];        /* last frame written to ESCs */
+} orchestrator_tuning_t;
+
+void orchestrator_get_tuning(orchestrator_tuning_t *t);
+
+/* Longest tick and latest tick start (us) since the last call; resets them. */
+void orchestrator_take_loop_stats(uint32_t *tick_us_max, uint32_t *late_us_max);
+
+/* I-term hold: the rate I-terms stay at zero after arming until the throttle
+ * reaches this level (0..1), and again after it drops to the bottom. */
+fix16_t orchestrator_get_iterm_takeoff(void);
+void    orchestrator_set_iterm_takeoff(fix16_t throttle);
+bool    orchestrator_is_airborne(void);     /* armed and I-term released */
+
+/* Level trim (degrees) subtracted from the estimated roll / pitch. */
+void orchestrator_get_level_trim(fix16_t *roll_deg, fix16_t *pitch_deg);
+void orchestrator_set_level_trim(fix16_t roll_deg, fix16_t pitch_deg);
+
+typedef enum
+{
+    ORCH_LEVEL_NONE = 0,     /* never run since boot      */
+    ORCH_LEVEL_RUNNING,
+    ORCH_LEVEL_OK,           /* trim updated              */
+    ORCH_LEVEL_MOVED,        /* gyro saw movement         */
+    ORCH_LEVEL_TILTED,       /* more than 10 deg off level */
+    ORCH_LEVEL_ABORTED,      /* armed during calibration  */
+} orchestrator_level_result_t;
+
+/* Level calibration: 1 s average of the attitude, disarmed, still, within
+ * 10 deg of level.  0 = started, -1 = not disarmed, -2 = IMU not ready.
+ * Also started by the sticks (see orchestrator.c). */
+int  orchestrator_level_cal_start(void);
+bool orchestrator_level_cal_active(void);
+
+/* Result of the last calibration; *seq goes up by one each time one ends. */
+orchestrator_level_result_t orchestrator_level_cal_result(uint32_t *seq);
 
 #endif

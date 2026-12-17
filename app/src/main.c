@@ -15,7 +15,8 @@
  *                             optional props-off motor test (preflight.c)
  *   2. orchestrator_init()  - only if the self test says it is safe
  *   3. fixed-rate loop: orchestrator_step(), gcs_link_service() (PC link,
- *      see gcs_link.h and tools/lattice_gcs.py) and the heartbeat LED
+ *      see gcs_link.h and tools/lattice_gcs.py), tune_link_service() (PID
+ *      tuner on UART2, see tune_link.h) and the heartbeat LED
  *
  * If the self test FAILs on something the drone cannot fly without, flight
  * control is never started: motors stay at 1000 us, the red LED blinks fast,
@@ -34,6 +35,8 @@
 #include "orchestrator.h"
 #include "preflight.h"
 #include "gcs_link.h"
+#include "params.h"
+#include "tune_link.h"
 
 #define APP_LED_PERIOD_MS       500U
 #define APP_LED_FAULT_MS        100U    /* fast blink = not safe to fly */
@@ -47,6 +50,14 @@ static void fault_loop(const preflight_result_t *result)
     gcs_link_init();
     gcs_link_set_standalone(true);
 
+    /* The PID tuner answers too, so its app shows WHY instead of "no board". */
+    tune_link_init();
+    tune_link_set_not_safe(
+        (result->esc  == PREFLIGHT_FAIL ? TL_FAIL_ESC  : 0U) |
+        (result->imu  == PREFLIGHT_FAIL ? TL_FAIL_IMU  : 0U) |
+        (result->baro == PREFLIGHT_FAIL ? TL_FAIL_BARO : 0U) |
+        (result->rc   == PREFLIGHT_FAIL ? TL_FAIL_RC   : 0U));
+
     bool led_on = false;
     uint32_t last_led_ms = (uint32_t)hal_time_ms();
     uint32_t last_print_ms = last_led_ms;
@@ -54,6 +65,7 @@ static void fault_loop(const preflight_result_t *result)
     for (;;)
     {
         gcs_link_service();
+        tune_link_service();
 
         uint32_t now_ms = (uint32_t)hal_time_ms();
 
@@ -67,7 +79,7 @@ static void fault_loop(const preflight_result_t *result)
         /* Repeat the text summary for a plain serial terminal only: once the
          * GCS app has said HELLO, free text would cut its lines in half (it
          * shows the state as NOT_SAFE instead). */
-        if (!gcs_link_pc_connected() &&
+        if (!gcs_link_pc_connected() && !tune_link_usb_active() &&
             (uint32_t)(now_ms - last_print_ms) >= APP_FAULT_REPEAT_MS)
         {
             last_print_ms = now_ms;
@@ -91,6 +103,8 @@ int main(void)
      * runs so telemetry and ESC disarming remain available. */
     (void)orchestrator_init();
     gcs_link_init();
+    params_init();          /* after orchestrator_init: records the defaults */
+    tune_link_init();       /* PID tuner on UART2 (ESP32 Wi-Fi bridge) */
 
     last_led_ms = (uint32_t)hal_time_ms();
 
@@ -98,6 +112,7 @@ int main(void)
     {
         orchestrator_step();
         gcs_link_service();
+        tune_link_service();
 
         uint32_t now_ms = (uint32_t)hal_time_ms();
 
@@ -111,6 +126,13 @@ int main(void)
             hal_gpio_write(BOARD_LED_RED_PIN,
                            led_on ? HAL_GPIO_LEVEL_HIGH
                                   : HAL_GPIO_LEVEL_LOW);
+        }
+
+        /* Level calibration running: LED solid on (about 1 s). */
+        if (orchestrator_level_cal_active() && !led_on)
+        {
+            led_on = true;
+            hal_gpio_write(BOARD_LED_RED_PIN, HAL_GPIO_LEVEL_HIGH);
         }
     }
 

@@ -94,6 +94,8 @@ LATTICE_SRCS := \
 	app/src/orchestrator.c \
 	app/src/preflight.c \
 	app/src/gcs_link.c \
+	app/src/params.c \
+	app/src/tune_link.c \
 	$(wildcard core/*.c) \
 	$(wildcard devices/*.c) \
 	$(wildcard interfaces/*.c) \
@@ -263,7 +265,15 @@ LDLIBS := -Wl,--start-group -lgcc -lc -lm -Wl,--end-group
 # ---------------------------------------------------------------------------
 # Flash configuration (ARIES / THEJAS32 board)
 # ---------------------------------------------------------------------------
-SERIAL_PORT ?= /dev/ttyUSB0
+# The ARIES v3 USB chip is a CP2102N with the reset GPIO (it registers a
+# "cp210x" gpiochip); the ESP32 DevKit's CP2102 does not.  So the ARIES is the
+# ttyUSB that sits on the same USB interface as that gpiochip - found here so
+# plugging the ESP32 in first (it then takes ttyUSB0) cannot send the firmware
+# to the wrong board.  Falls back to /dev/ttyUSB0.
+ARIES_TTY := $(firstword $(shell for c in /sys/class/gpio/gpiochip*; do \
+  [ "$$(cat $$c/label 2>/dev/null)" = cp210x ] || continue; \
+  ls "$$(readlink -f $$c/device)" 2>/dev/null | grep '^ttyUSB'; done))
+SERIAL_PORT ?= /dev/$(if $(ARIES_TTY),$(ARIES_TTY),ttyUSB0)
 # flasher.bat pulses the board into its loader (sudo reset) and then runs
 # xmodemflasher, so no RESET press is needed. It asks for the sudo password.
 FLASH_TOOL_CANDIDATES := \
@@ -277,6 +287,20 @@ FLASH_TOOL  ?= $(firstword $(wildcard $(FLASH_TOOL_CANDIDATES)) \
 FLASH_DIR   := $(dir $(FLASH_TOOL))
 FLASH_RESET := $(FLASH_DIR)reset
 FLASH_XMODEM := $(FLASH_DIR)xmodemflasher
+
+# The reset tool pulses the first CP210x GPIO chip it finds; it cannot be told
+# which one.  If a CP210x GPIO chip belongs to some other device than
+# SERIAL_PORT, it would reset the wrong board and the flasher waits forever.
+# Prints: own   = the only CP210x GPIO chip belongs to SERIAL_PORT (safe)
+#         other = a CP210x GPIO chip of another device exists (do not reset)
+#         none  = no CP210x GPIO chip at all
+FLASH_GPIO_STATE := port=$$(dirname "$$(readlink -f /sys/class/tty/$(notdir $(SERIAL_PORT))/device 2>/dev/null)"); \
+  own=0; other=0; \
+  for c in /sys/class/gpio/gpiochip*; do \
+    [ "$$(cat $$c/label 2>/dev/null)" = cp210x ] || continue; \
+    if [ -n "$$port" ] && [ "$$(readlink -f $$c/device)" = "$$port" ]; then own=1; else other=1; fi; \
+  done; \
+  if [ $$other = 1 ]; then echo other; elif [ $$own = 1 ]; then echo own; else echo none; fi
 FLASH_BAUD  ?= 115200
 
 # Serial console used by `make monitor`.
@@ -408,7 +432,12 @@ flash: $(BIN) check-serial
 	    echo "       set FLASH_TOOL=/path/to/vega-flasher/flasher.bat"; \
 	    exit 1; \
 	fi
-	@if [ -x "$(FLASH_RESET)" ] && "$(FLASH_RESET)" >/dev/null 2>&1; then \
+	@gpio=$$($(FLASH_GPIO_STATE)); \
+	if [ "$$gpio" = other ]; then \
+	    echo "  RESET  the reset GPIO belongs to another USB device: not using the reset tool."; \
+	    echo "         >>> Press the RESET button on the ARIES now. <<<"; \
+	    "$(FLASH_XMODEM)" $(SERIAL_PORT) $(BIN); \
+	elif [ "$$gpio" = own ] && [ -x "$(FLASH_RESET)" ] && "$(FLASH_RESET)" >/dev/null 2>&1; then \
 	    echo "  RESET  board put into loader (no sudo)"; \
 	    "$(FLASH_XMODEM)" $(SERIAL_PORT) $(BIN); \
 	else \
