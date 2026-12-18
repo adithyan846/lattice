@@ -36,7 +36,9 @@
 #include "preflight.h"
 #include "gcs_link.h"
 #include "params.h"
+#include "param_store.h"
 #include "tune_link.h"
+#include "events.h"
 
 #define APP_LED_PERIOD_MS       500U
 #define APP_LED_FAULT_MS        100U    /* fast blink = not safe to fly */
@@ -52,6 +54,11 @@ static void fault_loop(const preflight_result_t *result)
 
     /* The PID tuner answers too, so its app shows WHY instead of "no board". */
     tune_link_init();
+    events_post(EV_CRITICAL, EV_SELFTEST_FAIL,
+        (uint16_t)((result->esc  == PREFLIGHT_FAIL ? TL_FAIL_ESC  : 0U) |
+                   (result->imu  == PREFLIGHT_FAIL ? TL_FAIL_IMU  : 0U) |
+                   (result->baro == PREFLIGHT_FAIL ? TL_FAIL_BARO : 0U) |
+                   (result->rc   == PREFLIGHT_FAIL ? TL_FAIL_RC   : 0U)), 0);
     tune_link_set_not_safe(
         (result->esc  == PREFLIGHT_FAIL ? TL_FAIL_ESC  : 0U) |
         (result->imu  == PREFLIGHT_FAIL ? TL_FAIL_IMU  : 0U) |
@@ -104,6 +111,12 @@ int main(void)
     (void)orchestrator_init();
     gcs_link_init();
     params_init();          /* after orchestrator_init: records the defaults */
+    param_store_boot_load();/* then the values saved in the board's flash   */
+    {
+        pstore_info_t si;
+        param_store_info(&si);
+        events_post(EV_INFO, EV_BOOT, 2U, si.saved ? (int32_t)si.loaded : -1);
+    }
     tune_link_init();       /* PID tuner on UART2 (ESP32 Wi-Fi bridge) */
 
     last_led_ms = (uint32_t)hal_time_ms();

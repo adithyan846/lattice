@@ -7,25 +7,42 @@ Shared by tune_cli.py and the tuner app.  Transports:
   - UDP: the ESP32 Wi-Fi bridge.
 """
 
+import json
+import os
 import socket
 import struct
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 
 SYNC = b"\xA5\x5A"
 MAX_PAYLOAD = 64
+ESP_IP = os.environ.get("LATTICE_ESP_IP", "192.168.4.1")   # the ESP32's own Wi-Fi network
+ESP_UDP_PORT = 14561
+ESP_HTTP_PORT = int(os.environ.get("LATTICE_ESP_HTTP_PORT", "80"))
+APP_UDP_PORT = 14560
+LOGINFO = 0x40         # written into log files by the ESP32 logger
+LOGINFO_KINDS = {1: "session start", 2: "flight start", 3: "flight end", 4: "ESP32 restarted",
+                 5: "oldest log deleted (storage low)", 6: "log storage full"}
 BAUD = 250000          # UART2 (ESP32 bridge)
 USB_BAUD = 115200      # ARIES USB (UART0), shared with the console
 USB_MAX_HZ = 100
 
-HEARTBEAT, SAMPLE, PARAM, ACK = 0x01, 0x02, 0x10, 0x11
+HEARTBEAT, SAMPLE, EVENT, PARAM, ACK = 0x01, 0x02, 0x03, 0x10, 0x11
+PROTO_VERSION = 2
 PING, PARAM_LIST, PARAM_GET, PARAM_SET, STREAM, PARAM_RESET = 0x81, 0x82, 0x83, 0x84, 0x85, 0x86
 LEVEL_CAL = 0x87
+PARAM_SAVE, PARAM_LOAD, PARAM_ERASE, STORE_GET, EVENTS_GET = 0x88, 0x89, 0x8A, 0x8B, 0x8C
+FLASH_INFO, FLASH_READ = 0x90, 0x91
+STORE_STATUS, FLASH_INFO_R, FLASH_DATA = 0x22, 0x20, 0x21
 
 STATES = ["BOOT", "CALIBRATING", "DISARMED", "ARMED", "FAILSAFE", "NOT_SAFE"]
 ACK_STATUS = {0: "ok", 1: "unknown param", 2: "disarm first",
               3: "armed: raise at most 2x, not from 0",
               4: "board is NOT SAFE (self-test failed), flight control not running",
+              9: "nothing saved on the board yet",
+              10: "board flash write/verify failed",
               0xFF: "bad value"}
 LEVEL_STATUS = {0: "done", 2: "disarm first", 4: ACK_STATUS[4],
                 5: "the drone moved - keep it still", 6: "tilted more than 10° - not a level surface",
@@ -58,6 +75,11 @@ def cmd_param_set(pid, value):     return encode(PARAM_SET, struct.pack("<Hi", p
 def cmd_stream(hz):                return encode(STREAM, struct.pack("<H", hz))
 def cmd_param_reset():             return encode(PARAM_RESET)
 def cmd_level_cal():               return encode(LEVEL_CAL)
+def cmd_param_save():              return encode(PARAM_SAVE)
+def cmd_param_load():              return encode(PARAM_LOAD)
+def cmd_param_erase():             return encode(PARAM_ERASE)
+def cmd_store_get():               return encode(STORE_GET)
+def cmd_events_get(from_seq=1):    return encode(EVENTS_GET, struct.pack("<H", from_seq))
 
 
 # ---------------------------------------------------------------- messages
@@ -78,6 +100,7 @@ class Heartbeat:
     tx_dropped: int
     rx_bad: int
     fails: tuple = ()        # self-test items that FAILed (NOT_SAFE)
+    events_latest: int = 0   # newest event sequence number on the board
     airborne: bool = False   # armed and I-term released (past takeoff throttle)
     leveling: bool = False   # level calibration running
 
@@ -133,6 +156,92 @@ class Param:
         return int(round(value * self.scale()))
 
 
+SEVERITY = ["info", "notice", "warning", "error", "CRITICAL"]
+ARM_REASON = {1: "not ready (calibrating or failsafe)", 2: "throttle not at zero",
+              3: "tilted more than 25°, put it on level ground", 4: "IMU not ready",
+              5: "ESC not ready", 6: "other"}
+STATE_NAMES = {i: n for i, n in enumerate(STATES)}
+LEVEL_RESULT = {0: "done", 5: "failed: the drone moved", 6: "failed: tilted more than 10°",
+                8: "stopped: armed"}
+
+
+def _fails(mask):
+    return ", ".join(n for b, n in SELFTEST_FAILS if mask & b) or "-"
+
+
+# code -> (title, function(aux, value) -> detail text).  Keep in step with
+# app/src/events.h.
+EVENT_TEXT = {
+    1:  ("Board started", lambda a, v: "no saved parameters (firmware defaults)" if v < 0
+         else f"{v} saved parameters loaded from the board's flash"),
+    2:  ("Self-test FAILED", lambda a, v: f"failed: {_fails(a)} - flight control not started"),
+    3:  ("State", lambda a, v: STATE_NAMES.get(a, str(a))),
+    4:  ("Arming refused", lambda a, v: ARM_REASON.get(a, str(a))),
+    5:  ("Receiver signal LOST", lambda a, v: "while ARMED: motors stopped (disarmed)" if a else "disarmed"),
+    6:  ("Receiver signal back", lambda a, v: ""),
+    7:  ("IMU read error", lambda a, v: f"driver code {v}"),
+    8:  ("IMU LOST - failsafe", lambda a, v: "motors stopped"),
+    9:  ("IMU recovered", lambda a, v: ""),
+    10: ("Barometer not working", lambda a, v: f"driver code {v}"),
+    11: ("ESC write failed", lambda a, v: "disarm command could not be written"),
+    12: ("Control loop overrun", lambda a, v: f"tick {v} us, started {a} us late (budget 2000 us)"),
+    13: ("Takeoff", lambda a, v: f"I-term on at {v / 10:.0f}% throttle"),
+    14: ("Landed / throttle down", lambda a, v: "I-term held"),
+    15: ("Motor SATURATION", lambda a, v: f"{v} ms with motors at their limit - not enough authority"),
+    16: ("Parameter changed", lambda a, v: f"#{a} = {v} (raw)"),
+    17: ("Parameters saved", lambda a, v: f"save #{v} in the board's flash"),
+    18: ("Parameters loaded", lambda a, v: f"{v} loaded" + (f", {a} unknown names skipped" if a else "")),
+    19: ("Saved parameters erased", lambda a, v: "firmware defaults at next boot"),
+    20: ("Parameters reset", lambda a, v: "back to firmware defaults (not saved)"),
+    21: ("Level calibration", lambda a, v: LEVEL_RESULT.get(a, str(a))),
+    22: ("Link dropped samples", lambda a, v: f"{v} samples did not fit the link"),
+    23: ("Gyro calibrated", lambda a, v: "noisy - bias left at zero, keep it still at power-on" if a else "ok"),
+    24: ("Parameter save FAILED", lambda a, v: f"flash error {v}"),
+}
+
+
+@dataclass
+class Event:
+    time_ms: int            # board uptime
+    seq: int
+    severity: int           # 0 info .. 4 critical
+    code: int
+    aux: int
+    value: int
+
+    @property
+    def level(self):
+        return SEVERITY[self.severity] if self.severity < len(SEVERITY) else str(self.severity)
+
+    @property
+    def title(self):
+        return EVENT_TEXT.get(self.code, (f"Event {self.code}", None))[0]
+
+    def detail(self, params_by_id=None):
+        if self.code == 16 and params_by_id and self.aux in params_by_id:
+            p = params_by_id[self.aux]
+            return f"{p.name} = {p.fmt(self.value)}"
+        fn = EVENT_TEXT.get(self.code, (None, None))[1]
+        try:
+            return fn(self.aux, self.value) if fn else f"aux {self.aux} value {self.value}"
+        except Exception:
+            return f"aux {self.aux} value {self.value}"
+
+    def text(self, params_by_id=None):
+        d = self.detail(params_by_id)
+        return f"{self.title}" + (f": {d}" if d else "")
+
+
+@dataclass
+class StoreStatus:
+    saved: bool          # a good parameter record is in the board's flash
+    seq: int             # how many times it was saved
+    slot: int
+    loaded: int          # values applied by the last load
+    skipped: int         # saved names this firmware does not know
+    last_error: int
+
+
 @dataclass
 class Ack:
     cmd: int
@@ -150,10 +259,11 @@ class Ack:
 def decode(ftype: int, p: bytes):
     if ftype == HEARTBEAT and len(p) >= 20:
         (proto, state, flags, fails, up, hz, pc, tick, late, drop, bad) = struct.unpack_from("<BBBBIHHHHHH", p)
+        ev = struct.unpack_from("<H", p, 20)[0] if len(p) >= 22 else 0
         return Heartbeat(proto, STATES[state] if state < len(STATES) else str(state),
                          bool(flags & 1), bool(flags & 2), bool(flags & 4), bool(flags & 8),
                          up, hz, pc, tick, late, drop, bad,
-                         tuple(name for bit, name in SELFTEST_FAILS if fails & bit),
+                         tuple(name for bit, name in SELFTEST_FAILS if fails & bit), ev,
                          bool(flags & 0x10), bool(flags & 0x20))
     if ftype == SAMPLE and len(p) >= 58:
         v = struct.unpack_from("<II18hhhH4H", p)
@@ -167,6 +277,11 @@ def decode(ftype: int, p: bytes):
         pid, cnt, val, mn, mx, df, dec, fl = struct.unpack_from("<HHiiiiBB", p)
         name = p[22:38].split(b"\0", 1)[0].decode("ascii", "replace")
         return Param(pid, cnt, val, mn, mx, df, dec, fl, name)
+    if ftype == EVENT and len(p) >= 14:
+        return Event(*struct.unpack_from("<IHBBHi", p))
+    if ftype == STORE_STATUS and len(p) >= 12:
+        saved, seq, slot, loaded, skipped, err = struct.unpack_from("<BIBHHh", p)
+        return StoreStatus(bool(saved), seq, slot, loaded, skipped, err)
     if ftype == ACK and len(p) >= 4:
         return Ack(*struct.unpack_from("<BBH", p))
     return None
@@ -271,8 +386,151 @@ def open_serial_auto(port, timeout=1.2):
 
 
 def open_link(target: str):
-    """'udp' / 'udp:PORT' for the Wi-Fi bridge, else a serial port path."""
+    """'esp' for the ESP32's Wi-Fi network, 'udp:PORT' to just listen, else a
+    serial port path (speed detected)."""
+    if target == "esp":
+        return UdpLink(APP_UDP_PORT, (ESP_IP, ESP_UDP_PORT))
     if target.startswith("udp"):
-        port = int(target.split(":", 1)[1]) if ":" in target else 14560
+        port = int(target.split(":", 1)[1]) if ":" in target else APP_UDP_PORT
         return UdpLink(port)
     return open_serial_auto(target)
+
+
+# ---------------------------------------------------------------- ESP32 logs
+
+class EspClient:
+    """The ESP32 logger's web interface (tools/tuner/lattice_esp32)."""
+
+    CHUNK = 32768
+
+    def __init__(self, host=None, port=None, timeout=3.0):
+        self.base = f"http://{host or ESP_IP}:{port or ESP_HTTP_PORT}"
+        self.timeout = timeout
+
+    def _get(self, path, method="GET"):
+        req = urllib.request.Request(self.base + path, method=method)
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            return r.read(), dict(r.headers)
+
+    def status(self):
+        return json.loads(self._get("/api/status")[0])
+
+    def logs(self):
+        """[{'name': '00012.ltl', 'size': 1234, 'current': bool}, ...] newest first"""
+        items = json.loads(self._get("/api/logs")[0])
+        return sorted(items, key=lambda x: x["name"], reverse=True)
+
+    def download(self, name, dest, resume=True, progress=None, stop=None):
+        """Copy a log to `dest` in chunks, continuing a partial copy whose first
+        bytes match.  Returns the final size."""
+        have = os.path.getsize(dest) if (resume and os.path.exists(dest)) else 0
+        if have >= 32:
+            head, _ = self._get(f"/api/log?name={name}&off=0&len=32")
+            with open(dest, "rb") as f:
+                if f.read(32) != head:
+                    have = 0                     # a different session: start again
+        mode = "ab" if have else "wb"
+        with open(dest, mode) as f:
+            off = have
+            while True:
+                if stop and stop():
+                    break
+                data, hdr = self._get(f"/api/log?name={name}&off={off}&len={self.CHUNK}")
+                if not data:
+                    break
+                f.write(data)
+                off += len(data)
+                total = int(hdr.get("X-File-Size", off))
+                if progress:
+                    progress(off, total)
+                if off >= total:
+                    break
+        return off
+
+    def delete(self, name):
+        self._get(f"/api/log?name={name}", method="DELETE")
+
+
+class FlightLog:
+    """A .ltl log (ESP32 logger now, an SD card on the ARIES later): the
+    tuner frame stream after a 32-byte 'LTLOG001' header."""
+
+    # sample columns (same order as the app's live buffer)
+    COLS = ["t", "sp_r", "sp_p", "sp_y", "g_r", "g_p", "g_y", "p_r", "p_p", "p_y",
+            "i_r", "i_p", "i_y", "d_r", "d_p", "d_y", "o_r", "o_p", "o_y",
+            "roll", "pitch", "thr", "m1", "m2", "m3", "m4", "count"]
+
+    def __init__(self, path):
+        import numpy as np
+        self.path = path
+        raw = open(path, "rb").read()
+        if raw[:8] != b"LTLOG001":
+            raise ValueError("not a Lattice log (missing LTLOG001 header)")
+        self.version, self.session, self.esp_start_ms, self.flags = struct.unpack_from("<IIII", raw, 8)
+        rows, hbs, events, infos = [], [], {}, []
+        self.params = {}
+        self.bad = 0
+        wrap = 0
+        prev_t = None
+        i, body = 32, raw
+        while i + 6 <= len(body):
+            if body[i] != 0xA5 or body[i + 1] != 0x5A:
+                i += 1
+                self.bad += 1
+                continue
+            t, n = body[i + 2], body[i + 3]
+            if n > MAX_PAYLOAD or i + 6 + n > len(body):
+                i += 1
+                self.bad += 1
+                continue
+            frame = body[i + 2:i + 4 + n]
+            if struct.unpack_from("<H", body, i + 4 + n)[0] != crc16(frame):
+                i += 1
+                self.bad += 1
+                continue
+            p = body[i + 4:i + 4 + n]
+            i += 6 + n
+            if t == LOGINFO and n >= 9:
+                infos.append(struct.unpack_from("<IBI", p))
+                continue
+            m = decode(t, p)
+            if isinstance(m, Sample):
+                tus = m.time_us
+                if prev_t is not None and tus + 1_000_000_000 < prev_t:
+                    wrap += 1 << 32
+                prev_t = tus
+                rows.append([(tus + wrap) / 1e6, *m.rate_sp, *m.gyro, *m.p, *m.i, *m.d, *m.out,
+                             m.roll, m.pitch, m.throttle, *m.motor_us, m.count])
+            elif isinstance(m, Heartbeat):
+                hbs.append((m.uptime_ms / 1000.0, m))
+            elif isinstance(m, Event):
+                events[(m.seq, m.time_ms)] = m
+            elif isinstance(m, Param):
+                self.params[m.id] = m
+        self.samples = np.array(rows, dtype=float) if rows else np.zeros((0, len(self.COLS)))
+        if len(self.samples):
+            self.samples = self.samples[np.argsort(self.samples[:, 0], kind="stable")]
+        self.heartbeats = hbs
+        self.events = sorted(events.values(), key=lambda e: e.time_ms)
+        self.infos = infos
+        self.flights = self._flights()
+
+    def col(self, name):
+        return self.samples[:, self.COLS.index(name)]
+
+    def _flights(self):
+        """[(t_arm, t_disarm), ...] in board seconds, from the heartbeats."""
+        out, start = [], None
+        for t, hb in self.heartbeats:
+            if hb.armed and start is None:
+                start = t
+            elif not hb.armed and start is not None:
+                out.append((start, t))
+                start = None
+        if start is not None and self.heartbeats:
+            out.append((start, self.heartbeats[-1][0]))
+        return out
+
+    def duration(self):
+        ts = [t for t, _ in self.heartbeats]
+        return (max(ts) - min(ts)) if ts else 0.0

@@ -95,6 +95,8 @@ LATTICE_SRCS := \
 	app/src/preflight.c \
 	app/src/gcs_link.c \
 	app/src/params.c \
+	app/src/param_store.c \
+	app/src/events.c \
 	app/src/tune_link.c \
 	$(wildcard core/*.c) \
 	$(wildcard devices/*.c) \
@@ -106,6 +108,7 @@ LATTICE_SRCS := \
 	platform/thejas32/gpio.c \
 	platform/thejas32/timer.c \
 	platform/thejas32/uart.c \
+	platform/thejas32/flash.c \
 	platform/thejas32/pwm.c \
 	platform/thejas32/div64.c
 

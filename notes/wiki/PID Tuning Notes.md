@@ -2,13 +2,14 @@
 tags: [control, pid, tuning, filters, flight-test]
 status: active
 created: 2026-12-17
-updated: 2026-12-17
+updated: 2026-12-18
 ---
 
 # PID Tuning Notes
 
 > Controller defaults, why they are what they are, and how to tune the
 > F450 (2210 920 KV, 3S, ~10" props). Back to [[_index]] · history in [[Developer Notes]].
+> Live link, saving to the board, events and flight logs: [[Ground Station]].
 
 ## Control chain
 
@@ -23,9 +24,11 @@ flowchart LR
   RATE --> MIX[Quad-X mixer] --> ESC[ESCs, servo PWM 250 Hz]
 ```
 
-All values live in `app/src/orchestrator.c` (`ORCH_*` defines). The PID Tuner
-(`tools/tuner/`, protocol in `app/src/tune_link.h`) can change them at run time
-**in RAM only**; *Export as C* turns a tuned set back into these defines.
+All values live in `app/src/orchestrator.c` (`ORCH_*` defines) as the
+firmware defaults. The PID Tuner (`tools/tuner/`, protocol in
+`app/src/tune_link.h`) changes them at run time; **Save to board** stores them
+in the board's flash (loaded at every power-on, see [[Ground Station]]), and
+*Export as C* turns a tuned set back into these defines.
 
 ## Current defaults
 

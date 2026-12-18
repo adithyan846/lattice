@@ -1,0 +1,655 @@
+// =============================================================================
+//  Lattice ESP32 - Wi-Fi bridge + flight logger for the ARIES v3 flight controller
+// =============================================================================
+//
+//  ARIES UART2 --250000 8N1--> ESP32 Serial2 (GPIO16 RX2 / GPIO17 TX2)
+//
+//  * Makes its own Wi-Fi network "Lattice-Drone" (password lattice123).
+//    The laptop joins it; the ESP32 is always 192.168.4.1.
+//  * Live link for the Lattice PID Tuner app: UDP port 14561.  Every frame from
+//    the ARIES goes to the app; app commands go to the ARIES.
+//  * Flight logger: everything the ARIES sends is saved in the ESP32's flash
+//    (LittleFS), one file per ARIES power-on ("session"):
+//      - heartbeats (5 Hz), events/errors and parameter lists: always
+//      - fast samples at 50 Hz from 10 s BEFORE arming until 3 s after disarm
+//    When the flash is nearly full the OLDEST session file is deleted.
+//  * Web page http://192.168.4.1/ shows the status from any phone or laptop;
+//    the app downloads the logs through http://192.168.4.1/api/...
+//
+//  The data format is the ARIES tuner protocol (app/src/tune_link.h); log files
+//  are that frame stream after a 32-byte header ("LTLOG001"), so a future SD
+//  card logger on the ARIES can write exactly the same files.
+//
+//  ARDUINO IDE SETTINGS (on the laptop you flash from)
+//    Board ........... ESP32 Dev Module   (ESP32 core 2.0.x or 3.x)
+//    Partition Scheme  No OTA (2MB APP/2MB SPIFFS)    <- gives the logs ~2 MB
+//    Upload Speed .... 921600 (or 115200 if uploads fail)
+//    Only built-in libraries are used: WiFi, WiFiUdp, WebServer, LittleFS.
+//
+//  WIRING (3.3 V logic, common GND)
+//    ESP32 GPIO16 (RX2) <- ARIES UART2 TX
+//    ESP32 GPIO17 (TX2) -> ARIES UART2 RX
+//    GND               <-> GND
+//    Power: 5 V into the ESP32's VIN/5V pin from the drone's BEC.
+//
+//  LED (GPIO2): slow blink = no ARIES data   solid = ARIES connected
+//               fast blink = recording a flight   double blink = log storage full
+// =============================================================================
+
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <WebServer.h>
+#include <LittleFS.h>
+
+// ------------------------------- settings -----------------------------------
+static const char    *AP_SSID        = "Lattice-Drone";
+static const char    *AP_PASSWORD    = "lattice123";     // at least 8 characters
+static const int      AP_CHANNEL     = 6;
+static const char    *ESP_VERSION    = "1.0";
+
+static const uint32_t LINK_BAUD      = 250000;           // = TL_BAUD in tune_link.c
+static const int      RX2_PIN        = 16;
+static const int      TX2_PIN        = 17;
+static const int      LED_PIN        = 2;
+
+static const uint16_t UDP_PORT       = 14561;            // the app sends here
+static const uint32_t APP_TIMEOUT_MS = 5000;             // app silent -> stop forwarding
+
+static const uint16_t BOARD_STREAM_HZ = 100;             // what we ask the ARIES for
+static const uint32_t LOG_MIN_TICKS  = 10;              // >= 10 control ticks (20 ms) apart -> 50 Hz
+static const uint32_t PREARM_MS      = 10000;            // keep this much before arming
+static const uint32_t POSTDISARM_MS  = 3000;             // and this much after disarming
+static const size_t   PREARM_FRAMES  = 520;              // 10 s at 50 Hz + margin
+static const uint32_t MIN_FREE_BYTES = 160 * 1024;       // delete oldest below this
+static const uint32_t MIN_FREE_HARD  = 24 * 1024;        // below this stop writing
+static const size_t   WBUF_SIZE      = 8192;
+static const uint32_t FLUSH_MS       = 1000;
+static const size_t   MAX_CHUNK      = 32768;            // per download request
+
+// --------------------------- protocol constants -----------------------------
+static const uint8_t SYNC1 = 0xA5, SYNC2 = 0x5A;
+static const uint8_t T_HEARTBEAT = 0x01, T_SAMPLE = 0x02, T_EVENT = 0x03;
+static const uint8_t T_ACK = 0x11;
+static const uint8_t T_PING = 0x81, T_PARAM_LIST = 0x82, T_STREAM = 0x85, T_EVENTS_GET = 0x8C;
+static const uint8_t T_LOGINFO = 0x40;                   // written by this logger only
+// LOGINFO kinds
+static const uint8_t LI_SESSION = 1, LI_FLIGHT_START = 2, LI_FLIGHT_END = 3,
+                     LI_ESP_BOOT = 4, LI_DELETED_OLDEST = 5, LI_LOG_FULL = 6;
+static const size_t  MAX_FRAME = 6 + 64;
+
+// ------------------------------- state --------------------------------------
+WebServer server(80);
+WiFiUDP   udp;
+
+struct Board {
+  bool     seen = false;           // any heartbeat since ESP boot
+  uint32_t last_hb_ms = 0;         // ESP time of the last heartbeat
+  uint32_t uptime_ms = 0;          // board uptime in that heartbeat
+  uint8_t  state = 0;
+  uint8_t  flags = 0;
+  uint16_t stream_hz = 0;
+  uint32_t frames = 0, bad_crc = 0;
+} board;
+
+struct App {
+  bool      active = false;
+  IPAddress ip;
+  uint16_t  port = 0;
+  uint32_t  last_ms = 0;
+  uint8_t   buf[1400];
+  size_t    len = 0;
+  uint32_t  first_ms = 0;
+} app;
+
+struct Log {
+  bool     fs_ok = false;
+  File     file;
+  char     name[24] = "";          // e.g. "00012.ltl"
+  uint32_t next_num = 1;
+  uint8_t *wbuf = nullptr;
+  size_t   wlen = 0;
+  uint32_t last_flush_ms = 0;
+  bool     full = false;
+  uint32_t bytes = 0;              // written to the current file
+  uint32_t flights = 0;            // in the current session
+  // flight state
+  bool     in_flight = false;      // armed, or within POSTDISARM_MS after
+  uint32_t disarm_ms = 0;
+  bool     was_armed = false;
+  uint32_t last_logged_count = 0; // control-tick count of the last kept sample
+  bool     have_logged = false;
+  // pre-arm ring of raw sample frames
+  uint8_t *ring = nullptr;
+  size_t   ring_head = 0, ring_count = 0;
+} lg;
+
+// ------------------------------- helpers ------------------------------------
+static uint16_t crc_step(uint16_t crc, uint8_t b) {
+  crc ^= (uint16_t)b << 8;
+  for (int i = 0; i < 8; i++) crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
+  return crc;
+}
+
+// Build a frame: A5 5A type len payload crc16
+static size_t make_frame(uint8_t *out, uint8_t type, const uint8_t *payload, uint8_t len) {
+  out[0] = SYNC1; out[1] = SYNC2; out[2] = type; out[3] = len;
+  if (len) memcpy(out + 4, payload, len);
+  uint16_t crc = 0xFFFF;
+  for (size_t i = 2; i < 4u + len; i++) crc = crc_step(crc, out[i]);
+  out[4 + len] = (uint8_t)crc; out[5 + len] = (uint8_t)(crc >> 8);
+  return 6u + len;
+}
+
+static void put_u32(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+static uint32_t get_u32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+static uint16_t get_u16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+static void send_to_board(uint8_t type, const uint8_t *payload, uint8_t len) {
+  uint8_t f[MAX_FRAME];
+  size_t n = make_frame(f, type, payload, len);
+  Serial2.write(f, n);
+}
+
+// ------------------------------- app link ------------------------------------
+static void app_flush() {
+  if (app.len == 0) return;
+  if (app.active) {
+    udp.beginPacket(app.ip, app.port);
+    udp.write(app.buf, app.len);
+    udp.endPacket();
+  }
+  app.len = 0;
+}
+
+static void app_forward(const uint8_t *f, size_t n) {
+  if (!app.active) return;
+  if (app.len + n > sizeof(app.buf)) app_flush();
+  if (app.len == 0) app.first_ms = millis();
+  memcpy(app.buf + app.len, f, n);
+  app.len += n;
+}
+
+// ------------------------------- logging -------------------------------------
+static bool name_to_num(const char *name, uint32_t *num) {
+  // "00012.ltl" -> 12
+  const char *dot = strchr(name, '.');
+  if (!dot || strcmp(dot, ".ltl") != 0 || dot == name) return false;
+  uint32_t v = 0;
+  for (const char *c = name; c < dot; c++) {
+    if (*c < '0' || *c > '9') return false;
+    v = v * 10 + (uint32_t)(*c - '0');
+  }
+  *num = v;
+  return true;
+}
+
+static const char *base_name(const char *path) {
+  const char *s = strrchr(path, '/');
+  return s ? s + 1 : path;
+}
+
+// Oldest (lowest numbered) log that is not the one being written.
+static bool find_oldest(char *out, size_t outlen) {
+  File dir = LittleFS.open("/logs");
+  if (!dir || !dir.isDirectory()) return false;
+  uint32_t best = 0xFFFFFFFF; bool found = false;
+  File e = dir.openNextFile();
+  while (e) {
+    const char *nm = base_name(e.name());
+    uint32_t num;
+    if (!e.isDirectory() && name_to_num(nm, &num) && strcmp(nm, lg.name) != 0 && num < best) {
+      best = num; snprintf(out, outlen, "%s", nm); found = true;
+    }
+    e.close();
+    e = dir.openNextFile();
+  }
+  dir.close();
+  return found;
+}
+
+static uint32_t fs_free() {
+  size_t total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
+  return used >= total ? 0 : (uint32_t)(total - used);
+}
+
+static void wbuf_put(const uint8_t *d, size_t n);
+
+static void log_info(uint8_t kind, uint32_t value) {
+  uint8_t p[9];
+  put_u32(p, millis()); p[4] = kind; put_u32(p + 5, value);
+  uint8_t f[16];
+  size_t n = make_frame(f, T_LOGINFO, p, sizeof(p));
+  wbuf_put(f, n);
+}
+
+// Write the buffer to the file; make room first (oldest logs go).
+static void log_flush() {
+  lg.last_flush_ms = millis();
+  if (!lg.file || lg.wlen == 0) return;
+
+  uint32_t free_b = fs_free();
+  while (free_b < MIN_FREE_BYTES) {
+    char old[24];
+    if (!find_oldest(old, sizeof(old))) break;
+    char path[40]; snprintf(path, sizeof(path), "/logs/%s", old);
+    LittleFS.remove(path);
+    Serial.printf("[log] storage low: deleted %s\n", old);
+    uint32_t nf = fs_free();
+    if (nf <= free_b) break;
+    free_b = nf;
+    // note it in the log (after this flush)
+    uint8_t p[9]; put_u32(p, millis()); p[4] = LI_DELETED_OLDEST; uint32_t num = 0; name_to_num(old, &num); put_u32(p + 5, num);
+    uint8_t f[16]; size_t n = make_frame(f, T_LOGINFO, p, sizeof(p));
+    if (lg.wlen + n <= WBUF_SIZE) { memcpy(lg.wbuf + lg.wlen, f, n); lg.wlen += n; }
+  }
+  if (free_b < MIN_FREE_HARD) {
+    if (!lg.full) Serial.println("[log] storage FULL: not writing");
+    lg.full = true;
+    lg.wlen = 0;
+    return;
+  }
+  lg.full = false;
+  size_t w = lg.file.write(lg.wbuf, lg.wlen);
+  lg.file.flush();
+  lg.bytes += w;
+  lg.wlen = 0;
+}
+
+static void wbuf_put(const uint8_t *d, size_t n) {
+  if (!lg.file || !lg.wbuf) return;
+  if (lg.wlen + n > WBUF_SIZE) log_flush();
+  if (lg.wlen + n > WBUF_SIZE) return;     // full storage: dropped
+  memcpy(lg.wbuf + lg.wlen, d, n);
+  lg.wlen += n;
+}
+
+static void log_close() {
+  if (lg.file) {
+    log_flush();
+    lg.file.close();
+    Serial.printf("[log] closed %s (%u bytes)\n", lg.name, (unsigned)lg.bytes);
+  }
+  lg.name[0] = 0;
+}
+
+// New session file: on the first heartbeat and whenever the ARIES restarts.
+static void log_open_session(uint32_t board_uptime_ms) {
+  if (!lg.fs_ok) return;
+  log_close();
+  snprintf(lg.name, sizeof(lg.name), "%05u.ltl", (unsigned)lg.next_num++);
+  char path[40]; snprintf(path, sizeof(path), "/logs/%s", lg.name);
+  lg.file = LittleFS.open(path, FILE_WRITE);
+  lg.bytes = 0; lg.flights = 0; lg.in_flight = false; lg.was_armed = false;
+  lg.ring_head = lg.ring_count = 0;
+  lg.have_logged = false;                   // board restarted: its count restarts
+  if (!lg.file) { Serial.printf("[log] cannot create %s\n", path); lg.name[0] = 0; return; }
+
+  uint8_t hdr[32] = {0};
+  memcpy(hdr, "LTLOG001", 8);
+  put_u32(hdr + 8, 1);                      // format version
+  put_u32(hdr + 12, lg.next_num - 1);       // session number
+  put_u32(hdr + 16, millis());              // ESP time at start
+  put_u32(hdr + 20, 1);                     // bit0: written by the ESP32
+  lg.file.write(hdr, sizeof(hdr));
+  lg.bytes = sizeof(hdr);
+  log_info(LI_SESSION, board_uptime_ms);
+  Serial.printf("[log] new session %s\n", lg.name);
+
+  // Ask the ARIES for its event history and full parameter list so every
+  // log starts with them.
+  uint8_t from[2] = {1, 0};
+  send_to_board(T_EVENTS_GET, from, 2);
+  send_to_board(T_PARAM_LIST, nullptr, 0);
+}
+
+static void ring_push(const uint8_t *f, size_t n) {
+  if (!lg.ring || n > MAX_FRAME) return;
+  uint8_t *slot = lg.ring + (lg.ring_head % PREARM_FRAMES) * MAX_FRAME;
+  memcpy(slot, f, n);
+  lg.ring_head = (lg.ring_head + 1) % PREARM_FRAMES;
+  if (lg.ring_count < PREARM_FRAMES) lg.ring_count++;
+}
+
+static void ring_dump() {
+  size_t start = (lg.ring_head + PREARM_FRAMES - lg.ring_count) % PREARM_FRAMES;
+  for (size_t i = 0; i < lg.ring_count; i++) {
+    const uint8_t *f = lg.ring + ((start + i) % PREARM_FRAMES) * MAX_FRAME;
+    wbuf_put(f, 6u + f[3]);
+  }
+  lg.ring_count = 0;
+}
+
+// ------------------------------- frames from the ARIES -----------------------
+static void on_board_frame(const uint8_t *f, size_t n) {
+  uint8_t type = f[2], len = f[3];
+  const uint8_t *p = f + 4;
+  board.frames++;
+  app_forward(f, n);
+
+  if (type == T_HEARTBEAT && len >= 20) {
+    uint32_t up = get_u32(p + 4);
+    bool restarted = board.seen && (up + 2000 < board.uptime_ms);
+    bool first = !board.seen;
+    board.seen = true;
+    board.last_hb_ms = millis();
+    board.uptime_ms = up;
+    board.state = p[1];
+    board.flags = p[2];
+    board.stream_hz = get_u16(p + 8);
+    if (first || restarted || !lg.file) log_open_session(up);
+
+    bool armed = board.flags & 0x01;
+    if (armed && !lg.was_armed) {              // flight starts: write the 10 s before it
+      lg.flights++;
+      lg.in_flight = true;
+      log_info(LI_FLIGHT_START, lg.flights);
+      ring_dump();
+    } else if (!armed && lg.was_armed) {
+      lg.disarm_ms = millis();
+    }
+    lg.was_armed = armed;
+    if (lg.in_flight && !armed && millis() - lg.disarm_ms > POSTDISARM_MS) {
+      lg.in_flight = false;
+      log_info(LI_FLIGHT_END, lg.flights);
+    }
+    wbuf_put(f, n);
+    return;
+  }
+
+  if (type == T_SAMPLE && len >= 8) {
+    // 100 Hz in, 50 Hz kept: at least LOG_MIN_TICKS control ticks apart (the
+    // count starts anywhere and can skip when the link drops a sample).
+    uint32_t count = get_u32(p);
+    if (lg.have_logged && (uint32_t)(count - lg.last_logged_count) < LOG_MIN_TICKS) return;
+    lg.have_logged = true;
+    lg.last_logged_count = count;
+    if (lg.in_flight) wbuf_put(f, n);
+    else ring_push(f, n);
+    return;
+  }
+
+  if (type == T_ACK && len >= 1 && p[0] == T_PING) return;   // our own 1 Hz pings
+  wbuf_put(f, n);                              // events, params, acks, store status ...
+}
+
+// Byte-wise frame parser for the ARIES stream.
+static void parse_board_byte(uint8_t b) {
+  static uint8_t f[MAX_FRAME];
+  static size_t pos = 0;
+  static size_t need = 0;
+  if (pos == 0) { if (b == SYNC1) f[pos++] = b; return; }
+  if (pos == 1) { if (b == SYNC2) f[pos++] = b; else pos = (b == SYNC1) ? 1 : 0; return; }
+  f[pos++] = b;
+  if (pos == 4) {
+    if (f[3] > 64) { board.bad_crc++; pos = 0; return; }
+    need = 6u + f[3];
+  }
+  if (pos >= 4 && pos == need) {
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 2; i < need - 2; i++) crc = crc_step(crc, f[i]);
+    if (f[need - 2] == (uint8_t)crc && f[need - 1] == (uint8_t)(crc >> 8)) on_board_frame(f, need);
+    else board.bad_crc++;
+    pos = 0;
+  }
+}
+
+// ------------------------------- frames from the app -------------------------
+static void on_app_frame(const uint8_t *f, size_t n) {
+  if (f[2] == T_STREAM) {                      // the logger owns this port's rate
+    uint8_t ack[4] = {T_STREAM, 0, 0, 0};
+    uint8_t out[16]; size_t m = make_frame(out, T_ACK, ack, 4);
+    app_forward(out, m);
+    return;
+  }
+  Serial2.write(f, n);
+}
+
+static void poll_app() {
+  int size = udp.parsePacket();
+  if (size <= 0) return;
+  uint8_t buf[512];
+  int n = udp.read(buf, sizeof(buf));
+  if (n <= 0) return;
+  if (!app.active || app.ip != udp.remoteIP() || app.port != udp.remotePort()) {
+    app.ip = udp.remoteIP(); app.port = udp.remotePort();
+    Serial.printf("[app] connected from %s:%u\n", app.ip.toString().c_str(), app.port);
+  }
+  app.active = true;
+  app.last_ms = millis();
+  // split into frames (the app sends whole frames)
+  int i = 0;
+  while (i + 6 <= n) {
+    if (buf[i] != SYNC1 || buf[i + 1] != SYNC2) { i++; continue; }
+    int len = buf[i + 3];
+    if (len > 64 || i + 6 + len > n) break;
+    uint16_t crc = 0xFFFF;
+    for (int k = i + 2; k < i + 4 + len; k++) crc = crc_step(crc, buf[k]);
+    if (buf[i + 4 + len] == (uint8_t)crc && buf[i + 5 + len] == (uint8_t)(crc >> 8))
+      on_app_frame(buf + i, 6 + len);
+    i += 6 + len;
+  }
+}
+
+// ------------------------------- web interface -------------------------------
+static const char *state_name(uint8_t s) {
+  static const char *names[] = {"BOOT", "CALIBRATING", "DISARMED", "ARMED", "FAILSAFE", "NOT_SAFE"};
+  return s < 6 ? names[s] : "?";
+}
+
+static bool board_connected() { return board.seen && millis() - board.last_hb_ms < 2000; }
+
+static void h_status() {
+  char js[640];
+  snprintf(js, sizeof(js),
+    "{\"esp_version\":\"%s\",\"esp_uptime_s\":%lu,"
+    "\"board\":{\"connected\":%s,\"state\":\"%s\",\"armed\":%s,\"uptime_s\":%lu,\"stream_hz\":%u,\"frames\":%lu,\"bad_crc\":%lu},"
+    "\"log\":{\"current\":\"%s\",\"bytes\":%lu,\"flights\":%lu,\"recording\":%s,\"full\":%s,\"fs_total\":%lu,\"fs_free\":%lu},"
+    "\"app\":{\"connected\":%s}}",
+    ESP_VERSION, (unsigned long)(millis() / 1000),
+    board_connected() ? "true" : "false", state_name(board.state), (board.flags & 1) ? "true" : "false",
+    (unsigned long)(board.uptime_ms / 1000), board.stream_hz, (unsigned long)board.frames, (unsigned long)board.bad_crc,
+    lg.name, (unsigned long)(lg.bytes + lg.wlen), (unsigned long)lg.flights, lg.in_flight ? "true" : "false",
+    lg.full ? "true" : "false", (unsigned long)LittleFS.totalBytes(), (unsigned long)fs_free(),
+    app.active ? "true" : "false");
+  server.send(200, "application/json", js);
+}
+
+static void h_logs() {
+  String js = "[";
+  File dir = LittleFS.open("/logs");
+  bool firstItem = true;
+  if (dir && dir.isDirectory()) {
+    File e = dir.openNextFile();
+    while (e) {
+      const char *nm = base_name(e.name());
+      uint32_t num;
+      if (!e.isDirectory() && name_to_num(nm, &num)) {
+        bool cur = strcmp(nm, lg.name) == 0;
+        unsigned long sz = cur ? (unsigned long)(lg.bytes + lg.wlen) : (unsigned long)e.size();
+        char item[96];
+        snprintf(item, sizeof(item), "%s{\"name\":\"%s\",\"size\":%lu,\"current\":%s}",
+                 firstItem ? "" : ",", nm, sz, cur ? "true" : "false");
+        js += item; firstItem = false;
+      }
+      e.close();
+      e = dir.openNextFile();
+    }
+    dir.close();
+  }
+  js += "]";
+  server.send(200, "application/json", js);
+}
+
+static bool valid_log_name(const String &nm) {
+  uint32_t num;
+  return nm.length() > 0 && nm.length() < 20 && name_to_num(nm.c_str(), &num);
+}
+
+// GET /api/log?name=00012.ltl&off=0&len=32768  -> up to len bytes from off
+static void h_log_get() {
+  String nm = server.arg("name");
+  if (!valid_log_name(nm)) { server.send(400, "text/plain", "bad name"); return; }
+  if (nm == lg.name) log_flush();              // serve what is written so far
+  uint32_t off = server.arg("off").toInt();
+  uint32_t len = server.hasArg("len") ? (uint32_t)server.arg("len").toInt() : MAX_CHUNK;
+  if (len > MAX_CHUNK) len = MAX_CHUNK;
+  File f = LittleFS.open(String("/logs/") + nm, FILE_READ);
+  if (!f) { server.send(404, "text/plain", "no such log"); return; }
+  uint32_t size = f.size();
+  if (off > size) off = size;
+  if (len > size - off) len = size - off;
+  f.seek(off);
+  server.setContentLength(len);
+  server.sendHeader("X-File-Size", String(size));
+  server.send(200, "application/octet-stream", "");
+  WiFiClient c = server.client();
+  uint8_t buf[1024];
+  uint32_t left = len;
+  while (left > 0) {
+    size_t n = f.read(buf, left < sizeof(buf) ? left : sizeof(buf));
+    if (n == 0) break;
+    c.write(buf, n);
+    left -= n;
+    while (Serial2.available()) parse_board_byte(Serial2.read());   // keep logging
+  }
+  f.close();
+}
+
+// DELETE /api/log?name=00012.ltl  (not the one being written)
+static void h_log_delete() {
+  String nm = server.arg("name");
+  if (!valid_log_name(nm)) { server.send(400, "text/plain", "bad name"); return; }
+  if (nm == lg.name) { server.send(409, "text/plain", "this log is being written"); return; }
+  bool ok = LittleFS.remove(String("/logs/") + nm);
+  server.send(ok ? 200 : 404, "text/plain", ok ? "deleted" : "no such log");
+}
+
+static void h_root() {
+  char page[2200];
+  snprintf(page, sizeof(page),
+    "<!doctype html><html><head><meta name=viewport content='width=device-width'>"
+    "<meta http-equiv=refresh content=2><title>Lattice Drone</title>"
+    "<style>body{font-family:sans-serif;margin:16px;background:#1e1e1e;color:#ddd}"
+    "td{padding:3px 10px}.ok{color:#6c6}.bad{color:#e66}</style></head><body>"
+    "<h2>Lattice Drone</h2><table>"
+    "<tr><td>Flight controller</td><td class=%s>%s</td></tr>"
+    "<tr><td>State</td><td>%s</td></tr>"
+    "<tr><td>Board uptime</td><td>%lu s</td></tr>"
+    "<tr><td>Recording</td><td>%s</td></tr>"
+    "<tr><td>Current log</td><td>%s (%lu KB, %lu flights)</td></tr>"
+    "<tr><td>Storage free</td><td class=%s>%lu of %lu KB%s</td></tr>"
+    "<tr><td>Link errors</td><td>%lu bad frames of %lu</td></tr>"
+    "<tr><td>Tuner app</td><td>%s</td></tr>"
+    "</table><p>Open the <b>Lattice PID Tuner</b> app on the laptop to see live data and download logs.</p>"
+    "<p style='color:#888'>ESP32 firmware %s</p></body></html>",
+    board_connected() ? "ok" : "bad", board_connected() ? "connected" : "NO DATA - check wiring/power",
+    state_name(board.state), (unsigned long)(board.uptime_ms / 1000),
+    lg.in_flight ? "FLIGHT" : "idle (pre-arm buffer)",
+    lg.name[0] ? lg.name : "-", (unsigned long)((lg.bytes + lg.wlen) / 1024), (unsigned long)lg.flights,
+    lg.full ? "bad" : "ok", (unsigned long)(fs_free() / 1024), (unsigned long)(LittleFS.totalBytes() / 1024),
+    lg.full ? " - FULL" : "",
+    (unsigned long)board.bad_crc, (unsigned long)board.frames,
+    app.active ? "connected" : "not connected", ESP_VERSION);
+  server.send(200, "text/html", page);
+}
+
+// ------------------------------- setup / loop --------------------------------
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+  Serial.printf("\n[lattice-esp32 %s]\n", ESP_VERSION);
+
+  Serial2.setRxBufferSize(16384);              // ~2 s of ARIES data while Wi-Fi is busy
+  Serial2.begin(LINK_BAUD, SERIAL_8N1, RX2_PIN, TX2_PIN);
+
+  lg.wbuf = (uint8_t *)malloc(WBUF_SIZE);
+  lg.ring = (uint8_t *)malloc(PREARM_FRAMES * MAX_FRAME);
+  if (!lg.wbuf || !lg.ring) Serial.println("[log] out of memory!");
+
+  lg.fs_ok = LittleFS.begin(true);             // formats on first use
+  if (lg.fs_ok) {
+    LittleFS.mkdir("/logs");
+    File dir = LittleFS.open("/logs");          // continue numbering after the newest log
+    if (dir && dir.isDirectory()) {
+      File e = dir.openNextFile();
+      while (e) {
+        uint32_t num;
+        if (!e.isDirectory() && name_to_num(base_name(e.name()), &num) && num >= lg.next_num) lg.next_num = num + 1;
+        e.close();
+        e = dir.openNextFile();
+      }
+      dir.close();
+    }
+    Serial.printf("[log] storage %lu KB, free %lu KB, next log %05lu\n",
+                  (unsigned long)(LittleFS.totalBytes() / 1024), (unsigned long)(fs_free() / 1024),
+                  (unsigned long)lg.next_num);
+  } else {
+    Serial.println("[log] LittleFS failed - check Partition Scheme (No OTA 2MB APP/2MB SPIFFS)");
+  }
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASSWORD, AP_CHANNEL, 0, 2);
+  WiFi.setSleep(false);
+  Serial.printf("[wifi] network \"%s\", address %s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
+
+  udp.begin(UDP_PORT);
+  server.on("/", HTTP_GET, h_root);
+  server.on("/api/status", HTTP_GET, h_status);
+  server.on("/api/logs", HTTP_GET, h_logs);
+  server.on("/api/log", HTTP_GET, h_log_get);
+  server.on("/api/log", HTTP_DELETE, h_log_delete);
+  server.begin();
+}
+
+void loop() {
+  uint32_t now = millis();
+
+  // 1. ARIES -> parse, log, forward
+  int avail = Serial2.available();
+  while (avail-- > 0) parse_board_byte((uint8_t)Serial2.read());
+
+  // 2. keep the ARIES streaming to us (it stops after 3 s without a frame)
+  static uint32_t last_ping = 0, last_stream_req = 0;
+  if (now - last_ping >= 1000) {
+    last_ping = now;
+    send_to_board(T_PING, nullptr, 0);
+  }
+  if (board_connected() && board.stream_hz != BOARD_STREAM_HZ && now - last_stream_req >= 1000) {
+    last_stream_req = now;
+    uint8_t hz[2] = {(uint8_t)BOARD_STREAM_HZ, (uint8_t)(BOARD_STREAM_HZ >> 8)};
+    send_to_board(T_STREAM, hz, 2);
+  }
+
+  // 3. app link
+  poll_app();
+  if (app.active && now - app.last_ms > APP_TIMEOUT_MS) {
+    app.active = false; app.len = 0;
+    Serial.println("[app] disconnected");
+  }
+  if (app.len > 0 && now - app.first_ms >= 20) app_flush();
+
+  // 4. logger
+  if (lg.wlen > 0 && now - lg.last_flush_ms >= FLUSH_MS) log_flush();
+
+  // 5. web
+  server.handleClient();
+
+  // 6. LED
+  bool on;
+  if (lg.full)                     on = ((now / 150) % 6) == 0 || ((now / 150) % 6) == 2;   // double blink
+  else if (lg.in_flight)           on = (now / 100) % 2;                                    // fast
+  else if (board_connected())      on = true;                                               // solid
+  else                             on = (now / 700) % 2;                                    // slow
+  digitalWrite(LED_PIN, on ? HIGH : LOW);
+
+  // 7. status every 10 s on the USB serial (115200)
+  static uint32_t last_print = 0;
+  if (now - last_print >= 10000) {
+    last_print = now;
+    Serial.printf("[status] board %s %s, frames %lu bad %lu | log %s %lu B, flights %lu%s | free %lu KB | app %s\n",
+                  board_connected() ? "OK" : "NO DATA", state_name(board.state),
+                  (unsigned long)board.frames, (unsigned long)board.bad_crc,
+                  lg.name[0] ? lg.name : "-", (unsigned long)(lg.bytes + lg.wlen), (unsigned long)lg.flights,
+                  lg.full ? " FULL" : "", (unsigned long)(fs_free() / 1024), app.active ? "yes" : "no");
+  }
+}

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Lattice PID Tuner - live rate-loop plots and parameter editing.
+"""Lattice PID Tuner - ground station for the ARIES v3 flight controller.
 
     python3 tools/tuner/lattice_tuner.py
 
-Connects to the flight controller's tuner link (app/src/tune_link.h) through
-  - USB:   the ARIES board's own USB port (no extra hardware, up to 100 Hz),
-  - Wi-Fi: the ESP32 bridge sends to this laptop on UDP port 14560, or
-  - USB:   the ESP32 in pass-through mode (or a USB-TTL adapter on UART2).
+Connects to the flight controller's link (app/src/tune_link.h) through
+  - Wi-Fi: join the drone's network "Lattice-Drone" (the ESP32 on the drone), or
+  - USB:   the ARIES board's own USB port (no extra hardware, up to 100 Hz).
 
-Parameters live in the board's RAM: after a power cycle it starts from the
-compiled-in defaults.  Keep your values as a profile (Save profile) and tick
-"Send profile on connect", or bake them in with "Export as C".
+Tabs: Live & Tune (plots + parameters), Events (what the board reported),
+Flight logs (recorded by the ESP32: download, view, automatic health check).
+Parameters change in the board's RAM at once; "Save to board" stores them in
+the board's flash so they survive a power cycle.
 """
 
 import csv
@@ -27,13 +27,14 @@ from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tune_proto as tp  # noqa: E402
+import gs_panels  # noqa: E402
 
 APP_NAME = "Lattice PID Tuner"
 LOOP_HZ = 500
 STREAM_RATES = [50, 100, 125, 250]
 DEFAULT_RATE = 100
-UDP_PORT = 14560
-WIFI_ITEM = f"Wi-Fi (ESP32 bridge, UDP {UDP_PORT})"
+ESP_ITEM = f"Wi-Fi: drone network 'Lattice-Drone' ({tp.ESP_IP})"
+ESP_RATE = 100                          # the ESP32 sets its own stream rate
 
 WINDOWS_S = [5, 10, 20, 30]
 CAP = 250 * 60                          # 60 s at the highest stream rate
@@ -399,6 +400,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.link = None
         self.target = None
+        self.connect_time = 0.0
         self._reset_session()
 
         self.buf = np.zeros((CAP, NCOL))
@@ -451,6 +453,11 @@ class MainWindow(QtWidgets.QMainWindow):
         bar.addSpacing(16)
         bar.addWidget(self.lbl_state)
         bar.addWidget(self.lbl_link, 1)
+        btn_help = QtWidgets.QPushButton("Help")
+        btn_help.setToolTip("How to use this app (opens the guide)")
+        btn_help.clicked.connect(lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md"))))
+        bar.addWidget(btn_help)
 
         # --- plot controls
         self.axis_group = QtWidgets.QButtonGroup(self)
@@ -551,13 +558,36 @@ class MainWindow(QtWidgets.QMainWindow):
         prof.addWidget(self.btn_level, 1, 2)
         prof.addWidget(self.lbl_profile, 2, 0, 1, 3)
 
+        # board flash: save / load / erase
+        self.lbl_store = QtWidgets.QLabel("Board flash: —")
+        self.btn_bsave = QtWidgets.QPushButton("Save to board")
+        self.btn_bsave.setToolTip("Store the values in use in the board's flash: kept after power-off")
+        self.btn_bload = QtWidgets.QPushButton("Load from board")
+        self.btn_bload.setToolTip("Go back to the values saved in the board's flash")
+        self.btn_berase = QtWidgets.QPushButton("Erase saved…")
+        self.btn_berase.setToolTip("Forget the saved values: firmware defaults from the next power-on")
+        self.btn_bsave.clicked.connect(self._store_save)
+        self.btn_bload.clicked.connect(self._store_load)
+        self.btn_berase.clicked.connect(self._store_erase)
+        self.store = None
+        bm = QtWidgets.QGroupBox("Board memory")
+        bml = QtWidgets.QGridLayout(bm)
+        bml.addWidget(self.lbl_store, 0, 0, 1, 3)
+        bml.addWidget(self.btn_bsave, 1, 0)
+        bml.addWidget(self.btn_bload, 1, 1)
+        bml.addWidget(self.btn_berase, 1, 2)
+        lp = QtWidgets.QGroupBox("Laptop profiles")
+        lp.setLayout(prof)
+
         right = QtWidgets.QWidget()
         rl = QtWidgets.QVBoxLayout(right)
         rl.setContentsMargins(6, 0, 0, 0)
-        title = QtWidgets.QLabel("<b>Parameters</b> (stored in board RAM)")
+        title = QtWidgets.QLabel("<b>Parameters</b> — changes act at once; <b>Save to board</b> keeps them")
+        title.setWordWrap(True)
         rl.addWidget(title)
         rl.addWidget(self.params, 1)
-        rl.addLayout(prof)
+        rl.addWidget(bm)
+        rl.addWidget(lp)
 
         split = QtWidgets.QSplitter()
         split.addWidget(plots)
@@ -566,10 +596,18 @@ class MainWindow(QtWidgets.QMainWindow):
         split.setStretchFactor(1, 2)
         split.setSizes([880, 520])
 
+        self.events = gs_panels.EventsPanel()
+        self.logs = gs_panels.LogsPanel(self.settings)
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.addTab(split, "Live && Tune")
+        self.tabs.addTab(self.events, "Events")
+        self.tabs.addTab(self.logs, "Flight logs")
+        self.tabs.currentChanged.connect(self._tab_changed)
+
         central = QtWidgets.QWidget()
         cl = QtWidgets.QVBoxLayout(central)
         cl.addLayout(bar)
-        cl.addWidget(split, 1)
+        cl.addWidget(self.tabs, 1)
         self.setCentralWidget(central)
 
         self.status = self.statusBar()
@@ -579,7 +617,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _fill_ports(self):
         current = self.port_box.currentText()
         self.port_box.clear()
-        self.port_box.addItem(WIFI_ITEM, "udp")
+        self.port_box.addItem(ESP_ITEM, "esp")
         try:
             import serial.tools.list_ports
             ports = sorted(serial.tools.list_ports.comports(), key=lambda p: p.device)
@@ -620,7 +658,7 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         QtWidgets.QApplication.processEvents()
         try:
-            link = tp.open_link(f"udp:{UDP_PORT}" if target == "udp" else target)
+            link = tp.open_link(target)
         except Exception as e:
             QtWidgets.QApplication.restoreOverrideCursor()
             self.lbl_link.setText("Not connected")
@@ -630,6 +668,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if getattr(link, "baud", None) == tp.USB_BAUD and self._rate() > tp.USB_MAX_HZ:
             self.rate_box.setCurrentIndex(STREAM_RATES.index(tp.USB_MAX_HZ))
             self.status.showMessage(f"ARIES USB link: stream limited to {tp.USB_MAX_HZ} Hz", 8000)
+        if target == "esp":                 # the ESP32 owns its stream rate (logging)
+            self.rate_box.setCurrentIndex(STREAM_RATES.index(ESP_RATE))
+            self.rate_box.setEnabled(False)
+            self.rate_box.setToolTip("Over Wi-Fi the ESP32 sets the rate (100 Hz) because it also logs")
         self.settings.setValue("target", target)
         self.target = target
         self.link = LinkThread(link)
@@ -639,8 +681,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_connect.setText("Disconnect")
         self.port_box.setEnabled(False)
         self.btn_rescan.setEnabled(False)
-        self.lbl_link.setText("Board found, loading parameters…" if target != "udp"
-                              else f"Listening on UDP {UDP_PORT}, waiting for the ESP32…")
+        self.lbl_link.setText("Board found, loading parameters…" if target != "esp"
+                              else "Waiting for the drone… (is this laptop on the Wi-Fi 'Lattice-Drone'?)")
+        self.connect_time = time.monotonic()
+        self.events.clear()
+        self._send(tp.cmd_ping())           # over Wi-Fi this also tells the ESP32 we are here
+        self._send(tp.cmd_events_get(1))    # the board's recent history
+        self._send(tp.cmd_store_get())
         self._set_profile_buttons()
 
     def _disconnect(self, why):
@@ -651,6 +698,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_connect.setText("Connect")
         self.port_box.setEnabled(True)
         self.btn_rescan.setEnabled(True)
+        self.rate_box.setEnabled(True)
+        self.rate_box.setToolTip("Samples per second from the board (control loop runs at 500 Hz)")
         self.lbl_link.setText(why)
         self._set_state_label(None)
         self.params.set_armed(False)
@@ -685,6 +734,10 @@ class MainWindow(QtWidgets.QMainWindow):
                         self._on_param(m)
                     elif isinstance(m, tp.Ack):
                         self._on_ack(m)
+                    elif isinstance(m, tp.Event):
+                        self._on_event(m)
+                    elif isinstance(m, tp.StoreStatus):
+                        self._on_store(m)
                     elif isinstance(m, tuple) and m[0] == "error":
                         self._disconnect(f"Link error: {m[1]}")
                         return
@@ -700,6 +753,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 if now - self.last_hb_time > HB_TIMEOUT_S:
                     self.lbl_link.setText("No data from the board — check power, ESP32 and Wi-Fi")
                     self._set_state_label(None)
+            elif now - self.connect_time > 4.0:
+                self.lbl_link.setText(
+                    "No answer yet. Over Wi-Fi: join the network 'Lattice-Drone' (password lattice123) "
+                    "and power the drone. Over USB: pick the ARIES port and check the firmware."
+                    if self.target == "esp" else
+                    "No answer yet — is the board powered and running the latest firmware?")
 
             self._retry_sets(now)
             if got_samples:
@@ -737,8 +796,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.list_requested = 0.0
             self.profile_sent = False
             self.prev_count = None
-        if hb.proto != 1 and (self.last_hb is None):
-            self.status.showMessage(f"Board speaks tuner protocol {hb.proto}, this app expects 1", 0)
+            self._send(tp.cmd_events_get(1))
+            self._send(tp.cmd_store_get())
+        if hb.proto != tp.PROTO_VERSION and self.last_hb is None:
+            self.status.showMessage(f"Board firmware speaks protocol {hb.proto}, this app expects "
+                                    f"{tp.PROTO_VERSION} — update the board (make flash) or the app", 0)
         self.last_hb = hb
         self.last_hb_time = now
         self.params.set_armed(hb.armed)
@@ -758,7 +820,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         rate = len([t for t in self.rate_times if now - t <= 1.0])
         self.rate_times = [t for t in self.rate_times if now - t <= 1.0]
-        where = "Wi-Fi" if self.target == "udp" else self.target
+        where = "Wi-Fi (drone)" if self.target == "esp" else self.target
         self.lbl_link.setText(
             f"{where}   |   samples {rate}/s   lost {self.lost}   board drops {hb.tx_dropped}   "
             f"bad CRC {self.link.parser.bad_crc}/{hb.rx_bad}   |   loop: tick max {hb.tick_us_max} µs, "
@@ -809,12 +871,78 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._event("level calibration done")
             else:
                 self.status.showMessage(f"Level calibration failed: {tp.LEVEL_STATUS.get(a.status, a.reason())}", 12000)
+        elif a.cmd == tp.PARAM_SAVE:
+            if a.ok:
+                self.status.showMessage("Saved in the board's flash — these values now survive a power cycle", 8000)
+            else:
+                QtWidgets.QMessageBox.warning(self, APP_NAME, f"Save to board failed: {a.reason()}")
+        elif a.cmd == tp.PARAM_LOAD:
+            if a.ok:
+                self.status.showMessage("Loaded the saved values from the board's flash", 6000)
+                self.params.clear()
+                self.list_requested = 0.0
+                self.profile_sent = True
+            else:
+                self.status.showMessage(f"Load from board: {a.reason()}", 8000)
+        elif a.cmd == tp.PARAM_ERASE:
+            if a.ok:
+                self.status.showMessage("Saved values erased — the board uses firmware defaults at the next "
+                                        "power-on (current values stay until then)", 10000)
+            else:
+                self.status.showMessage(f"Erase failed: {a.reason()}", 8000)
         elif a.cmd == tp.STREAM and not a.ok:
             if a.id > tp.USB_MAX_HZ:
                 self.rate_box.setCurrentIndex(STREAM_RATES.index(tp.USB_MAX_HZ))
                 self.status.showMessage(f"This link carries at most {tp.USB_MAX_HZ} Hz — switched to it", 8000)
             else:
                 self.status.showMessage(f"Board refused stream rate {a.id} Hz", 6000)
+
+    def _on_event(self, ev):
+        if not self.events.add(ev, self.params.params):
+            return
+        self._event(f"EVENT {ev.text(self.params.params)}")
+        if ev.severity >= 2 and time.monotonic() - self.connect_time > 2.0:   # not the history replay
+            self.status.showMessage(f"{ev.level.upper()}: {ev.text(self.params.params)}", 15000)
+            if ev.severity >= 4:
+                QtWidgets.QApplication.beep()
+        if ev.code in (21,) and ev.aux == 0:          # level calibration done: re-read the trims
+            self.list_requested = 0.0
+        n = self.tabs.indexOf(self.events)
+        if ev.severity >= 3 and self.tabs.currentIndex() != n:
+            self.tabs.setTabText(n, "Events (!)")
+
+    def _on_store(self, st):
+        self.store = st
+        if st.saved:
+            self.lbl_store.setText(f"Board flash: <b>values saved</b> (save #{st.seq})"
+                                   + (f", {st.skipped} old names ignored" if st.skipped else ""))
+        else:
+            self.lbl_store.setText("Board flash: <b>nothing saved</b> — the board starts with firmware defaults")
+        self._set_profile_buttons()
+
+    def _store_save(self):
+        r = QtWidgets.QMessageBox.question(
+            self, "Save to board",
+            "Store the values the board is using now in its flash memory?\n\n"
+            "They are loaded automatically at every power-on. Only while disarmed; the "
+            "board pauses for about half a second while writing.")
+        if r == QtWidgets.QMessageBox.StandardButton.Yes:
+            self._send(tp.cmd_param_save())
+
+    def _store_load(self):
+        self._send(tp.cmd_param_load())
+
+    def _store_erase(self):
+        r = QtWidgets.QMessageBox.question(
+            self, "Erase saved values",
+            "Erase the values saved in the board's flash?\n\nThe board keeps its current values until "
+            "it is powered off, then starts with the firmware defaults.")
+        if r == QtWidgets.QMessageBox.StandardButton.Yes:
+            self._send(tp.cmd_param_erase())
+
+    def _tab_changed(self, i):
+        if self.tabs.widget(i) is self.events:
+            self.tabs.setTabText(i, "Events")
 
     def _on_sample(self, s):
         # sample loss from the control-update counter
@@ -941,8 +1069,11 @@ class MainWindow(QtWidgets.QMainWindow):
             b.setEnabled(have)
         self.btn_load.setEnabled(have)
         hb = getattr(self, "last_hb", None)
-        self.btn_level.setEnabled(bool(have and hb is not None and not hb.armed
-                                       and not hb.not_safe and not hb.leveling))
+        ok = bool(have and hb is not None and not hb.armed and not hb.not_safe)
+        self.btn_level.setEnabled(ok and not hb.leveling)
+        self.btn_bsave.setEnabled(ok)
+        self.btn_bload.setEnabled(ok and getattr(self, "store", None) is not None and self.store.saved)
+        self.btn_berase.setEnabled(ok and getattr(self, "store", None) is not None and self.store.saved)
 
     def _save_profile(self):
         start = self._profile_path() or os.path.expanduser("~/lattice_tuning/profile.json")

@@ -1,68 +1,161 @@
-# Lattice PID Tuner
+# Lattice PID Tuner — ground station for the ARIES v3 drone
 
-Live rate-loop plots and PID parameter editing for the ARIES v3 flight
-controller.  Two ways to connect, same app:
+Live plots, parameter tuning, saved settings, events/errors and flight logs
+with an automatic health check — over the drone's own Wi-Fi or a USB cable.
 
 ```
-ARIES USB (UART0, 115200)  ───────────────────────────────── laptop   (no extra hardware, ≤100 Hz)
-ARIES UART2 (250000 8N1) ── ESP32 Serial2 (GPIO16/17) ── Wi-Fi ── laptop   (wireless, ≤250 Hz)
+            ┌──────────── drone ────────────┐
+ laptop ─Wi-Fi─  ESP32  ──UART2──  ARIES v3 (flight controller)
+ (app)          "Lattice-Drone"     │
+                logs every flight   └─ saves parameters in its own flash
+ laptop ─USB cable──────────────── ARIES v3   (no ESP32 needed, max 100 Hz)
 ```
 
-The USB link shares UART0 with the console and the text GCS link: the board
-stays silent there until the app connects, then pauses its GCS text lines.
-Only one program can open the port at a time, so close Lattice GCS first.
-
-Firmware side: `app/src/tune_link.h` (protocol) and `app/src/params.c` (parameters).
-Controller defaults, the reasons for them and the tuning procedure:
+Protocol: `app/src/tune_link.h`. Controller tuning background:
 `notes/wiki/PID Tuning Notes.md`.
+
+---
+
+## 1. One-time setup
+
+### Laptop app
+```
+sh tools/tuner/install.sh
+```
+Adds **Lattice PID Tuner** to the app menu (and `lattice-tuner` in a
+terminal). Needs Python 3 with PyQt6, pyqtgraph, numpy, pyserial — the
+installer checks and installs them.
+
+### Flight controller (ARIES)
+```
+make flash
+```
+The board resets itself into the loader; no button press needed.
+
+### ESP32 (on the drone) — from any laptop with the Arduino IDE
+1. Open `tools/tuner/lattice_esp32/lattice_esp32.ino`.
+2. **Tools → Board → ESP32 Dev Module** (ESP32 core 2.0.x or 3.x).
+3. **Tools → Partition Scheme → "No OTA (2MB APP/2MB SPIFFS)"** — gives the
+   logs ~2 MB. (With another scheme the logger still runs but has less space.)
+4. Upload. No extra libraries are needed.
+
+Wiring (3.3 V logic, common ground):
+
+| ARIES | ESP32 |
+|---|---|
+| UART2 TX | GPIO16 (RX2) |
+| UART2 RX | GPIO17 (TX2) |
+| GND | GND |
+| — | 5 V from the drone's BEC into **VIN/5V** |
+
+Mount the ESP32's antenna away from the RC receiver's antennas.
+
+---
+
+## 2. Every session
+
+1. **Transmitter ON first**, then power the drone (the board's self-test needs
+   the receiver; without it the app shows **NOT SAFE: Receiver**).
+2. On the laptop join the Wi-Fi **Lattice-Drone**, password **lattice123**.
+   (Your laptop has no internet while joined.)
+3. Open **Lattice PID Tuner** → Link **"Wi-Fi: drone network 'Lattice-Drone'"**
+   → **Connect**.
+   *Without the ESP32:* plug the ARIES's USB cable and pick its `/dev/ttyUSB…`.
+
+The badge shows **DISARMED** (green) / **ARMED** (red) / **NOT SAFE** (red,
+with the reason). Tip: <http://192.168.4.1> also shows the drone's status in
+any browser, e.g. on a phone.
+
+---
+
+## 3. The tabs
+
+### Live & Tune
+- **Plots**: setpoint vs gyro, P/I/D terms, motors for Roll/Pitch/Yaw. Pause to
+  zoom. *Record CSV* saves the live data to `~/lattice_tuning/logs/`.
+- **Parameters**: type a value (box turns amber) → **Enter** sends that one,
+  **Ctrl+Enter** sends all. *On board* is what the drone really uses.
+  While armed only P/I/D/IMAX/ANGLE_P can change, lowered freely, raised at
+  most 2× per step.
+- **Board memory**
+  - **Save to board** — stores the values in the ARIES's own flash; they are
+    loaded at every power-on. Disarmed only (the board pauses ~0.5 s).
+  - **Load from board** — back to the saved values.
+  - **Erase saved…** — firmware defaults from the next power-on.
+  The line above the buttons tells you whether anything is saved.
+- **Laptop profiles** — keep sets of values as files; *Export as C* gives
+  `#define`s for `app/src/orchestrator.c`.
+- **Level calibration…** — drone disarmed and still on a level surface.
+  Same as the sticks: **throttle down + yaw full left + pitch full back, 2 s**.
+  Then *Save to board* to keep the trim.
+
+### Events
+Everything the flight controller reports: arming, refused arming (and why),
+receiver lost, IMU faults, loop overruns, motor saturation, parameter saves…
+The board keeps its last 32 events, so the list fills in when you connect.
+Errors also appear in the status bar; the tab shows **(!)** when something
+serious happened.
+
+### Flight logs
+The ESP32 records **every power-on** of the drone as one log: heartbeats,
+events and parameters always, and fast data (50 Hz) from **10 s before arming
+until 3 s after disarming**. ~2 MB holds about 11 minutes of flight; when it
+fills up the **oldest** log is deleted.
+
+- **On the drone** — the logs on the ESP32. With *Download automatically* the
+  app copies new and growing logs every 10 s while you are on the drone's
+  Wi-Fi. *Delete from drone…* frees space (only logs already on the laptop).
+- **On this laptop** — `~/lattice_tuning/flights/`. Double-click to open.
+- **Viewer** — timeline of rate, PID terms, motors, attitude/throttle, with the
+  events as markers. *Show* jumps to a single flight. Below:
+  - **Health check** — automatic findings, worst first, each with what to do:
+    a motor that works harder than the others (weak motor/prop/ESC), the
+    centre of gravity being off, motors at their limit, oscillation (with its
+    frequency), vibration noise, poor stick tracking, I-term at its limit,
+    receiver losses, IMU faults, loop overruns.
+  - **Events** — double-click one to jump to it.
+  - **Parameters** — the values in use during that log.
+
+---
+
+## 4. ESP32 LED
+
+| LED | Meaning |
+|---|---|
+| slow blink | no data from the ARIES — check wiring and power |
+| solid | ARIES connected, logging |
+| fast blink | recording a flight |
+| double blink | log storage full |
+
+---
+
+## 5. Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| **NOT SAFE: Receiver** | Transmitter on and bound, then press RESET on the ARIES (or re-power). |
+| "No answer yet" over Wi-Fi | Laptop joined **Lattice-Drone**? ESP32 LED solid? Try <http://192.168.4.1>. |
+| "No answer yet" over USB | Close Lattice GCS / picocom (one program per port); right `/dev/ttyUSB…`? |
+| "Board firmware speaks protocol N" | Board and app are from different versions: `make flash` and update the app. |
+| *Save to board* disabled | Only when connected, disarmed and not NOT SAFE. |
+| Logs not downloading | *Download automatically* ticked? Drone reachable (green text in the Flight logs tab)? |
+| Health check says "No flight" | That log has no armed period — open another one. |
+
+---
 
 ## Files
 
 | File | What |
 |---|---|
-| `lattice_tuner.py` | The app (PyQt6 + pyqtgraph) |
-| `tune_proto.py` | Protocol encode/decode, serial and UDP transports |
-| `tune_cli.py` | Command-line bench test: `list`, `get`, `set`, `reset`, `watch`, `export` |
-| `esp32_wifi_bridge/` | ESP32 sketch: UART2 ↔ Wi-Fi (UDP) bridge |
-| `esp32_passthrough/` | ESP32 sketch: USB ↔ UART2 pass-through, for bench tests without Wi-Fi |
-| `install.sh` | Adds "Lattice PID Tuner" to the app menu |
+| `lattice_tuner.py` | The app |
+| `gs_panels.py` | Events and Flight logs tabs |
+| `flight_health.py` | Automatic health checks on a log |
+| `tune_proto.py` | Protocol, serial/UDP links, ESP32 web client, log reader |
+| `tune_cli.py` | Command line: `list`, `get`, `set`, `reset`, `level`, `watch`, `export` |
+| `lattice_esp32/` | ESP32 firmware: Wi-Fi network, live link, flight logger, web page |
+| `esp32_passthrough/` | ESP32 bench sketch: USB ↔ UART2, no Wi-Fi |
+| `install.sh` | Adds the app to the menu |
 
-## Run
-
-```
-pip3 install --user PyQt6 pyqtgraph numpy pyserial     # once
-python3 tools/tuner/lattice_tuner.py
-```
-
-Pick the link and press Connect:
-- the ARIES's USB port (usually `/dev/ttyUSB0`) - nothing else needed, or
-- *Wi-Fi (ESP32 bridge)*, or the ESP32's USB port in pass-through mode.
-
-The serial speed (115200 for the ARIES, 250000 for the ESP32) is detected.
-
-## Using it
-
-- **Plots**: setpoint vs gyro, P/I/D terms and output, motors, for the
-  selected axis. Pause to zoom; Record CSV saves to `~/lattice_tuning/logs/`.
-- **Parameters**: type a value (the box turns amber), then Enter sends that
-  one, Ctrl+Enter or *Send changes* sends all. The *On board* column is what
-  the board actually uses. The mouse wheel never changes a value.
-- **While armed**: only P, I, D, IMAX and ANGLE_P can change (others are
-  greyed). Values may be lowered freely, raised by at most 2x per change.
-- **Board RAM only**: values are lost at power-off. *Save profile* keeps them
-  on the laptop; with *Send profile on connect* they are sent back every time
-  the board connects or restarts. *Export as C* gives `#define` lines for
-  `app/src/orchestrator.c` to build them into the firmware.
-
-## Reading the plots (rate loop)
-
-| You see | Try |
-|---|---|
-| Gyro lags well behind the setpoint | raise P |
-| Gyro overshoots and rings after a step | lower P or raise D |
-| Fast buzz / hot motors, D trace noisy | lower D or D filter (DLPF) |
-| Slow drift, gyro never quite reaches setpoint | raise I |
-| Slow wobble after a move (bounce-back) | lower I |
-
-Status bar: *tick max* must stay well under 2000 µs; *lost* / *board drops*
-rising means the link is too slow for the chosen stream rate - pick a lower one.
+Log files (`.ltl`): a 32-byte header `LTLOG001` followed by the protocol's
+frames, plus logger markers (type 0x40). The same format can be written by a
+future SD-card logger on the ARIES itself.

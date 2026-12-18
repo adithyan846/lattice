@@ -1,29 +1,36 @@
 /***********************************************************************************
  * FILE ID         : tune_link.c
  * PROJECT         : LATTICE - ARIES V3
- * DESCRIPTION     : PID tuner link (protocol in tune_link.h)
+ * DESCRIPTION     : PID tuner / ground-station link (protocol in tune_link.h)
  *
  * Everything goes out through hal_uart_write_nb(): a frame is queued whole or
  * not at all, and the UART poller sends it in the loop's idle time.  Nothing
  * here waits for the UART, so the control loop timing is unaffected.
  *
- * TWO PORTS
- *   UART2 (ESP32 bridge): heartbeats always, 250000 baud, up to 250 Hz.
- *   UART0 (ARIES USB, shared with the console and the text GCS link): silent
- *   until the app sends a valid frame there.  gcs_link hands over every byte
- *   that starts or continues a binary frame (0xA5 never appears in its ASCII
- *   commands) and stops its own text telemetry while the tuner is active.
- *   115200 baud only carries 100 Hz, and the queue is kept nearly empty so a
- *   blocking console message never waits long behind tuner frames.
- *   Replies and telemetry go to the port the app last spoke on.
+ * TWO PORTS, BOTH AT ONCE
+ *   ESP  = UART2, 250000 baud: the ESP32 Wi-Fi bridge and flight logger.
+ *          Heartbeats and events always go here (the logger must see the
+ *          whole timeline); samples while it is alive (pinged in the last 3 s).
+ *   USB  = UART0, 115200: the ARIES's own USB port, shared with the console
+ *          and the text GCS link.  Silent until the app sends a valid frame;
+ *          then heartbeats, events and samples (max 100 Hz) until it has been
+ *          quiet for 3 s.  gcs_link hands over the bytes of binary frames
+ *          (0xA5 never appears in its ASCII commands) and pauses its text.
+ *   Replies go to the port the request came from.  Each port has its own
+ *   sample rate (its own STREAM command; USB at most 100 Hz), so the ESP32
+ *   logger and the app never fight over it.
  ***********************************************************************************/
 
 #include "tune_link.h"
 #include "params.h"
+#include "param_store.h"
+#include "events.h"
 #include "orchestrator.h"
 
 #include "hal_timer.h"
 #include "hal_uart.h"
+#include "hal_flash.h"
+#include "board.h"
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -32,7 +39,7 @@
 #define TL_UART_ESP             HAL_UART_2
 #define TL_UART_USB             HAL_UART_0
 #define TL_BAUD                 250000U     /* UART2; UART0 stays at 115200 */
-#define TL_PROTO_VERSION        1U
+#define TL_PROTO_VERSION        2U          /* 2: events, two ports at once  */
 
 #define TL_SYNC1                0xA5U
 #define TL_SYNC2                0x5AU
@@ -43,30 +50,43 @@
 #define TL_LOOP_HZ              500U
 #define TL_MAX_STREAM_HZ        250U
 #define TL_USB_MAX_STREAM_HZ    100U
+#define TL_EVENTS_PER_PASS      2U
+#define TL_DROP_EVENT_MS        5000U
 
 #define TL_STATE_NOT_SAFE       5U          /* after orchestrator_state_t values */
 #define TL_STATUS_NOT_RUNNING   4U          /* ACK: flight control not started  */
 
 /* UART0 queue limits (bytes already waiting).  A console message on UART0
  * waits for the queue first: 160 bytes = 14 ms worst case, only right after
- * a parameter change; telemetry is queued only when it is almost empty. */
+ * a request; telemetry is queued only when it is almost empty. */
 #define TL_USB_QUEUE_REPLY      160U
 #define TL_USB_QUEUE_STREAM     16U
 
 enum
 {
-    TL_HEARTBEAT   = 0x01,
-    TL_SAMPLE      = 0x02,
-    TL_PARAM       = 0x10,
-    TL_ACK         = 0x11,
+    TL_HEARTBEAT    = 0x01,
+    TL_SAMPLE       = 0x02,
+    TL_EVENT        = 0x03,
+    TL_PARAM        = 0x10,
+    TL_ACK          = 0x11,
+    TL_FLASH_INFO_R = 0x20,
+    TL_FLASH_DATA   = 0x21,
+    TL_STORE_STATUS = 0x22,
 
-    TL_PING        = 0x81,
-    TL_PARAM_LIST  = 0x82,
-    TL_PARAM_GET   = 0x83,
-    TL_PARAM_SET   = 0x84,
-    TL_STREAM      = 0x85,
-    TL_PARAM_RESET = 0x86,
-    TL_LEVEL_CAL   = 0x87,
+    TL_PING         = 0x81,
+    TL_PARAM_LIST   = 0x82,
+    TL_PARAM_GET    = 0x83,
+    TL_PARAM_SET    = 0x84,
+    TL_STREAM       = 0x85,
+    TL_PARAM_RESET  = 0x86,
+    TL_LEVEL_CAL    = 0x87,
+    TL_PARAM_SAVE   = 0x88,
+    TL_PARAM_LOAD   = 0x89,
+    TL_PARAM_ERASE  = 0x8A,
+    TL_STORE_GET    = 0x8B,
+    TL_EVENTS_GET   = 0x8C,
+    TL_FLASH_INFO   = 0x90,
+    TL_FLASH_READ   = 0x91,
 };
 
 /* ACK status for LEVEL_CAL (id 0 = start reply, id 1 = result) */
@@ -74,6 +94,8 @@ enum
 #define TL_LEVEL_TILTED         6U
 #define TL_LEVEL_NO_IMU         7U
 #define TL_LEVEL_ABORTED        8U
+
+enum { P_ESP = 0, P_USB = 1, P_COUNT = 2 };
 
 enum { RX_SYNC1, RX_SYNC2, RX_TYPE, RX_LEN, RX_PAYLOAD, RX_CRC1, RX_CRC2 };
 
@@ -87,35 +109,43 @@ typedef struct
     uint8_t  buf[TL_MAX_PAYLOAD];
 } rx_t;
 
+typedef struct
+{
+    rx_t     rx;
+    uint32_t last_rx_ms;
+    bool     alive;                 /* a valid frame in the last 3 s */
+    int32_t  list_next;             /* PARAM_LIST progress, -1 = idle */
+    uint16_t ev_sent;               /* last event seq sent to this port */
+    uint32_t last_sample_count;
+    uint16_t stream_hz;             /* this port's sample rate, 0 = off */
+    uint32_t stream_div;            /* control ticks per sample          */
+} port_t;
+
+static const hal_uart_t g_uart[P_COUNT] = { TL_UART_ESP, TL_UART_USB };
+
 static struct
 {
     bool     initialised;
     bool     not_safe;              /* self-test failed: no flight control */
     uint8_t  fail_mask;             /* TL_FAIL_* of the self-test           */
 
-    /* receive */
-    rx_t     rx_esp;
-    rx_t     rx_usb;
+    port_t   port[P_COUNT];
+    uint8_t  reply;                 /* port of the request being handled    */
     uint16_t rx_bad;
-    uint32_t last_rx_ms;
-
-    hal_uart_t port;                /* where replies and telemetry go */
-    bool     usb_active;            /* app talking on UART0 right now */
 
     /* transmit */
     uint8_t  tx[6U + TL_MAX_PAYLOAD];
     uint8_t  tx_len;
     uint16_t tx_dropped;
+    uint16_t drops_reported;
+    uint32_t last_drop_event_ms;
 
     uint32_t last_hb_ms;
-    uint16_t stream_hz;
-    uint32_t stream_div;
-    uint32_t last_sample_count;
-    int32_t  list_next;             /* next id to send for PARAM_LIST, -1 = idle */
 
     uint32_t level_seq;             /* last calibration result reported */
-    uint8_t  level_pending;         /* result to send: 0 none, 1 ACK, 2.. trims */
+    uint8_t  level_pending;         /* 0 none, 1 ACK, 2 roll trim, 3 pitch trim */
     uint8_t  level_status;
+    uint8_t  level_port;            /* who asked (stick command: USB if active, else ESP) */
 } g;
 
 /* ============================================================================
@@ -153,29 +183,32 @@ static void put_u32(uint32_t v) { put_u16((uint16_t)v); put_u16((uint16_t)(v >> 
 static void put_i16(int16_t v)  { put_u16((uint16_t)v); }
 static void put_i32(int32_t v)  { put_u32((uint32_t)v); }
 
-/* Queue the frame whole, or not at all.  `reply` frames may use more of the
- * UART0 queue than telemetry. */
-static bool tx_send_ex(bool reply)
+/* Length and CRC; the frame can then be queued to one or more ports. */
+static void tx_finish(void)
 {
-    uint8_t len = (uint8_t)(g.tx_len - 4U);
-    g.tx[3] = len;
-
+    g.tx[3] = (uint8_t)(g.tx_len - 4U);
     uint16_t crc = 0xFFFFU;
     for (uint32_t i = 2; i < g.tx_len; i++)
         crc = crc_step(crc, g.tx[i]);
     g.tx[g.tx_len] = (uint8_t)crc;
     g.tx[g.tx_len + 1U] = (uint8_t)(crc >> 8);
-
-    if (g.port == TL_UART_USB &&
-        hal_uart_tx_pending(TL_UART_USB) > (reply ? TL_USB_QUEUE_REPLY : TL_USB_QUEUE_STREAM))
-        return false;
-
-    return hal_uart_write_nb(g.port, g.tx, (uint32_t)g.tx_len + 2U) > 0;
 }
 
-static bool tx_send(void)
+/* Queue the finished frame whole, or not at all.  `reply` frames may use more
+ * of the UART0 queue than telemetry. */
+static bool tx_write(uint8_t p, bool reply)
 {
-    return tx_send_ex(false);
+    if (p == P_USB &&
+        hal_uart_tx_pending(TL_UART_USB) > (reply ? TL_USB_QUEUE_REPLY : TL_USB_QUEUE_STREAM))
+        return false;
+    return hal_uart_write_nb(g_uart[p], g.tx, (uint32_t)g.tx_len + 2U) > 0;
+}
+
+/* Reply to the port that sent the request being handled. */
+static bool tx_reply(void)
+{
+    tx_finish();
+    return tx_write(g.reply, true);
 }
 
 /* Q16.16 * scale -> int16, rounded and saturated */
@@ -195,6 +228,13 @@ static uint16_t q16_u16(fix16_t v, int32_t scale)
     return (uint16_t)x;
 }
 
+/* Heartbeats and events: always to the ESP32 logger, to USB while the app is
+ * there. */
+static bool port_listening(uint8_t p)
+{
+    return p == P_ESP || g.port[p].alive;
+}
+
 /* ============================================================================
  * MESSAGES
  * ========================================================================== */
@@ -205,37 +245,40 @@ static bool send_ack(uint8_t cmd, uint8_t status, uint16_t id)
     put_u8(cmd);
     put_u8(status);
     put_u16(id);
-    return tx_send_ex(true);
+    return tx_reply();
 }
 
-static bool send_param_ex(uint16_t id, bool reply)
+static void build_param(const param_info_t *pr)
 {
-    param_info_t p;
-    if (!params_get(id, &p))
-        return send_ack(TL_PARAM_GET, PARAM_ERR_ID, id);
-
     tx_begin(TL_PARAM);
-    put_u16(p.id);
-    put_u16(p.count);
-    put_i32(p.value);
-    put_i32(p.min);
-    put_i32(p.max);
-    put_i32(p.def);
-    put_u8(p.decimals);
-    put_u8(p.flags);
+    put_u16(pr->id);
+    put_u16(pr->count);
+    put_i32(pr->value);
+    put_i32(pr->min);
+    put_i32(pr->max);
+    put_i32(pr->def);
+    put_u8(pr->decimals);
+    put_u8(pr->flags);
 
     uint32_t n = 0;
-    while (n < PARAM_NAME_LEN && p.name[n] != '\0')
-        put_u8((uint8_t)p.name[n++]);
+    while (n < PARAM_NAME_LEN && pr->name[n] != '\0')
+        put_u8((uint8_t)pr->name[n++]);
     while (n++ < PARAM_NAME_LEN)
         put_u8(0);
-
-    return tx_send_ex(reply);
+    tx_finish();
 }
 
-static bool send_param(uint16_t id)
+/* One parameter to port p.  Unknown id: ACK status 1 to the requester. */
+static bool send_param_to(uint8_t p, uint16_t id, bool reply)
 {
-    return send_param_ex(id, true);
+    param_info_t pr;
+    if (!params_get(id, &pr))
+    {
+        g.reply = p;
+        return send_ack(TL_PARAM_GET, PARAM_ERR_ID, id);
+    }
+    build_param(&pr);
+    return tx_write(p, reply);
 }
 
 static void send_heartbeat(uint32_t now_ms)
@@ -250,53 +293,116 @@ static void send_heartbeat(uint32_t now_ms)
                               (st.imu_ok  ? 0x02U : 0U) |
                               (st.rc_ok   ? 0x04U : 0U) |
                               (st.baro_ok ? 0x08U : 0U) |
-                              (orchestrator_is_airborne()     ? 0x10U : 0U) |
+                              (orchestrator_is_airborne()      ? 0x10U : 0U) |
                               (orchestrator_level_cal_active() ? 0x20U : 0U));
-
-    tx_begin(TL_HEARTBEAT);
     if (g.not_safe)
         flags = 0;                          /* orchestrator never started */
 
+    tx_begin(TL_HEARTBEAT);
     put_u8(TL_PROTO_VERSION);
     put_u8(g.not_safe ? TL_STATE_NOT_SAFE : (uint8_t)st.state);
     put_u8(flags);
     put_u8(g.fail_mask);
     put_u32(now_ms);
-    put_u16(g.stream_hz);
+    uint8_t rate_at = g.tx_len;             /* per port: its own sample rate */
+    put_u16(0);
     put_u16(params_count());
     put_u16(tick_max > 65535U ? 65535U : (uint16_t)tick_max);
     put_u16(late_max > 65535U ? 65535U : (uint16_t)late_max);
     put_u16(g.tx_dropped);
     put_u16(g.rx_bad);
-    (void)tx_send_ex(true);     /* 5 Hz: may use the reply room, or samples starve it */
+    put_u16(events_latest());
+
+    for (uint8_t p = 0; p < P_COUNT; p++)
+    {
+        if (!port_listening(p))
+            continue;
+        g.tx[rate_at]      = (uint8_t)g.port[p].stream_hz;
+        g.tx[rate_at + 1U] = (uint8_t)(g.port[p].stream_hz >> 8);
+        tx_finish();
+        (void)tx_write(p, true);            /* 5 Hz: may use the reply room */
+    }
 }
 
-static void send_sample(void)
+static void send_samples(void)
 {
     orchestrator_tuning_t t;
-    orchestrator_get_tuning(&t);
+    bool built = false;
 
-    if (t.count == g.last_sample_count ||
-        (t.count - g.last_sample_count) < g.stream_div)
-        return;
-    g.last_sample_count = t.count;
+    for (uint8_t p = 0; p < P_COUNT; p++)
+    {
+        port_t *pt = &g.port[p];
+        if (!pt->alive || pt->stream_hz == 0U)
+            continue;
 
-    tx_begin(TL_SAMPLE);
-    put_u32(t.count);
-    put_u32(t.time_us);
-    for (int a = 0; a < 3; a++) put_i16(q16_i16(t.rate_sp[a], 10));
-    for (int a = 0; a < 3; a++) put_i16(q16_i16(t.gyro[a], 10));
-    for (int a = 0; a < 3; a++) put_i16(q16_i16(t.p[a], 10000));
-    for (int a = 0; a < 3; a++) put_i16(q16_i16(t.i[a], 10000));
-    for (int a = 0; a < 3; a++) put_i16(q16_i16(t.d[a], 10000));
-    for (int a = 0; a < 3; a++) put_i16(q16_i16(t.out[a], 10000));
-    put_i16(q16_i16(t.roll_deg, 100));
-    put_i16(q16_i16(t.pitch_deg, 100));
-    put_u16(q16_u16(t.throttle, 10000));
-    for (int m = 0; m < 4; m++) put_u16(t.motor_us[m]);
+        uint32_t div = pt->stream_div;
 
-    if (!tx_send())
-        g.tx_dropped++;
+        if (!built)
+        {
+            orchestrator_get_tuning(&t);
+        }
+        if (t.count == pt->last_sample_count || (t.count - pt->last_sample_count) < div)
+            continue;
+        pt->last_sample_count = t.count;
+
+        if (!built)
+        {
+            built = true;
+            tx_begin(TL_SAMPLE);
+            put_u32(t.count);
+            put_u32(t.time_us);
+            for (int a = 0; a < 3; a++) put_i16(q16_i16(t.rate_sp[a], 10));
+            for (int a = 0; a < 3; a++) put_i16(q16_i16(t.gyro[a], 10));
+            for (int a = 0; a < 3; a++) put_i16(q16_i16(t.p[a], 10000));
+            for (int a = 0; a < 3; a++) put_i16(q16_i16(t.i[a], 10000));
+            for (int a = 0; a < 3; a++) put_i16(q16_i16(t.d[a], 10000));
+            for (int a = 0; a < 3; a++) put_i16(q16_i16(t.out[a], 10000));
+            put_i16(q16_i16(t.roll_deg, 100));
+            put_i16(q16_i16(t.pitch_deg, 100));
+            put_u16(q16_u16(t.throttle, 10000));
+            for (int m = 0; m < 4; m++) put_u16(t.motor_us[m]);
+            tx_finish();
+        }
+        if (!tx_write(p, false))
+            g.tx_dropped++;
+    }
+}
+
+/* New events (or a replay after EVENTS_GET) to every listening port. */
+static void send_events(void)
+{
+    uint16_t latest = events_latest();
+
+    for (uint8_t p = 0; p < P_COUNT; p++)
+    {
+        port_t *pt = &g.port[p];
+        if (!port_listening(p))
+            continue;
+
+        for (uint32_t k = 0; k < TL_EVENTS_PER_PASS && pt->ev_sent != latest; k++)
+        {
+            uint16_t next = (uint16_t)(pt->ev_sent + 1U);
+            if (next == 0U)
+                next = 1U;
+            event_t e;
+            if (!events_get(next, &e))
+            {
+                pt->ev_sent = next;         /* overwritten: skip it */
+                continue;
+            }
+            tx_begin(TL_EVENT);
+            put_u32(e.time_ms);
+            put_u16(e.seq);
+            put_u8(e.severity);
+            put_u8(e.code);
+            put_u16(e.aux);
+            put_i32(e.value);
+            tx_finish();
+            if (!tx_write(p, true))
+                break;                      /* queue full: same one next pass */
+            pt->ev_sent = next;
+        }
+    }
 }
 
 /* ============================================================================
@@ -310,8 +416,73 @@ static int32_t  get_i32(const uint8_t *p)
                      ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
 }
 
+/* Read-only flash access (diagnostics): JEDEC ID + layout, or up to 48 bytes
+ * from any address.  Writes go only through the parameter store. */
+static void flash_info(void)
+{
+    uint8_t id[3] = { 0, 0, 0 };
+    int ret = hal_flash_read_id(id);
+    tx_begin(TL_FLASH_INFO_R);
+    put_u8((uint8_t)(int8_t)ret);
+    put_u8(id[0]);
+    put_u8(id[1]);
+    put_u8(id[2]);
+    put_u32(BOARD_FLASH_SIZE);
+    put_u32(BOARD_FLASH_WRITE_START);
+    put_u32(BOARD_FLASH_WRITE_END);
+    (void)tx_reply();
+}
+
+static void flash_read(const uint8_t *p, uint8_t len)
+{
+    if (len < 5U)
+        return;
+    uint32_t addr = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    uint8_t n = p[4] > 48U ? 48U : p[4];
+    uint8_t data[48];
+    int ret = hal_flash_read(addr, data, n);
+
+    tx_begin(TL_FLASH_DATA);
+    put_u32(addr);
+    put_u8((uint8_t)(int8_t)ret);
+    put_u8(ret == 0 ? n : 0U);
+    for (uint8_t i = 0; ret == 0 && i < n; i++)
+        put_u8(data[i]);
+    (void)tx_reply();
+}
+
+static void send_store_status(void)
+{
+    pstore_info_t si;
+    param_store_info(&si);
+    tx_begin(TL_STORE_STATUS);
+    put_u8(si.saved ? 1U : 0U);
+    put_u32(si.seq);
+    put_u8(si.slot);
+    put_u16(si.loaded);
+    put_u16(si.skipped);
+    put_u16((uint16_t)si.last_error);
+    (void)tx_reply();
+}
+
 static void handle_frame(uint8_t type, const uint8_t *p, uint8_t len)
 {
+    /* Flash diagnostics are read-only: allowed in every state. */
+    if (type == TL_FLASH_INFO) { flash_info(); return; }
+    if (type == TL_FLASH_READ) { flash_read(p, len); return; }
+
+    /* Event history works in every state too (NOT_SAFE explains itself). */
+    if (type == TL_EVENTS_GET && len >= 2U)
+    {
+        uint16_t from = get_u16(p);
+        uint16_t latest = events_latest();
+        uint16_t oldest = (latest > EVENTS_RING_SIZE) ? (uint16_t)(latest - EVENTS_RING_SIZE + 1U) : 1U;
+        if (from < oldest) from = oldest;
+        if (from > latest) from = (uint16_t)(latest + 1U);
+        g.port[g.reply].ev_sent = (uint16_t)(from - 1U);    /* send_events() replays */
+        return;
+    }
+
     /* Self-test failed: flight control and its parameters do not exist.
      * Answer so the app can say why, but change nothing. */
     if (g.not_safe && type != TL_PING)
@@ -327,22 +498,25 @@ static void handle_frame(uint8_t type, const uint8_t *p, uint8_t len)
         break;
 
     case TL_PARAM_LIST:
-        g.list_next = 0;
+        g.port[g.reply].list_next = 0;
         break;
 
     case TL_PARAM_GET:
         if (len >= 2U)
-            (void)send_param(get_u16(p));
+            (void)send_param_to(g.reply, get_u16(p), true);
         break;
 
     case TL_PARAM_SET:
         if (len >= 6U)
         {
             uint16_t id = get_u16(p);
-            param_status_t s = params_set(id, get_i32(p + 2), NULL);
+            int32_t applied = 0;
+            param_status_t s = params_set(id, get_i32(p + 2), &applied);
             (void)send_ack(type, (uint8_t)s, id);
             if (s != PARAM_ERR_ID)
-                (void)send_param(id);
+                (void)send_param_to(g.reply, id, true);
+            if (s == PARAM_OK)
+                events_post(EV_NOTICE, EV_PARAM_CHANGED, id, applied);
         }
         break;
 
@@ -350,16 +524,17 @@ static void handle_frame(uint8_t type, const uint8_t *p, uint8_t len)
         if (len >= 2U)
         {
             uint16_t hz = get_u16(p);
+            uint16_t max = (g.reply == P_USB) ? TL_USB_MAX_STREAM_HZ : TL_MAX_STREAM_HZ;
+            port_t *pt = &g.port[g.reply];
             if (hz == 0U)
             {
-                g.stream_hz = 0;
+                pt->stream_hz = 0;
                 (void)send_ack(type, 0, 0);
             }
-            else if (hz <= (g.port == TL_UART_USB ? TL_USB_MAX_STREAM_HZ : TL_MAX_STREAM_HZ) &&
-                     (TL_LOOP_HZ % hz) == 0U)
+            else if (hz <= max && (TL_LOOP_HZ % hz) == 0U)
             {
-                g.stream_hz = hz;
-                g.stream_div = TL_LOOP_HZ / hz;
+                pt->stream_hz = hz;
+                pt->stream_div = TL_LOOP_HZ / hz;
                 (void)send_ack(type, 0, 0);
             }
             else
@@ -370,12 +545,59 @@ static void handle_frame(uint8_t type, const uint8_t *p, uint8_t len)
         break;
 
     case TL_PARAM_RESET:
-        (void)send_ack(type, (uint8_t)params_reset_defaults(), 0);
+    {
+        param_status_t s = params_reset_defaults();
+        (void)send_ack(type, (uint8_t)s, 0);
+        if (s == PARAM_OK)
+            events_post(EV_NOTICE, EV_PARAMS_RESET, 0, 0);
+        break;
+    }
+
+    case TL_PARAM_SAVE:
+    {
+        pstore_status_t s = param_store_save();
+        pstore_info_t si;
+        param_store_info(&si);
+        (void)send_ack(type, (uint8_t)s, 0);
+        send_store_status();
+        if (s == PSTORE_OK)
+            events_post(EV_NOTICE, EV_PARAMS_SAVED, 0, (int32_t)si.seq);
+        else if (s == PSTORE_ERR_FLASH)
+            events_post(EV_ERROR, EV_SAVE_FAILED, 0, si.last_error);
+        break;
+    }
+
+    case TL_PARAM_LOAD:
+    {
+        pstore_status_t s = param_store_load();
+        pstore_info_t si;
+        param_store_info(&si);
+        (void)send_ack(type, (uint8_t)s, 0);
+        send_store_status();                /* the app then re-reads the list */
+        if (s == PSTORE_OK)
+            events_post(EV_NOTICE, EV_PARAMS_LOADED, si.skipped, si.loaded);
+        break;
+    }
+
+    case TL_PARAM_ERASE:
+    {
+        pstore_status_t s = param_store_erase();
+        (void)send_ack(type, (uint8_t)s, 0);
+        send_store_status();
+        if (s == PSTORE_OK)
+            events_post(EV_NOTICE, EV_PARAMS_ERASED, 0, 0);
+        break;
+    }
+
+    case TL_STORE_GET:
+        send_store_status();
         break;
 
     case TL_LEVEL_CAL:
     {
         int r = orchestrator_level_cal_start();
+        if (r == 0)
+            g.level_port = g.reply;
         (void)send_ack(type, r == 0 ? 0U : (r == -1 ? (uint8_t)PARAM_ERR_ARMED : TL_LEVEL_NO_IMU), 0);
         break;
     }
@@ -385,29 +607,28 @@ static void handle_frame(uint8_t type, const uint8_t *p, uint8_t len)
     }
 }
 
-/* A valid frame arrived on `port`: answer there from now on. */
-static void app_seen(hal_uart_t port, uint32_t now_ms)
+/* A valid frame arrived on port p. */
+static void app_seen(uint8_t p, uint32_t now_ms)
 {
-    g.last_rx_ms = now_ms;
-    if (port == g.port)
+    port_t *pt = &g.port[p];
+    pt->last_rx_ms = now_ms;
+    if (pt->alive)
         return;
 
-    g.port = port;
-    g.list_next = -1;
-    g.usb_active = (port == TL_UART_USB);
-    if (g.usb_active)
+    pt->alive = true;
+    pt->list_next = -1;
+    pt->last_sample_count = 0;
+    if (p == P_USB)
     {
         orchestrator_set_text_status(false);    /* no status lines in between */
-        if (g.stream_hz > TL_USB_MAX_STREAM_HZ)
-        {
-            g.stream_hz = TL_USB_MAX_STREAM_HZ;
-            g.stream_div = TL_LOOP_HZ / TL_USB_MAX_STREAM_HZ;
-        }
+        pt->ev_sent = events_latest();          /* history only on request */
     }
 }
 
-static void rx_byte(rx_t *r, hal_uart_t port, uint8_t b, uint32_t now_ms)
+static void rx_byte(uint8_t p, uint8_t b, uint32_t now_ms)
 {
+    rx_t *r = &g.port[p].rx;
+
     switch (r->state)
     {
     case RX_SYNC1:
@@ -440,7 +661,8 @@ static void rx_byte(rx_t *r, hal_uart_t port, uint8_t b, uint32_t now_ms)
     case RX_CRC2:
         r->state = RX_SYNC1;
         if (b != (uint8_t)(r->crc >> 8)) { g.rx_bad++; break; }
-        app_seen(port, now_ms);
+        app_seen(p, now_ms);
+        g.reply = p;
         handle_frame(r->type, r->buf, r->len);
         break;
     default:
@@ -449,8 +671,9 @@ static void rx_byte(rx_t *r, hal_uart_t port, uint8_t b, uint32_t now_ms)
     }
 }
 
-/* A level calibration ended (app or stick command): report the result, then
- * the two trim parameters.  Retried on later passes if the queue is full. */
+/* A level calibration ended (app or stick command): ACK with the result and
+ * the two trim parameters to whoever asked (events tell everyone).  Retried
+ * on later passes if the queue is full. */
 static void level_service(void)
 {
     uint32_t seq;
@@ -463,17 +686,26 @@ static void level_service(void)
         g.level_status = (r == ORCH_LEVEL_OK)     ? 0U :
                          (r == ORCH_LEVEL_MOVED)  ? TL_LEVEL_MOVED :
                          (r == ORCH_LEVEL_TILTED) ? TL_LEVEL_TILTED : TL_LEVEL_ABORTED;
+        if (g.level_port != P_USB && g.level_port != P_ESP)
+            g.level_port = g.port[P_USB].alive ? P_USB : P_ESP;
+        events_post(g.level_status == 0U ? EV_NOTICE : EV_WARNING, EV_LEVEL_CAL, g.level_status, 0);
     }
 
-    if (g.level_pending == 1 && send_ack(TL_LEVEL_CAL, g.level_status, 1))
-        g.level_pending = (g.level_status == 0U) ? 2 : 0;
+    if (g.level_pending == 0U)
+        return;
 
-    if (g.level_pending == 2 || g.level_pending == 3)
+    g.reply = g.level_port;
+    if (g.level_pending == 1U && send_ack(TL_LEVEL_CAL, g.level_status, 1))
+        g.level_pending = (g.level_status == 0U) ? 2U : 0U;
+
+    if (g.level_pending == 2U || g.level_pending == 3U)
     {
-        int32_t id = params_find(g.level_pending == 2 ? "ACC_TRIM_ROLL" : "ACC_TRIM_PITCH");
-        if (id < 0 || send_param((uint16_t)id))
-            g.level_pending = (g.level_pending == 2) ? 3 : 0;
+        int32_t id = params_find(g.level_pending == 2U ? "ACC_TRIM_ROLL" : "ACC_TRIM_PITCH");
+        if (id < 0 || send_param_to(g.level_port, (uint16_t)id, true))
+            g.level_pending = (g.level_pending == 2U) ? 3U : 0U;
     }
+    if (g.level_pending == 0U)
+        g.level_port = 0xFFU;               /* next one: decide again */
 }
 
 /* ============================================================================
@@ -483,10 +715,12 @@ static void level_service(void)
 void tune_link_init(void)
 {
     memset(&g, 0, sizeof(g));
-    g.list_next = -1;
-    g.rx_esp.state = RX_SYNC1;
-    g.rx_usb.state = RX_SYNC1;
-    g.port = TL_UART_ESP;
+    for (uint8_t p = 0; p < P_COUNT; p++)
+    {
+        g.port[p].rx.state = RX_SYNC1;
+        g.port[p].list_next = -1;
+    }
+    g.level_port = 0xFFU;
 
     hal_uart_config_t cfg =
     {
@@ -506,23 +740,22 @@ void tune_link_set_not_safe(uint8_t fail_mask)
 {
     g.not_safe = true;
     g.fail_mask = fail_mask;
-    g.stream_hz = 0;
 }
 
 bool tune_link_feed_usb(uint8_t b)
 {
     if (!g.initialised)
         return false;
-    if (g.rx_usb.state == RX_SYNC1 && b != TL_SYNC1)
+    if (g.port[P_USB].rx.state == RX_SYNC1 && b != TL_SYNC1)
         return false;                       /* ordinary text: not ours */
 
-    rx_byte(&g.rx_usb, TL_UART_USB, b, (uint32_t)hal_time_ms());
+    rx_byte(P_USB, b, (uint32_t)hal_time_ms());
     return true;
 }
 
 bool tune_link_usb_active(void)
 {
-    return g.usb_active;
+    return g.port[P_USB].alive;
 }
 
 void tune_link_service(void)
@@ -533,39 +766,50 @@ void tune_link_service(void)
     uint8_t buf[32];
     int n = hal_uart_read(TL_UART_ESP, buf, sizeof(buf), 0);
     for (int i = 0; i < n; i++)
-        rx_byte(&g.rx_esp, TL_UART_ESP, buf[i], now_ms);
+        rx_byte(P_ESP, buf[i], now_ms);
     /* UART0 bytes arrive through tune_link_feed_usb() from gcs_link. */
 
-    if ((uint32_t)(now_ms - g.last_rx_ms) > TL_PC_TIMEOUT_MS)
+    for (uint8_t p = 0; p < P_COUNT; p++)
     {
-        g.stream_hz = 0;                    /* app gone: stop streaming */
-        if (g.port == TL_UART_USB)
+        port_t *pt = &g.port[p];
+        if (pt->alive && (uint32_t)(now_ms - pt->last_rx_ms) > TL_PC_TIMEOUT_MS)
         {
-            g.port = TL_UART_ESP;           /* UART0 back to the console */
-            g.usb_active = false;
-            g.list_next = -1;
+            pt->alive = false;              /* USB: back to the console */
+            pt->list_next = -1;
+            pt->stream_hz = 0;              /* nobody listening there */
         }
     }
 
-    /* PARAM_LIST: one entry per pass; on a full queue retry next pass. */
-    if (g.list_next >= 0)
+    /* PARAM_LIST: one entry per port per pass; full queue -> retry. */
+    for (uint8_t p = 0; p < P_COUNT; p++)
     {
-        if ((uint32_t)g.list_next >= params_count())
-            g.list_next = -1;
-        else if (send_param_ex((uint16_t)g.list_next, false))
-            g.list_next++;
+        port_t *pt = &g.port[p];
+        if (pt->list_next < 0)
+            continue;
+        if ((uint32_t)pt->list_next >= params_count())
+            pt->list_next = -1;
+        else if (send_param_to(p, (uint16_t)pt->list_next, false))
+            pt->list_next++;
     }
 
-    /* Heartbeats always on UART2; on UART0 only while the app is there. */
     level_service();
 
-    if ((uint32_t)(now_ms - g.last_hb_ms) >= TL_HB_PERIOD_MS &&
-        (g.port == TL_UART_ESP || g.usb_active))
+    /* Link drops: one event at most every 5 s. */
+    if (g.tx_dropped != g.drops_reported &&
+        (uint32_t)(now_ms - g.last_drop_event_ms) >= TL_DROP_EVENT_MS)
+    {
+        events_post(EV_WARNING, EV_LINK_DROPS, 0, (int32_t)(uint16_t)(g.tx_dropped - g.drops_reported));
+        g.drops_reported = g.tx_dropped;
+        g.last_drop_event_ms = now_ms;
+    }
+
+    send_events();
+
+    if ((uint32_t)(now_ms - g.last_hb_ms) >= TL_HB_PERIOD_MS)
     {
         g.last_hb_ms = now_ms;
         send_heartbeat(now_ms);
     }
 
-    if (g.stream_hz != 0U)
-        send_sample();
+    send_samples();
 }

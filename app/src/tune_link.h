@@ -53,6 +53,20 @@
  *   0x85 STREAM     u16 hz          -> ACK; hz = 0 or a divisor of 500,
  *                                      <= 250 (UART2) / 100 (UART0)
  *   0x86 PARAM_RESET                -> ACK (status 2 while armed)
+ *   0x88 PARAM_SAVE                 -> ACK (0 ok, 2 armed, 10 flash error)
+ *                                      then STORE_STATUS.  Current values ->
+ *                                      board flash (param_store.h).
+ *   0x89 PARAM_LOAD                 -> ACK (0 ok, 2 armed, 9 nothing saved)
+ *                                      then STORE_STATUS; re-read the list.
+ *   0x8A PARAM_ERASE                -> ACK, STORE_STATUS: forget the saved
+ *                                      values (firmware defaults next boot)
+ *   0x8B STORE_GET                  -> STORE_STATUS 0x22: u8 saved, u32 seq,
+ *                                      u8 slot, u16 loaded, u16 skipped,
+ *                                      i16 last flash error
+ *   0x90 FLASH_INFO (any state)     -> 0x20: i8 ret, u8 id[3], u32 size,
+ *                                      u32 write window start, end
+ *   0x91 FLASH_READ u32 addr, u8 n  -> 0x21: u32 addr, i8 ret, u8 n, data
+ *        (n <= 48, read-only, any state)
  *   0x87 LEVEL_CAL                  -> ACK id 0 (status 0 started, 2 armed,
  *                                      7 IMU not ready); about 1 s later ACK
  *                                      id 1 with the result (0 ok, 5 moved,

@@ -27,6 +27,7 @@
 #include "gyro_cal.h"
 #include "mixer.h"
 #include "pid.h"
+#include "events.h"
 
 #include "barometer.h"
 #include "bmp280.h"
@@ -161,6 +162,11 @@
  * the frame moves (gyro) or is tilted more than ORCH_LEVEL_CAL_MAX_TILT_DEG -
  * that is not a level surface.  Started by the tuner app or by the sticks:
  * throttle down + yaw full left + pitch full back for ORCH_LEVEL_STICK_MS. */
+/* Events (events.h) */
+#define ORCH_SATURATION_EVENT_MS    200U    /* report squeezes this long or longer */
+#define ORCH_OVERRUN_TICK_US        1500U   /* of the 2000 us period */
+#define ORCH_OVERRUN_LATE_US        1000U
+
 #define ORCH_LEVEL_CAL_SAMPLES      500
 #define ORCH_LEVEL_CAL_MAX_RATE_DPS F16(3.0)
 #define ORCH_LEVEL_CAL_MAX_TILT_DEG F16(10.0)
@@ -251,6 +257,12 @@ typedef struct
     fix16_t trim_pitch;
 
     bool airborne;              /* I-term released since takeoff throttle */
+
+    /* Event bookkeeping */
+    uint32_t sat_since_ms;      /* mixer saturated since (0 = not) */
+    uint32_t last_overrun_event_ms;
+    bool     baro_fail_reported;
+    bool     rc_seen;           /* had a link at least once */
 
     /* Level calibration */
     bool     level_active;
@@ -463,6 +475,9 @@ static void set_state(orchestrator_state_t state)
     console_print("[ORCH] state -> ");
     console_print(orchestrator_state_name());
     console_print("\r\n");
+    events_post(state == ORCH_STATE_FAILSAFE ? EV_ERROR :
+                state == ORCH_STATE_ARMED    ? EV_NOTICE : EV_INFO,
+                EV_STATE, (uint16_t)state, 0);
 
     if (state == ORCH_STATE_ARMED)
     {
@@ -504,16 +519,18 @@ static void set_state(orchestrator_state_t state)
         else
         {
             console_print("[ORCH] ERROR: ESC disarm failed\r\n");
+            events_post(EV_ERROR, EV_ESC_FAIL, 1, 0);
         }
     }
 }
 
-static void arm_refused(const char *why)
+static void arm_refused(ev_arm_reason_t reason, const char *why)
 {
     g_orch.arm_request = false;
     if (g_orch.arm_refused_reported)
         return;                         /* once per attempt, not every tick */
     g_orch.arm_refused_reported = true;
+    events_post(EV_WARNING, EV_ARM_REFUSED, (uint16_t)reason, 0);
     console_print("[ORCH] arm refused: ");
     console_print(why);
     console_print("\r\n");
@@ -540,13 +557,13 @@ void orchestrator_request_arm(bool arm)
      * must not be remembered and fire later on its own. */
     if (g_orch.state != ORCH_STATE_DISARMED)
     {
-        arm_refused("not ready (calibrating or failsafe)");
+        arm_refused(EV_ARM_NOT_DISARMED, "not ready (calibrating or failsafe)");
         return;
     }
 
     if (g_orch.throttle > 0)
     {
-        arm_refused("throttle must be zero");
+        arm_refused(EV_ARM_THROTTLE_UP, "throttle must be zero");
         return;
     }
 
@@ -554,7 +571,7 @@ void orchestrator_request_arm(bool arm)
     fix16_t pitch = level_pitch() < 0 ? -level_pitch() : level_pitch();
     if (roll > ORCH_ARM_MAX_TILT_DEG || pitch > ORCH_ARM_MAX_TILT_DEG)
     {
-        arm_refused("tilted more than 25 deg - put it on level ground");
+        arm_refused(EV_ARM_TILTED, "tilted more than 25 deg - put it on level ground");
         return;
     }
 
@@ -727,6 +744,7 @@ static void gyro_calibration_done(void)
     if (failed)
         console_print(" (noisy: bias left at zero)");
     console_print("\r\n");
+    events_post(failed ? EV_WARNING : EV_INFO, EV_GYRO_CAL, failed ? 1U : 0U, 0);
 
     reset_pids();
     set_state(ORCH_STATE_DISARMED);
@@ -915,10 +933,19 @@ static void control_update(uint32_t dt_us)
     /* Not armed, or armed with the throttle at the bottom: motors at idle,
      * no corrections, and no integral build-up while sitting on the ground. */
     /* I-term hold: released at takeoff throttle, held again at the bottom. */
+    bool was_airborne = g_orch.airborne;
     if (throttle < ORCH_LOW_THROTTLE)
         g_orch.airborne = false;
     else if (throttle >= g_orch.iterm_takeoff)
         g_orch.airborne = true;
+
+    if (g_orch.state == ORCH_STATE_ARMED && g_orch.airborne != was_airborne)
+    {
+        if (g_orch.airborne)
+            events_post(EV_INFO, EV_TAKEOFF, 0, (int32_t)(((int64_t)throttle * 1000) >> 16));
+        else
+            events_post(EV_INFO, EV_LANDED, 0, 0);
+    }
 
     if (!g_orch.airborne)
     {
@@ -937,9 +964,23 @@ static void control_update(uint32_t dt_us)
         g_orch.rate_yaw.integral   = 0;
     }
 
-    mixer_update(&g_orch.mixer, throttle,
-                 roll_cmd, pitch_cmd, yaw_cmd,
-                 g_orch.motor_out);
+    int squeezed = mixer_update(&g_orch.mixer, throttle,
+                                roll_cmd, pitch_cmd, yaw_cmd,
+                                g_orch.motor_out);
+
+    /* Motor saturation in flight: the mixer had to shrink the corrections
+     * or shift the throttle.  One event per episode of 200 ms or more. */
+    uint32_t now_ms = (uint32_t)hal_time_ms();
+    bool saturated = squeezed && g_orch.state == ORCH_STATE_ARMED && g_orch.airborne;
+    if (saturated && g_orch.sat_since_ms == 0U)
+        g_orch.sat_since_ms = now_ms | 1U;
+    else if (!saturated && g_orch.sat_since_ms != 0U)
+    {
+        uint32_t ms = now_ms - g_orch.sat_since_ms;
+        if (ms >= ORCH_SATURATION_EVENT_MS)
+            events_post(EV_WARNING, EV_MOTOR_SATURATION, 0, (int32_t)ms);
+        g_orch.sat_since_ms = 0;
+    }
 
     for (uint32_t motor = 0; motor < MIXER_MOTORS; motor++)
         g_orch.motor_us[motor] = (uint16_t)mixer_to_us(g_orch.motor_out[motor]);
@@ -997,6 +1038,8 @@ static bool imu_try_init(void)
         return false;
     }
 
+    if (g_orch.state == ORCH_STATE_FAILSAFE)
+        events_post(EV_NOTICE, EV_IMU_RECOVERED, 0, 0);
     g_orch.imu_ok = true;
     g_orch.imu_error_count = 0;
     g_orch.last_control_us = 0;
@@ -1016,6 +1059,11 @@ static bool baro_try_init(void)
     if (ret != 0)
     {
         g_orch.baro_ok = false;
+        if (!g_orch.baro_fail_reported)
+        {
+            g_orch.baro_fail_reported = true;   /* retried every 5 s: report once */
+            events_post(EV_WARNING, EV_BARO_FAIL, 0, ret);
+        }
         console_print("[ORCH] barometer init failed (code ");
         console_i32(ret);
         console_print(", chip ID 0x");
@@ -1026,6 +1074,7 @@ static bool baro_try_init(void)
 
     g_orch.baro_ok = true;
     g_orch.baro_valid = false;
+    g_orch.baro_fail_reported = false;
 
     console_print("[ORCH] barometer ready: BMP280\r\n");
     return true;
@@ -1034,6 +1083,7 @@ static bool baro_try_init(void)
 static void imu_lost(void)
 {
     console_print("[ORCH] ERROR: IMU lost, entering failsafe\r\n");
+    events_post(EV_CRITICAL, EV_IMU_FAILSAFE, 0, 0);
 
     g_orch.imu_ok = false;
     g_orch.imu_error_count = 0;
@@ -1052,7 +1102,9 @@ static void imu_service(uint32_t now, bool *new_sample)
 
         if (ret < 0)
         {
-            if (++g_orch.imu_error_count >= ORCH_IMU_ERROR_LIMIT)
+            if (++g_orch.imu_error_count == 1U)
+                events_post(EV_WARNING, EV_IMU_ERROR, 1, ret);   /* first of a run */
+            if (g_orch.imu_error_count >= ORCH_IMU_ERROR_LIMIT)
                 imu_lost();
         }
         else if (ret == 0)
@@ -1159,6 +1211,7 @@ static void esc_service(uint32_t now)
         else
         {
             console_print("[ORCH] ERROR: ESC disarm failed\r\n");
+            events_post(EV_ERROR, EV_ESC_FAIL, 1, 0);
             g_orch.esc_ok = false;
         }
     }
@@ -1281,6 +1334,8 @@ static void rc_service(uint32_t now)
         /* Link just dropped: cut throttle and disarm.  The state machine takes
          * ARMED -> DISARMED on the next tick from the cleared arm request. */
         console_print("[ORCH] RC link lost, disarming\r\n");
+        events_post(g_orch.state == ORCH_STATE_ARMED ? EV_CRITICAL : EV_WARNING,
+                    EV_RC_LOST, g_orch.state == ORCH_STATE_ARMED ? 1U : 0U, 0);
         orchestrator_set_throttle(0);
         orchestrator_set_attitude_setpoint(0, 0, 0);
         orchestrator_request_arm(false);
@@ -1288,6 +1343,10 @@ static void rc_service(uint32_t now)
 
     if (!link)
         g_orch.rc_arm_switch_prev = true;   /* re-arm needs a fresh flip */
+    else if (!g_orch.rc_link && g_orch.rc_seen)
+        events_post(EV_NOTICE, EV_RC_RESTORED, 0, 0);
+    if (link)
+        g_orch.rc_seen = true;
 
     g_orch.rc_link = link;
 }
@@ -1522,6 +1581,20 @@ void orchestrator_step(void)
     uint32_t took = hal_time_us() - now;
     if (took > g_orch.tick_us_max)
         g_orch.tick_us_max = took;
+
+    /* Loop overrun: a tick took too long, or started late because the rest
+     * of the main loop did.  At most one event per second. */
+    bool running = g_orch.state == ORCH_STATE_DISARMED || g_orch.state == ORCH_STATE_ARMED;
+    if (running && (took > ORCH_OVERRUN_TICK_US || late > ORCH_OVERRUN_LATE_US))
+    {
+        uint32_t ms = (uint32_t)hal_time_ms();
+        if ((uint32_t)(ms - g_orch.last_overrun_event_ms) >= 1000U || g_orch.last_overrun_event_ms == 0U)
+        {
+            g_orch.last_overrun_event_ms = ms | 1U;
+            events_post(EV_WARNING, EV_LOOP_OVERRUN,
+                        late > 65535U ? 65535U : (uint16_t)late, (int32_t)took);
+        }
+    }
 }
 
 void orchestrator_get_status(orchestrator_status_t *status)
