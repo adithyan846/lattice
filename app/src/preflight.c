@@ -24,6 +24,8 @@
 #include "bmp280.h"
 #include "ibus.h"
 #include "esc.h"
+#include "events.h"
+#include "tune_link.h"
 
 /* ============================================================================
  * SETTINGS
@@ -81,9 +83,24 @@
  * CONSOLE
  * ========================================================================== */
 
+/* Every console write goes here: USB text, plus TEXT frames for the app /
+ * ESP32 logger so the self-test can be followed without a USB cable. */
+/* Start-up text goes to the app / ESP32 only while preflight_run() runs.
+ * The fault loop repeats the summary every few seconds for a plain serial
+ * terminal; sending those repeats too would only fill the ESP32's start-up
+ * store with copies (the app already shows NOT_SAFE and the reasons). */
+static bool g_text_to_link = false;
+
+static void con_write(const char *s, uint32_t len)
+{
+    hal_uart_write(HAL_UART_0, (const uint8_t *)s, len);
+    if (g_text_to_link)
+        tune_link_text(s, len);
+}
+
 static void pr(const char *s)
 {
-    hal_uart_write(HAL_UART_0, (const uint8_t *)s, (uint32_t)strlen(s));
+    con_write(s, (uint32_t)strlen(s));
 }
 
 static void pr_i32(int32_t v)
@@ -100,14 +117,14 @@ static void pr_i32(int32_t v)
         u /= 10U;
     } while (u > 0U);
     while (i > 0)
-        hal_uart_write(HAL_UART_0, (const uint8_t *)&buf[--i], 1);
+        con_write(&buf[--i], 1U);
 }
 
 static void pr_hex8(uint8_t v)
 {
     static const char hex[] = "0123456789ABCDEF";
     char t[2] = { hex[v >> 4], hex[v & 15U] };
-    hal_uart_write(HAL_UART_0, (const uint8_t *)t, 2);
+    con_write(t, 2U);
 }
 
 static const char *status_text(preflight_status_t s)
@@ -139,8 +156,11 @@ static void pr_result(const char *name, preflight_status_t s, const char *why)
  * TIME
  * ========================================================================== */
 
+/* Every wait loop of the self-test reads the clock through here, so this is
+ * also where the tuner link gets serviced while the checks run. */
 static uint32_t now_ms(void)
 {
+    tune_link_startup_poll();
     return (uint32_t)hal_time_ms();
 }
 
@@ -806,6 +826,24 @@ void preflight_print_summary(const preflight_result_t *r)
     pr("========================================\r\n");
 }
 
+/* Progress for the app: which check runs, what has FAILed so far. */
+static void step(uint8_t n, const preflight_result_t *r)
+{
+    tune_link_startup_step(n,
+        (uint8_t)((r->esc  == PREFLIGHT_FAIL ? TL_FAIL_ESC  : 0U) |
+                  (r->imu  == PREFLIGHT_FAIL ? TL_FAIL_IMU  : 0U) |
+                  (r->baro == PREFLIGHT_FAIL ? TL_FAIL_BARO : 0U) |
+                  (r->rc   == PREFLIGHT_FAIL ? TL_FAIL_RC   : 0U)));
+}
+
+/* One event per check.  `fail_sev` is used for FAIL; WARN is a warning. */
+static void report(uint8_t item, preflight_status_t st, ev_severity_t fail_sev)
+{
+    ev_severity_t sev = (st == PREFLIGHT_FAIL) ? (fail_sev == EV_INFO ? EV_WARNING : fail_sev)
+                      : (st == PREFLIGHT_WARN) ? EV_WARNING : EV_INFO;
+    events_post(sev, EV_SELFTEST_ITEM, item, (int32_t)st);
+}
+
 void preflight_run(preflight_result_t *r)
 {
     memset(r, 0, sizeof(*r));
@@ -818,22 +856,34 @@ void preflight_run(preflight_result_t *r)
     hal_uart_config_t cfg = { .baud_rate = 115200, .data_bits = 8,
                               .stop_bits = 1, .parity = false };
     hal_uart_init(HAL_UART_0, &cfg);
+    tune_link_begin_startup();      /* app / ESP32 see the checks from here on */
+    g_text_to_link = true;
 
     pr("\r\n========================================\r\n");
     pr("Lattice PRE-FLIGHT CHECK\r\n");
     pr("========================================\r\n");
 
+    step(1U, r);
     r->esc = check_esc(esc_early);
+    report(1U, r->esc, r->esc == PREFLIGHT_FAIL ? EV_ERROR : EV_INFO);
 
+    step(2U, r);
     r->imu  = check_imu();
-    r->baro = check_baro();
+    report(2U, r->imu, r->imu == PREFLIGHT_FAIL ? EV_ERROR : EV_INFO);
 
+    step(3U, r);
+    r->baro = check_baro();
+    report(3U, r->baro, EV_INFO);   /* does not block flight: WARN/FAIL -> warning */
+
+    step(4U, r);
     bool rc_running = false;
     r->rc = check_rc(&rc_running);
 
     if (r->rc != PREFLIGHT_FAIL)
     {
+        step(5U, r);
         r->sticks = check_sticks();
+        report(5U, r->sticks, r->sticks == PREFLIGHT_FAIL ? EV_ERROR : EV_INFO);
         if (r->sticks == PREFLIGHT_FAIL)
             r->rc = PREFLIGHT_FAIL;
         else
@@ -856,8 +906,12 @@ void preflight_run(preflight_result_t *r)
                 r->rc = PREFLIGHT_FAIL;
         }
     }
+    report(4U, r->rc, r->rc == PREFLIGHT_FAIL ? EV_ERROR : EV_INFO);
 
+    step(6U, r);
     r->motors = check_motors(r->rc != PREFLIGHT_FAIL, r->esc == PREFLIGHT_PASS, esc_start);
+    report(6U, r->motors, EV_INFO);
+    step(7U, r);
 
     r->ok_to_fly = r->esc != PREFLIGHT_FAIL &&
                    r->imu != PREFLIGHT_FAIL &&
@@ -865,4 +919,5 @@ void preflight_run(preflight_result_t *r)
 
     esc_write_all(ESC_MIN_US);
     preflight_print_summary(r);
+    g_text_to_link = false;         /* later repeats: serial terminal only */
 }

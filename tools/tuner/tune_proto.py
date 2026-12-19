@@ -18,7 +18,9 @@ from dataclasses import dataclass, field
 
 SYNC = b"\xA5\x5A"
 MAX_PAYLOAD = 64
-ESP_IP = os.environ.get("LATTICE_ESP_IP", "192.168.4.1")   # the ESP32's own Wi-Fi network
+ESP_NAME = "lattice-drone.local"   # the ESP32 on your Wi-Fi / phone hotspot (mDNS)
+ESP_AP_IP = "192.168.4.1"          # the ESP32's own network "Lattice-Drone" (fallback)
+ESP_IP = os.environ.get("LATTICE_ESP_IP", "")   # set to force one address
 ESP_UDP_PORT = 14561
 ESP_HTTP_PORT = int(os.environ.get("LATTICE_ESP_HTTP_PORT", "80"))
 APP_UDP_PORT = 14560
@@ -29,20 +31,25 @@ BAUD = 250000          # UART2 (ESP32 bridge)
 USB_BAUD = 115200      # ARIES USB (UART0), shared with the console
 USB_MAX_HZ = 100
 
-HEARTBEAT, SAMPLE, EVENT, PARAM, ACK = 0x01, 0x02, 0x03, 0x10, 0x11
-PROTO_VERSION = 2
+HEARTBEAT, SAMPLE, EVENT, TEXT, PARAM, ACK = 0x01, 0x02, 0x03, 0x04, 0x10, 0x11
+PROTO_VERSION = 3
 PING, PARAM_LIST, PARAM_GET, PARAM_SET, STREAM, PARAM_RESET = 0x81, 0x82, 0x83, 0x84, 0x85, 0x86
 LEVEL_CAL = 0x87
 PARAM_SAVE, PARAM_LOAD, PARAM_ERASE, STORE_GET, EVENTS_GET = 0x88, 0x89, 0x8A, 0x8B, 0x8C
 FLASH_INFO, FLASH_READ = 0x90, 0x91
 STORE_STATUS, FLASH_INFO_R, FLASH_DATA = 0x22, 0x20, 0x21
 
-STATES = ["BOOT", "CALIBRATING", "DISARMED", "ARMED", "FAILSAFE", "NOT_SAFE"]
+STATES = ["BOOT", "CALIBRATING", "DISARMED", "ARMED", "FAILSAFE", "NOT_SAFE", "STARTING"]
+STARTUP_STEPS = {1: "ESC outputs", 2: "IMU", 3: "Barometer", 4: "Receiver", 5: "Stick test",
+                 6: "Motor test (optional)", 7: "finished"}
+SELFTEST_ITEMS = {1: "ESC outputs", 2: "IMU", 3: "Barometer", 4: "Receiver", 5: "Stick test", 6: "Motor test"}
+SELFTEST_RESULT = {0: "skipped", 1: "PASS", 2: "WARN", 3: "FAIL"}
 ACK_STATUS = {0: "ok", 1: "unknown param", 2: "disarm first",
               3: "armed: raise at most 2x, not from 0",
               4: "board is NOT SAFE (self-test failed), flight control not running",
               9: "nothing saved on the board yet",
               10: "board flash write/verify failed",
+              11: "board is still running its start-up checks - wait for them to finish",
               0xFF: "bad value"}
 LEVEL_STATUS = {0: "done", 2: "disarm first", 4: ACK_STATUS[4],
                 5: "the drone moved - keep it still", 6: "tilted more than 10° - not a level surface",
@@ -103,10 +110,42 @@ class Heartbeat:
     events_latest: int = 0   # newest event sequence number on the board
     airborne: bool = False   # armed and I-term released (past takeoff throttle)
     leveling: bool = False   # level calibration running
+    startup_step: int = 0    # self-test check running (STARTUP_STEPS), 7 = finished
 
     @property
     def not_safe(self):
         return self.state == "NOT_SAFE"
+
+    @property
+    def starting(self):
+        return self.state == "STARTING"
+
+    @property
+    def step_text(self):
+        return STARTUP_STEPS.get(self.startup_step, "starting")
+
+
+@dataclass
+class Text:
+    """A console line (or part of one) from the board's start-up checks."""
+    text: str
+    redraw: bool             # ended with a bare CR: the next line replaces it
+    cont: bool = False       # the line goes on in the next TEXT frame
+
+
+class TextLines:
+    """Joins TEXT parts into whole lines.  feed() returns (line, redraw) once a
+    line is complete, else None."""
+
+    def __init__(self):
+        self.part = ""
+
+    def feed(self, t):
+        self.part += t.text
+        if t.cont:
+            return None
+        line, self.part = self.part, ""
+        return line, t.redraw
 
 
 @dataclass
@@ -197,6 +236,7 @@ EVENT_TEXT = {
     22: ("Link dropped samples", lambda a, v: f"{v} samples did not fit the link"),
     23: ("Gyro calibrated", lambda a, v: "noisy - bias left at zero, keep it still at power-on" if a else "ok"),
     24: ("Parameter save FAILED", lambda a, v: f"flash error {v}"),
+    25: ("Start-up check", lambda a, v: f"{SELFTEST_ITEMS.get(a, f'#{a}')}: {SELFTEST_RESULT.get(v, v)}"),
 }
 
 
@@ -260,11 +300,12 @@ def decode(ftype: int, p: bytes):
     if ftype == HEARTBEAT and len(p) >= 20:
         (proto, state, flags, fails, up, hz, pc, tick, late, drop, bad) = struct.unpack_from("<BBBBIHHHHHH", p)
         ev = struct.unpack_from("<H", p, 20)[0] if len(p) >= 22 else 0
+        step = p[22] if len(p) >= 23 else 0
         return Heartbeat(proto, STATES[state] if state < len(STATES) else str(state),
                          bool(flags & 1), bool(flags & 2), bool(flags & 4), bool(flags & 8),
                          up, hz, pc, tick, late, drop, bad,
                          tuple(name for bit, name in SELFTEST_FAILS if fails & bit), ev,
-                         bool(flags & 0x10), bool(flags & 0x20))
+                         bool(flags & 0x10), bool(flags & 0x20), step)
     if ftype == SAMPLE and len(p) >= 58:
         v = struct.unpack_from("<II18hhhH4H", p)
         a = v[2:20]
@@ -279,6 +320,8 @@ def decode(ftype: int, p: bytes):
         return Param(pid, cnt, val, mn, mx, df, dec, fl, name)
     if ftype == EVENT and len(p) >= 14:
         return Event(*struct.unpack_from("<IHBBHi", p))
+    if ftype == TEXT and len(p) >= 1:
+        return Text(p[1:].decode("ascii", "replace"), bool(p[0] & 1), bool(p[0] & 2))
     if ftype == STORE_STATUS and len(p) >= 12:
         saved, seq, slot, loaded, skipped, err = struct.unpack_from("<BIBHHh", p)
         return StoreStatus(bool(saved), seq, slot, loaded, skipped, err)
@@ -385,11 +428,61 @@ def open_serial_auto(port, timeout=1.2):
                   "picocom, make monitor) using the port?")
 
 
+_esp_found = {"ip": None, "t": 0.0}
+
+
+def _resolve(name, timeout):
+    """Name -> IPv4 address, giving up after `timeout` s (mDNS can hang)."""
+    import threading
+    out = []
+    def run():
+        try:
+            out.append(socket.gethostbyname(name))
+        except OSError:
+            pass
+    t = threading.Thread(target=run, daemon=True)
+    t.start(); t.join(timeout)
+    return out[0] if out else None
+
+
+def forget_esp():
+    _esp_found["ip"] = None
+
+
+def find_esp(force=False):
+    """Address of the drone's ESP32: LATTICE_ESP_IP if set, else
+    lattice-drone.local (ESP32 on your Wi-Fi), else 192.168.4.1 (its own
+    network).  Each candidate must answer /api/status.  Cached for 60 s."""
+    if ESP_IP:
+        return ESP_IP
+    if not force and _esp_found["ip"] and time.monotonic() - _esp_found["t"] < 60:
+        return _esp_found["ip"]
+    tried = []
+    for ip in (_resolve(ESP_NAME, 3.0), ESP_AP_IP):
+        if not ip or ip in tried:
+            continue
+        tried.append(ip)
+        try:
+            with urllib.request.urlopen(f"http://{ip}:{ESP_HTTP_PORT}/api/status", timeout=1.5) as r:
+                if b"esp_version" in r.read():
+                    _esp_found.update(ip=ip, t=time.monotonic())
+                    return ip
+        except OSError:
+            pass
+    _esp_found["ip"] = None
+    raise IOError("The drone's ESP32 was not found.\n"
+                  f"  - Is the drone powered (ESP32 LED on)?\n"
+                  f"  - Is this laptop on the same Wi-Fi as the ESP32 (your hotspot), or on\n"
+                  f"    the drone's own network 'Lattice-Drone' (password lattice123)?\n"
+                  f"  - Tried: {ESP_NAME}" + (f" -> {', '.join(tried)}" if tried else " (name not found)")
+                  + f", {ESP_AP_IP}")
+
+
 def open_link(target: str):
     """'esp' for the ESP32's Wi-Fi network, 'udp:PORT' to just listen, else a
     serial port path (speed detected)."""
     if target == "esp":
-        return UdpLink(APP_UDP_PORT, (ESP_IP, ESP_UDP_PORT))
+        return UdpLink(APP_UDP_PORT, (find_esp(force=True), ESP_UDP_PORT))
     if target.startswith("udp"):
         port = int(target.split(":", 1)[1]) if ":" in target else APP_UDP_PORT
         return UdpLink(port)
@@ -404,13 +497,23 @@ class EspClient:
     CHUNK = 32768
 
     def __init__(self, host=None, port=None, timeout=3.0):
-        self.base = f"http://{host or ESP_IP}:{port or ESP_HTTP_PORT}"
+        self.host = host                 # None: find the ESP32 (find_esp)
+        self.port = port or ESP_HTTP_PORT
         self.timeout = timeout
+
+    @property
+    def base(self):
+        return f"http://{self.host or find_esp()}:{self.port}"
 
     def _get(self, path, method="GET"):
         req = urllib.request.Request(self.base + path, method=method)
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            return r.read(), dict(r.headers)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return r.read(), dict(r.headers)
+        except OSError:
+            if not self.host:
+                forget_esp()             # look again next time (hotspot gave it a new address?)
+            raise
 
     def status(self):
         return json.loads(self._get("/api/status")[0])
@@ -467,7 +570,9 @@ class FlightLog:
         if raw[:8] != b"LTLOG001":
             raise ValueError("not a Lattice log (missing LTLOG001 header)")
         self.version, self.session, self.esp_start_ms, self.flags = struct.unpack_from("<IIII", raw, 8)
-        rows, hbs, events, infos = [], [], {}, []
+        rows, hbs, events, infos, texts = [], [], {}, [], []
+        last_t = 0.0
+        joiner = TextLines()
         self.params = {}
         self.bad = 0
         wrap = 0
@@ -503,6 +608,15 @@ class FlightLog:
                              m.roll, m.pitch, m.throttle, *m.motor_us, m.count])
             elif isinstance(m, Heartbeat):
                 hbs.append((m.uptime_ms / 1000.0, m))
+                last_t = m.uptime_ms / 1000.0
+            elif isinstance(m, Text):
+                done = joiner.feed(m)
+                if done is None:
+                    continue
+                if texts and texts[-1][2]:          # the previous line was redrawn by this one
+                    texts[-1] = (last_t, done[0], done[1])
+                else:
+                    texts.append((last_t, done[0], done[1]))
             elif isinstance(m, Event):
                 events[(m.seq, m.time_ms)] = m
             elif isinstance(m, Param):
@@ -513,6 +627,7 @@ class FlightLog:
         self.heartbeats = hbs
         self.events = sorted(events.values(), key=lambda e: e.time_ms)
         self.infos = infos
+        self.texts = [(t, s) for t, s, _ in texts]   # (board s, line): the start-up checks
         self.flights = self._flights()
 
     def col(self, name):

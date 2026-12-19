@@ -39,7 +39,7 @@
 #define TL_UART_ESP             HAL_UART_2
 #define TL_UART_USB             HAL_UART_0
 #define TL_BAUD                 250000U     /* UART2; UART0 stays at 115200 */
-#define TL_PROTO_VERSION        2U          /* 2: events, two ports at once  */
+#define TL_PROTO_VERSION        3U          /* 2: events, two ports; 3: link from power-on, TEXT */
 
 #define TL_SYNC1                0xA5U
 #define TL_SYNC2                0x5AU
@@ -55,6 +55,10 @@
 
 #define TL_STATE_NOT_SAFE       5U          /* after orchestrator_state_t values */
 #define TL_STATUS_NOT_RUNNING   4U          /* ACK: flight control not started  */
+#define TL_STATE_STARTING       6U          /* self-test running, flight control not yet */
+#define TL_STATUS_STARTING      11U         /* ACK: wait, the self-test is still running */
+#define TL_TEXT_MAX             60U         /* chars per TEXT frame                       */
+#define TL_STARTUP_POLL_MS      1U          /* service the link this often in the self-test */
 
 /* UART0 queue limits (bytes already waiting).  A console message on UART0
  * waits for the queue first: 160 bytes = 14 ms worst case, only right after
@@ -67,6 +71,7 @@ enum
     TL_HEARTBEAT    = 0x01,
     TL_SAMPLE       = 0x02,
     TL_EVENT        = 0x03,
+    TL_TEXT         = 0x04,
     TL_PARAM        = 0x10,
     TL_ACK          = 0x11,
     TL_FLASH_INFO_R = 0x20,
@@ -127,7 +132,16 @@ static struct
 {
     bool     initialised;
     bool     not_safe;              /* self-test failed: no flight control */
+    bool     starting;              /* self-test still running              */
+    uint8_t  startup_step;          /* which check (1 ESC .. 6 motors, 7 done) */
     uint8_t  fail_mask;             /* TL_FAIL_* of the self-test           */
+    uint32_t last_poll_ms;
+
+    /* console text -> TEXT frames */
+    char     text[TL_TEXT_MAX];
+    uint8_t  text_len;
+    bool     text_cr;               /* a bare CR came: the next char decides */
+    bool     text_open;             /* last TEXT frame said "continued"       */
 
     port_t   port[P_COUNT];
     uint8_t  reply;                 /* port of the request being handled    */
@@ -284,10 +298,14 @@ static bool send_param_to(uint8_t p, uint16_t id, bool reply)
 static void send_heartbeat(uint32_t now_ms)
 {
     orchestrator_status_t st;
-    uint32_t tick_max, late_max;
+    uint32_t tick_max = 0, late_max = 0;
 
-    orchestrator_get_status(&st);
-    orchestrator_take_loop_stats(&tick_max, &late_max);
+    memset(&st, 0, sizeof(st));
+    if (!g.starting && !g.not_safe)         /* the orchestrator exists only after the self-test */
+    {
+        orchestrator_get_status(&st);
+        orchestrator_take_loop_stats(&tick_max, &late_max);
+    }
 
     uint8_t flags = (uint8_t)((st.armed   ? 0x01U : 0U) |
                               (st.imu_ok  ? 0x02U : 0U) |
@@ -295,23 +313,24 @@ static void send_heartbeat(uint32_t now_ms)
                               (st.baro_ok ? 0x08U : 0U) |
                               (orchestrator_is_airborne()      ? 0x10U : 0U) |
                               (orchestrator_level_cal_active() ? 0x20U : 0U));
-    if (g.not_safe)
+    if (g.not_safe || g.starting)
         flags = 0;                          /* orchestrator never started */
 
     tx_begin(TL_HEARTBEAT);
     put_u8(TL_PROTO_VERSION);
-    put_u8(g.not_safe ? TL_STATE_NOT_SAFE : (uint8_t)st.state);
+    put_u8(g.starting ? TL_STATE_STARTING : g.not_safe ? TL_STATE_NOT_SAFE : (uint8_t)st.state);
     put_u8(flags);
     put_u8(g.fail_mask);
     put_u32(now_ms);
     uint8_t rate_at = g.tx_len;             /* per port: its own sample rate */
     put_u16(0);
-    put_u16(params_count());
+    put_u16(g.starting ? 0U : params_count());
     put_u16(tick_max > 65535U ? 65535U : (uint16_t)tick_max);
     put_u16(late_max > 65535U ? 65535U : (uint16_t)late_max);
     put_u16(g.tx_dropped);
     put_u16(g.rx_bad);
     put_u16(events_latest());
+    put_u8(g.startup_step);
 
     for (uint8_t p = 0; p < P_COUNT; p++)
     {
@@ -326,6 +345,8 @@ static void send_heartbeat(uint32_t now_ms)
 
 static void send_samples(void)
 {
+    if (g.starting || g.not_safe)
+        return;                             /* no control loop, nothing to sample */
     orchestrator_tuning_t t;
     bool built = false;
 
@@ -480,6 +501,13 @@ static void handle_frame(uint8_t type, const uint8_t *p, uint8_t len)
         if (from < oldest) from = oldest;
         if (from > latest) from = (uint16_t)(latest + 1U);
         g.port[g.reply].ev_sent = (uint16_t)(from - 1U);    /* send_events() replays */
+        return;
+    }
+
+    /* Self-test still running: answer PING, ask for patience otherwise. */
+    if (g.starting && type != TL_PING)
+    {
+        (void)send_ack(type, TL_STATUS_STARTING, 0);
         return;
     }
 
@@ -676,6 +704,8 @@ static void rx_byte(uint8_t p, uint8_t b, uint32_t now_ms)
  * on later passes if the queue is full. */
 static void level_service(void)
 {
+    if (g.starting || g.not_safe)
+        return;
     uint32_t seq;
     orchestrator_level_result_t r = orchestrator_level_cal_result(&seq);
 
@@ -714,6 +744,8 @@ static void level_service(void)
 
 void tune_link_init(void)
 {
+    if (g.initialised)
+        return;                             /* already up since the start of the self-test */
     memset(&g, 0, sizeof(g));
     for (uint8_t p = 0; p < P_COUNT; p++)
     {
@@ -738,8 +770,100 @@ void tune_link_init(void)
 
 void tune_link_set_not_safe(uint8_t fail_mask)
 {
+    g.starting = false;
     g.not_safe = true;
     g.fail_mask = fail_mask;
+}
+
+void tune_link_begin_startup(void)
+{
+    tune_link_init();
+    g.starting = true;
+    g.startup_step = 0;
+    g.last_hb_ms = (uint32_t)hal_time_ms();
+    send_heartbeat(g.last_hb_ms);           /* before any TEXT: the ESP32 opens its log on it */
+}
+
+void tune_link_startup_step(uint8_t step, uint8_t fail_mask)
+{
+    g.startup_step = step;
+    g.fail_mask = fail_mask;
+}
+
+void tune_link_startup_poll(void)
+{
+    if (!g.initialised || !g.starting)
+        return;
+    uint32_t now = (uint32_t)hal_time_ms();
+    if ((uint32_t)(now - g.last_poll_ms) < TL_STARTUP_POLL_MS)
+        return;
+    g.last_poll_ms = now;
+
+    /* Nobody else reads UART0 during the self-test: app frames from USB. */
+    uint8_t buf[32];
+    int n = hal_uart_read(TL_UART_USB, buf, sizeof(buf), 0);
+    for (int i = 0; i < n; i++)
+        (void)tune_link_feed_usb(buf[i]);
+    tune_link_service();
+}
+
+void tune_link_set_running(void)
+{
+    tune_link_init();
+    g.starting = false;
+    g.startup_step = 7U;
+    (void)orchestrator_level_cal_result(&g.level_seq);
+}
+
+/* One TEXT frame per console line (longer lines: several frames).
+ * flags bit0: the line ended with a bare CR, so the next line redraws it
+ * (the stick test's live display).  bit1: the line continues in the next
+ * TEXT frame (it was longer than TL_TEXT_MAX). */
+static void text_flush(uint8_t flags)
+{
+    /* Nothing buffered: send nothing, unless a continued line must be closed
+     * (it was exactly TL_TEXT_MAX long): then an empty frame ends it. */
+    if (g.text_len == 0U && (!g.text_open || (flags & 2U) != 0U))
+        return;
+    tx_begin(TL_TEXT);
+    put_u8(flags);
+    for (uint8_t i = 0; i < g.text_len; i++)
+        put_u8((uint8_t)g.text[i]);
+    tx_finish();
+    /* Blocking write: text comes only from the self-test / fault summary
+     * (no control loop running), and a dropped part would break the line. */
+    for (uint8_t p = 0; p < P_COUNT; p++)
+        if (port_listening(p))
+            (void)hal_uart_write(g_uart[p], g.tx, (uint32_t)g.tx_len + 2U);
+    g.text_len = 0;
+    g.text_open = (flags & 2U) != 0U;
+}
+
+void tune_link_text(const char *s, uint32_t len)
+{
+    if (!g.initialised || s == NULL)
+        return;
+    for (uint32_t i = 0; i < len; i++)
+    {
+        char c = s[i];
+        if (g.text_cr)
+        {
+            g.text_cr = false;
+            if (c == '\n')
+            {
+                text_flush(0U);
+                continue;
+            }
+            text_flush(1U);                 /* bare CR: a redrawn line follows */
+        }
+        if (c == '\r') { g.text_cr = true; continue; }
+        if (c == '\n') { text_flush(0U); continue; }
+        if ((uint8_t)c < 0x20U || (uint8_t)c > 0x7EU)
+            continue;
+        g.text[g.text_len++] = c;
+        if (g.text_len >= TL_TEXT_MAX)
+            text_flush(2U);                 /* continued in the next frame */
+    }
 }
 
 bool tune_link_feed_usb(uint8_t b)

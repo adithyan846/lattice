@@ -52,7 +52,8 @@ static void fault_loop(const preflight_result_t *result)
     gcs_link_init();
     gcs_link_set_standalone(true);
 
-    /* The PID tuner answers too, so its app shows WHY instead of "no board". */
+    /* The PID tuner answers too, so its app shows WHY instead of "no board".
+     * (Already running since the start of the self-test; this is a no-op.) */
     tune_link_init();
     events_post(EV_CRITICAL, EV_SELFTEST_FAIL,
         (uint16_t)((result->esc  == PREFLIGHT_FAIL ? TL_FAIL_ESC  : 0U) |
@@ -117,7 +118,7 @@ int main(void)
         param_store_info(&si);
         events_post(EV_INFO, EV_BOOT, 2U, si.saved ? (int32_t)si.loaded : -1);
     }
-    tune_link_init();       /* PID tuner on UART2 (ESP32 Wi-Fi bridge) */
+    tune_link_set_running();/* the link has run since power-on (self-test); now normal service */
 
     last_led_ms = (uint32_t)hal_time_ms();
 

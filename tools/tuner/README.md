@@ -6,7 +6,8 @@ with an automatic health check — over the drone's own Wi-Fi or a USB cable.
 ```
             ┌──────────── drone ────────────┐
  laptop ─Wi-Fi─  ESP32  ──UART2──  ARIES v3 (flight controller)
- (app)          "Lattice-Drone"     │
+ (app)  your hotspot │  lattice-drone.local
+        (or the drone's own network "Lattice-Drone")
                 logs every flight   └─ saves parameters in its own flash
  laptop ─USB cable──────────────── ARIES v3   (no ESP32 needed, max 100 Hz)
 ```
@@ -33,11 +34,25 @@ make flash
 The board resets itself into the loader; no button press needed.
 
 ### ESP32 (on the drone) — from any laptop with the Arduino IDE
-1. Open `tools/tuner/lattice_esp32/lattice_esp32.ino`.
-2. **Tools → Board → ESP32 Dev Module** (ESP32 core 2.0.x or 3.x).
-3. **Tools → Partition Scheme → "No OTA (2MB APP/2MB SPIFFS)"** — gives the
+1. **Your Wi-Fi:** copy `tools/tuner/lattice_esp32/wifi_secrets.example.h` to
+   `wifi_secrets.h` in the same folder and put in the name and password of the
+   Wi-Fi the laptop uses (e.g. your phone hotspot). It must be **2.4 GHz**.
+   `wifi_secrets.h` is never committed, so the password stays on your laptop.
+   (Skip this step and the ESP32 always makes its own network instead.)
+2. Open `tools/tuner/lattice_esp32/lattice_esp32.ino`.
+3. **Tools → Board → ESP32 Dev Module** (ESP32 core 2.0.x or 3.x).
+4. **Tools → Partition Scheme → "No OTA (2MB APP/2MB SPIFFS)"** — gives the
    logs ~2 MB. (With another scheme the logger still runs but has less space.)
-4. Upload. No extra libraries are needed.
+5. Upload. No extra libraries are needed.
+
+Command line instead of the IDE (official 64-bit `arduino-cli`; the snap
+version cannot install the ESP32 tools):
+```
+arduino-cli core install esp32:esp32@2.0.17 --additional-urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+arduino-cli compile -b esp32:esp32:esp32:PartitionScheme=no_ota tools/tuner/lattice_esp32
+arduino-cli upload  -b esp32:esp32:esp32:PartitionScheme=no_ota -p /dev/ttyUSB0 tools/tuner/lattice_esp32
+```
+(Check which ttyUSB is the ESP32: it is the "CP2102" one, the ARIES is "CP2102N".)
 
 Wiring (3.3 V logic, common ground):
 
@@ -56,15 +71,21 @@ Mount the ESP32's antenna away from the RC receiver's antennas.
 
 1. **Transmitter ON first**, then power the drone (the board's self-test needs
    the receiver; without it the app shows **NOT SAFE: Receiver**).
-2. On the laptop join the Wi-Fi **Lattice-Drone**, password **lattice123**.
-   (Your laptop has no internet while joined.)
-3. Open **Lattice PID Tuner** → Link **"Wi-Fi: drone network 'Lattice-Drone'"**
-   → **Connect**.
+2. **Hotspot ON, laptop on it, then power the drone.** At power-on the ESP32
+   joins the Wi-Fi from `wifi_secrets.h` (your laptop keeps its internet).
+   If that Wi-Fi is not there within 15 s it makes its own network
+   **Lattice-Drone** (password **lattice123**) — then join that one instead
+   (no internet while joined). To switch back, power-cycle the drone with the
+   hotspot on.
+3. Open **Lattice PID Tuner** → Link **"Wi-Fi: drone's ESP32"** → **Connect**.
+   The app finds the ESP32 by itself (`lattice-drone.local`, else 192.168.4.1).
    *Without the ESP32:* plug the ARIES's USB cable and pick its `/dev/ttyUSB…`.
 
 The badge shows **DISARMED** (green) / **ARMED** (red) / **NOT SAFE** (red,
-with the reason). Tip: <http://192.168.4.1> also shows the drone's status in
-any browser, e.g. on a phone.
+with the reason). Tip: <http://lattice-drone.local> (or <http://192.168.4.1>
+on the drone's own network) shows the drone's status in any browser. Phones
+often cannot open `.local` names: the ESP32's address is also listed under the
+hotspot's "connected devices".
 
 ---
 
@@ -134,7 +155,8 @@ fills up the **oldest** log is deleted.
 | Problem | Fix |
 |---|---|
 | **NOT SAFE: Receiver** | Transmitter on and bound, then press RESET on the ARIES (or re-power). |
-| "No answer yet" over Wi-Fi | Laptop joined **Lattice-Drone**? ESP32 LED solid? Try <http://192.168.4.1>. |
+| "ESP32 was not found" | Drone powered? Laptop on the same Wi-Fi as the ESP32? Hotspot set to 2.4 GHz? Was the hotspot on **before** the drone powered up (else the ESP32 made "Lattice-Drone" — join that)? |
+| "No answer yet" over Wi-Fi | The ESP32 answers but the ARIES does not: check ARIES power and the UART2 wires. |
 | "No answer yet" over USB | Close Lattice GCS / picocom (one program per port); right `/dev/ttyUSB…`? |
 | "Board firmware speaks protocol N" | Board and app are from different versions: `make flash` and update the app. |
 | *Save to board* disabled | Only when connected, disarmed and not NOT SAFE. |

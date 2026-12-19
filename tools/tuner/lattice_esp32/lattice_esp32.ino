@@ -4,8 +4,12 @@
 //
 //  ARIES UART2 --250000 8N1--> ESP32 Serial2 (GPIO16 RX2 / GPIO17 TX2)
 //
-//  * Makes its own Wi-Fi network "Lattice-Drone" (password lattice123).
-//    The laptop joins it; the ESP32 is always 192.168.4.1.
+//  * Wi-Fi: at power-on it joins YOUR network (the laptop's Wi-Fi / phone
+//    hotspot) named in wifi_secrets.h, and is found as lattice-drone.local.
+//    If that network is not there within 15 s it makes its own network
+//    "Lattice-Drone" (password lattice123) instead, address 192.168.4.1.
+//    Copy wifi_secrets.example.h to wifi_secrets.h and fill it in (that file
+//    is not committed).  The network must be 2.4 GHz.
 //  * Live link for the Lattice PID Tuner app: UDP port 14561.  Every frame from
 //    the ARIES goes to the app; app commands go to the ARIES.
 //  * Flight logger: everything the ARIES sends is saved in the ESP32's flash
@@ -13,8 +17,8 @@
 //      - heartbeats (5 Hz), events/errors and parameter lists: always
 //      - fast samples at 50 Hz from 10 s BEFORE arming until 3 s after disarm
 //    When the flash is nearly full the OLDEST session file is deleted.
-//  * Web page http://192.168.4.1/ shows the status from any phone or laptop;
-//    the app downloads the logs through http://192.168.4.1/api/...
+//  * Web page http://lattice-drone.local/ (or http://192.168.4.1/ on its own
+//    network) shows the status; the app downloads the logs through /api/...
 //
 //  The data format is the ARIES tuner protocol (app/src/tune_link.h); log files
 //  are that frame stream after a 32-byte header ("LTLOG001"), so a future SD
@@ -24,7 +28,7 @@
 //    Board ........... ESP32 Dev Module   (ESP32 core 2.0.x or 3.x)
 //    Partition Scheme  No OTA (2MB APP/2MB SPIFFS)    <- gives the logs ~2 MB
 //    Upload Speed .... 921600 (or 115200 if uploads fail)
-//    Only built-in libraries are used: WiFi, WiFiUdp, WebServer, LittleFS.
+//    Only built-in libraries are used: WiFi, WiFiUdp, WebServer, LittleFS, ESPmDNS.
 //
 //  WIRING (3.3 V logic, common GND)
 //    ESP32 GPIO16 (RX2) <- ARIES UART2 TX
@@ -40,12 +44,23 @@
 #include <WiFiUdp.h>
 #include <WebServer.h>
 #include <LittleFS.h>
+#include <ESPmDNS.h>
+
+#if __has_include("wifi_secrets.h")
+#include "wifi_secrets.h"                  // WIFI_SSID / WIFI_PASSWORD (not committed)
+#endif
+#ifndef WIFI_SSID
+#define WIFI_SSID     ""                   // empty: always make our own network
+#define WIFI_PASSWORD ""
+#endif
 
 // ------------------------------- settings -----------------------------------
 static const char    *AP_SSID        = "Lattice-Drone";
 static const char    *AP_PASSWORD    = "lattice123";     // at least 8 characters
 static const int      AP_CHANNEL     = 6;
-static const char    *ESP_VERSION    = "1.0";
+static const char    *ESP_VERSION    = "1.2";
+static const char    *MDNS_NAME      = "lattice-drone";  // -> lattice-drone.local
+static const uint32_t STA_WAIT_MS    = 15000;            // try the user's Wi-Fi this long at power-on
 
 static const uint32_t LINK_BAUD      = 250000;           // = TL_BAUD in tune_link.c
 static const int      RX2_PIN        = 16;
@@ -68,7 +83,8 @@ static const size_t   MAX_CHUNK      = 32768;            // per download request
 
 // --------------------------- protocol constants -----------------------------
 static const uint8_t SYNC1 = 0xA5, SYNC2 = 0x5A;
-static const uint8_t T_HEARTBEAT = 0x01, T_SAMPLE = 0x02, T_EVENT = 0x03;
+static const uint8_t T_HEARTBEAT = 0x01, T_SAMPLE = 0x02, T_EVENT = 0x03, T_TEXT = 0x04;
+static const uint8_t ST_STARTING = 6;                     // board self-test still running
 static const uint8_t T_ACK = 0x11;
 static const uint8_t T_PING = 0x81, T_PARAM_LIST = 0x82, T_STREAM = 0x85, T_EVENTS_GET = 0x8C;
 static const uint8_t T_LOGINFO = 0x40;                   // written by this logger only
@@ -99,7 +115,48 @@ struct App {
   uint8_t   buf[1400];
   size_t    len = 0;
   uint32_t  first_ms = 0;
+  uint32_t  rx_packets = 0;                    // UDP packets received from any app
 } app;
+
+static char board_text[64] = "";              // newest self-test line from the board
+// This session's start-up messages (TEXT frames), replayed to an app that
+// connects later.  A redrawn line (stick test) replaces the previous one.
+// A line longer than 60 characters comes as several frames (flags bit1 =
+// continued), so the bookkeeping is per line, not per frame.
+static uint8_t  st_buf[4096];
+static size_t   st_len = 0;
+static size_t   st_line = 0;                   // start of the line being received
+static size_t   st_prev_line = 0;              // start of the last complete line
+static bool     st_prev_redraw = false;        // ... which the next line replaces
+static bool     st_in_line = false;            // inside a continued line
+static bool     st_full = false;               // store full: keep no more (no fragments)
+
+static void startup_text_reset() {
+  st_len = st_line = st_prev_line = 0;
+  st_prev_redraw = st_in_line = st_full = false;
+}
+
+static void startup_text_store(const uint8_t *f, size_t n, uint8_t flags) {
+  if (!st_in_line) {                           // a new line starts
+    if (st_prev_redraw) st_len = st_prev_line; // it redraws the previous one
+    st_line = st_len;
+  }
+  if (st_full) return;
+  if (st_len + n > sizeof(st_buf)) {           // full: keep the first 4 KB of whole lines
+    st_len = st_line;                          // drop the part of this line already stored
+    st_full = true;
+    return;
+  }
+  memcpy(st_buf + st_len, f, n);
+  st_len += n;
+  st_in_line = flags & 2;
+  if (!st_in_line) {                           // line complete
+    st_prev_line = st_line;
+    st_prev_redraw = flags & 1;
+  }
+}
+static bool wifi_sta = false;                  // true: on the user's network; false: own network
+static String wifi_ip() { return wifi_sta ? WiFi.localIP().toString() : WiFi.softAPIP().toString(); }
 
 struct Log {
   bool     fs_ok = false;
@@ -274,6 +331,7 @@ static void log_close() {
 
 // New session file: on the first heartbeat and whenever the ARIES restarts.
 static void log_open_session(uint32_t board_uptime_ms) {
+  startup_text_reset();                        // new board session: new start-up messages
   if (!lg.fs_ok) return;
   log_close();
   snprintf(lg.name, sizeof(lg.name), "%05u.ltl", (unsigned)lg.next_num++);
@@ -324,6 +382,9 @@ static void on_board_frame(const uint8_t *f, size_t n) {
   uint8_t type = f[2], len = f[3];
   const uint8_t *p = f + 4;
   board.frames++;
+  // The app's STREAM is answered by us (we ask the board for BOARD_STREAM_HZ),
+  // so every STREAM ack from the board is for our own request: keep it here.
+  if (type == T_ACK && len >= 1 && p[0] == T_STREAM) return;
   app_forward(f, n);
 
   if (type == T_HEARTBEAT && len >= 20) {
@@ -333,6 +394,8 @@ static void on_board_frame(const uint8_t *f, size_t n) {
     board.seen = true;
     board.last_hb_ms = millis();
     board.uptime_ms = up;
+    if (board.state == ST_STARTING && p[1] != ST_STARTING && !first && !restarted)
+      send_to_board(T_PARAM_LIST, nullptr, 0);   // self-test done: parameters exist now -> log them
     board.state = p[1];
     board.flags = p[2];
     board.stream_hz = get_u16(p + 8);
@@ -368,6 +431,14 @@ static void on_board_frame(const uint8_t *f, size_t n) {
     return;
   }
 
+  if (type == T_TEXT && len >= 1) {            // keep the newest line for the status page
+    if (len > 1) {                             // (an empty frame only closes a long line)
+      size_t m = len - 1 < sizeof(board_text) - 1 ? len - 1 : sizeof(board_text) - 1;
+      memcpy(board_text, p + 1, m);
+      board_text[m] = 0;
+    }
+    startup_text_store(f, n, p[0]);
+  }
   if (type == T_ACK && len >= 1 && p[0] == T_PING) return;   // our own 1 Hz pings
   wbuf_put(f, n);                              // events, params, acks, store status ...
 }
@@ -410,9 +481,19 @@ static void poll_app() {
   uint8_t buf[512];
   int n = udp.read(buf, sizeof(buf));
   if (n <= 0) return;
+  app.rx_packets++;
   if (!app.active || app.ip != udp.remoteIP() || app.port != udp.remotePort()) {
     app.ip = udp.remoteIP(); app.port = udp.remotePort();
     Serial.printf("[app] connected from %s:%u\n", app.ip.toString().c_str(), app.port);
+    app.active = true;
+    // Replay this session's start-up messages so the app sees them all.
+    size_t i = 0;
+    while (i + 6 <= st_len) {
+      size_t fl = 6 + st_buf[i + 3];
+      if (i + fl > st_len) break;
+      app_forward(st_buf + i, fl);
+      i += fl;
+    }
   }
   app.active = true;
   app.last_ms = millis();
@@ -432,25 +513,40 @@ static void poll_app() {
 
 // ------------------------------- web interface -------------------------------
 static const char *state_name(uint8_t s) {
-  static const char *names[] = {"BOOT", "CALIBRATING", "DISARMED", "ARMED", "FAILSAFE", "NOT_SAFE"};
-  return s < 6 ? names[s] : "?";
+  static const char *names[] = {"BOOT", "CALIBRATING", "DISARMED", "ARMED", "FAILSAFE", "NOT_SAFE", "STARTING"};
+  return s < 7 ? names[s] : "?";
+}
+
+// Board text for JSON / HTML: keep letters, digits and plain punctuation only.
+static String safe_text(const char *t) {
+  String o;
+  for (; *t; t++) {
+    char c = *t;
+    if (c == '"' || c == '\\' || c == '<' || c == '>' || c == '&') c = ' ';
+    o += c;
+  }
+  return o;
 }
 
 static bool board_connected() { return board.seen && millis() - board.last_hb_ms < 2000; }
 
 static void h_status() {
-  char js[640];
+  char js[800];
   snprintf(js, sizeof(js),
     "{\"esp_version\":\"%s\",\"esp_uptime_s\":%lu,"
-    "\"board\":{\"connected\":%s,\"state\":\"%s\",\"armed\":%s,\"uptime_s\":%lu,\"stream_hz\":%u,\"frames\":%lu,\"bad_crc\":%lu},"
+    "\"board\":{\"connected\":%s,\"state\":\"%s\",\"armed\":%s,\"uptime_s\":%lu,\"stream_hz\":%u,\"frames\":%lu,\"bad_crc\":%lu,\"text\":\"%s\"},"
     "\"log\":{\"current\":\"%s\",\"bytes\":%lu,\"flights\":%lu,\"recording\":%s,\"full\":%s,\"fs_total\":%lu,\"fs_free\":%lu},"
-    "\"app\":{\"connected\":%s}}",
+    "\"app\":{\"connected\":%s,\"rx_packets\":%lu},"
+    "\"wifi\":{\"mode\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%d}}",
     ESP_VERSION, (unsigned long)(millis() / 1000),
     board_connected() ? "true" : "false", state_name(board.state), (board.flags & 1) ? "true" : "false",
     (unsigned long)(board.uptime_ms / 1000), board.stream_hz, (unsigned long)board.frames, (unsigned long)board.bad_crc,
+    safe_text(board_text).c_str(),
     lg.name, (unsigned long)(lg.bytes + lg.wlen), (unsigned long)lg.flights, lg.in_flight ? "true" : "false",
     lg.full ? "true" : "false", (unsigned long)LittleFS.totalBytes(), (unsigned long)fs_free(),
-    app.active ? "true" : "false");
+    app.active ? "true" : "false", (unsigned long)app.rx_packets,
+    wifi_sta ? "station" : "own_network", wifi_sta ? WIFI_SSID : AP_SSID, wifi_ip().c_str(),
+    wifi_sta ? (int)WiFi.RSSI() : 0);
   server.send(200, "application/json", js);
 }
 
@@ -534,22 +630,25 @@ static void h_root() {
     "<h2>Lattice Drone</h2><table>"
     "<tr><td>Flight controller</td><td class=%s>%s</td></tr>"
     "<tr><td>State</td><td>%s</td></tr>"
+    "<tr><td>Board says</td><td><code>%s</code></td></tr>"
     "<tr><td>Board uptime</td><td>%lu s</td></tr>"
     "<tr><td>Recording</td><td>%s</td></tr>"
     "<tr><td>Current log</td><td>%s (%lu KB, %lu flights)</td></tr>"
     "<tr><td>Storage free</td><td class=%s>%lu of %lu KB%s</td></tr>"
     "<tr><td>Link errors</td><td>%lu bad frames of %lu</td></tr>"
     "<tr><td>Tuner app</td><td>%s</td></tr>"
+    "<tr><td>Wi-Fi</td><td>%s %s (%s)</td></tr>"
     "</table><p>Open the <b>Lattice PID Tuner</b> app on the laptop to see live data and download logs.</p>"
     "<p style='color:#888'>ESP32 firmware %s</p></body></html>",
     board_connected() ? "ok" : "bad", board_connected() ? "connected" : "NO DATA - check wiring/power",
-    state_name(board.state), (unsigned long)(board.uptime_ms / 1000),
+    state_name(board.state), safe_text(board_text).c_str(), (unsigned long)(board.uptime_ms / 1000),
     lg.in_flight ? "FLIGHT" : "idle (pre-arm buffer)",
     lg.name[0] ? lg.name : "-", (unsigned long)((lg.bytes + lg.wlen) / 1024), (unsigned long)lg.flights,
     lg.full ? "bad" : "ok", (unsigned long)(fs_free() / 1024), (unsigned long)(LittleFS.totalBytes() / 1024),
     lg.full ? " - FULL" : "",
     (unsigned long)board.bad_crc, (unsigned long)board.frames,
-    app.active ? "connected" : "not connected", ESP_VERSION);
+    app.active ? "connected" : "not connected",
+    wifi_sta ? "joined" : "own network", wifi_sta ? WIFI_SSID : AP_SSID, wifi_ip().c_str(), ESP_VERSION);
   server.send(200, "text/html", page);
 }
 
@@ -587,10 +686,39 @@ void setup() {
     Serial.println("[log] LittleFS failed - check Partition Scheme (No OTA 2MB APP/2MB SPIFFS)");
   }
 
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASSWORD, AP_CHANNEL, 0, 2);
+  // Wi-Fi: join the user's network if it is there, else make our own.
+  WiFi.persistent(false);
+  if (strlen(WIFI_SSID) > 0) {
+    WiFi.mode(WIFI_STA);
+    WiFi.setHostname(MDNS_NAME);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    Serial.printf("[wifi] joining \"%s\" ...\n", WIFI_SSID);
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < STA_WAIT_MS) {
+      int avail = Serial2.available();          // don't let the ARIES data overflow meanwhile
+      while (avail-- > 0) Serial2.read();
+      digitalWrite(LED_PIN, (millis() / 100) % 2);
+      delay(20);
+    }
+    wifi_sta = WiFi.status() == WL_CONNECTED;
+  }
+  if (wifi_sta) {
+    WiFi.setAutoReconnect(true);               // hotspot off and on again -> rejoins by itself
+    Serial.printf("[wifi] joined \"%s\", address %s, signal %d dBm\n", WIFI_SSID,
+                  WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
+  } else {
+    if (strlen(WIFI_SSID) > 0) Serial.printf("[wifi] \"%s\" not found - making own network\n", WIFI_SSID);
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(AP_SSID, AP_PASSWORD, AP_CHANNEL, 0, 2);
+    Serial.printf("[wifi] own network \"%s\", address %s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
+  }
   WiFi.setSleep(false);
-  Serial.printf("[wifi] network \"%s\", address %s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
+  if (MDNS.begin(MDNS_NAME)) {
+    MDNS.addService("http", "tcp", 80);
+    MDNS.addService("lattice", "udp", UDP_PORT);
+    Serial.printf("[wifi] name %s.local\n", MDNS_NAME);
+  }
 
   udp.begin(UDP_PORT);
   server.on("/", HTTP_GET, h_root);
@@ -622,14 +750,14 @@ void loop() {
 
   // 3. app link
   poll_app();
-  if (app.active && now - app.last_ms > APP_TIMEOUT_MS) {
+  if (app.active && millis() - app.last_ms > APP_TIMEOUT_MS) {   // fresh millis(): last_ms may be newer than `now`
     app.active = false; app.len = 0;
     Serial.println("[app] disconnected");
   }
-  if (app.len > 0 && now - app.first_ms >= 20) app_flush();
+  if (app.len > 0 && millis() - app.first_ms >= 20) app_flush();
 
   // 4. logger
-  if (lg.wlen > 0 && now - lg.last_flush_ms >= FLUSH_MS) log_flush();
+  if (lg.wlen > 0 && millis() - lg.last_flush_ms >= FLUSH_MS) log_flush();
 
   // 5. web
   server.handleClient();
@@ -646,10 +774,12 @@ void loop() {
   static uint32_t last_print = 0;
   if (now - last_print >= 10000) {
     last_print = now;
-    Serial.printf("[status] board %s %s, frames %lu bad %lu | log %s %lu B, flights %lu%s | free %lu KB | app %s\n",
+    Serial.printf("[status] board %s %s, frames %lu bad %lu | log %s %lu B, flights %lu%s | free %lu KB | app %s (%lu pkts) | wifi %s %s\n",
                   board_connected() ? "OK" : "NO DATA", state_name(board.state),
                   (unsigned long)board.frames, (unsigned long)board.bad_crc,
                   lg.name[0] ? lg.name : "-", (unsigned long)(lg.bytes + lg.wlen), (unsigned long)lg.flights,
-                  lg.full ? " FULL" : "", (unsigned long)(fs_free() / 1024), app.active ? "yes" : "no");
+                  lg.full ? " FULL" : "", (unsigned long)(fs_free() / 1024), app.active ? "yes" : "no",
+                  (unsigned long)app.rx_packets, wifi_sta ? (WiFi.status() == WL_CONNECTED ? "joined" : "LOST") : "own",
+                  wifi_ip().c_str());
   }
 }

@@ -4,7 +4,8 @@
     python3 tools/tuner/lattice_tuner.py
 
 Connects to the flight controller's link (app/src/tune_link.h) through
-  - Wi-Fi: join the drone's network "Lattice-Drone" (the ESP32 on the drone), or
+  - Wi-Fi: the ESP32 on the drone joins your Wi-Fi/phone hotspot (found as
+    lattice-drone.local), or makes its own network "Lattice-Drone", or
   - USB:   the ARIES board's own USB port (no extra hardware, up to 100 Hz).
 
 Tabs: Live & Tune (plots + parameters), Events (what the board reported),
@@ -33,7 +34,7 @@ APP_NAME = "Lattice PID Tuner"
 LOOP_HZ = 500
 STREAM_RATES = [50, 100, 125, 250]
 DEFAULT_RATE = 100
-ESP_ITEM = f"Wi-Fi: drone network 'Lattice-Drone' ({tp.ESP_IP})"
+ESP_ITEM = f"Wi-Fi: drone's ESP32 ({tp.ESP_IP or tp.ESP_NAME})"
 ESP_RATE = 100                          # the ESP32 sets its own stream rate
 
 WINDOWS_S = [5, 10, 20, 30]
@@ -636,6 +637,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _reset_session(self):
         self.last_hb = None
+        self.last_text = ""
         self.last_hb_time = 0.0
         self.last_ping = 0.0
         self.last_stream_req = 0.0
@@ -682,7 +684,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.port_box.setEnabled(False)
         self.btn_rescan.setEnabled(False)
         self.lbl_link.setText("Board found, loading parameters…" if target != "esp"
-                              else "Waiting for the drone… (is this laptop on the Wi-Fi 'Lattice-Drone'?)")
+                              else "Waiting for the drone over Wi-Fi…")
         self.connect_time = time.monotonic()
         self.events.clear()
         self._send(tp.cmd_ping())           # over Wi-Fi this also tells the ESP32 we are here
@@ -738,6 +740,10 @@ class MainWindow(QtWidgets.QMainWindow):
                         self._on_event(m)
                     elif isinstance(m, tp.StoreStatus):
                         self._on_store(m)
+                    elif isinstance(m, tp.Text):
+                        line = self.events.add_text(m)
+                        if line and line.strip():
+                            self.last_text = line.strip()
                     elif isinstance(m, tuple) and m[0] == "error":
                         self._disconnect(f"Link error: {m[1]}")
                         return
@@ -755,8 +761,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     self._set_state_label(None)
             elif now - self.connect_time > 4.0:
                 self.lbl_link.setText(
-                    "No answer yet. Over Wi-Fi: join the network 'Lattice-Drone' (password lattice123) "
-                    "and power the drone. Over USB: pick the ARIES port and check the firmware."
+                    "No answer yet. The ESP32 answers but the flight controller does not: "
+                    "check the ARIES is powered and the UART2 wires to the ESP32."
                     if self.target == "esp" else
                     "No answer yet — is the board powered and running the latest firmware?")
 
@@ -766,8 +772,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _keep_session(self, now):
         hb = self.last_hb
-        if hb.not_safe:
-            return              # no flight control: no parameters, no stream
+        if hb.not_safe or hb.starting:
+            return              # no flight control (yet): no parameters, no stream
         if hb.stream_hz != self._rate() and now - self.last_stream_req > 1.0:
             self._send(tp.cmd_stream(self._rate()))
             self.last_stream_req = now
@@ -796,8 +802,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self.list_requested = 0.0
             self.profile_sent = False
             self.prev_count = None
+            self.events.board_restarted()
             self._send(tp.cmd_events_get(1))
             self._send(tp.cmd_store_get())
+        if self.last_hb is not None and self.last_hb.starting and not hb.starting:
+            # Start-up checks finished: parameters and the board memory exist now.
+            self.list_requested = 0.0
+            self._send(tp.cmd_store_get())
+            if not hb.not_safe:
+                self.status.showMessage("Start-up checks finished — flight control running", 8000)
         if hb.proto != tp.PROTO_VERSION and self.last_hb is None:
             self.status.showMessage(f"Board firmware speaks protocol {hb.proto}, this app expects "
                                     f"{tp.PROTO_VERSION} — update the board (make flash) or the app", 0)
@@ -806,6 +819,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.params.set_armed(hb.armed)
         self._set_state_label(hb)
         self._set_profile_buttons()
+
+        if hb.starting:
+            fails = f"   FAILED so far: {', '.join(hb.fails)}." if hb.fails else ""
+            step = f"check {hb.startup_step}/6: {hb.step_text}" if 1 <= hb.startup_step <= 6 else hb.step_text
+            self.lbl_link.setText(f"Board starting — {step}.{fails}   Board says: “{self.last_text}”"
+                                  if self.last_text else f"Board starting — {step}.{fails}")
+            self.lbl_link.setToolTip("The board runs its start-up checks before flight control starts.\n"
+                                     "Follow every line in the Events tab → Board messages.")
+            return
 
         if hb.not_safe:
             fails = ", ".join(hb.fails) or "unknown item"
@@ -1212,7 +1234,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lbl_state.setText("")
             self.lbl_state.setStyleSheet("")
             return
-        if hb.not_safe:
+        if hb.starting:
+            text, bg = "STARTING", "#b06000"
+        elif hb.not_safe:
             text, bg = "NOT SAFE", "#c0392b"
         elif hb.armed:
             text, bg = "ARMED", "#c0392b"

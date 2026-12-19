@@ -21,15 +21,25 @@
  *   len <= 64
  *
  * BOARD -> PC
- *   0x01 HEARTBEAT 5 Hz, 20 bytes
+ *   0x01 HEARTBEAT 5 Hz, 23 bytes (from power-on: also during the self-test)
  *        u8 proto_version, u8 state (orchestrator_state_t, 5 = NOT_SAFE: the
- *        self-test failed and flight control never started),
+ *        self-test failed and flight control never started, 6 = STARTING:
+ *        the self-test is still running),
  *        u8 flags (bit0 armed, bit1 imu_ok, bit2 rc_link, bit3 baro_ok,
  *                  bit4 I-term active (airborne), bit5 level calibration running),
  *        u8 self-test FAILs (bit0 ESC, bit1 IMU, bit2 barometer, bit3 receiver),
  *        u32 uptime_ms, u16 stream_hz, u16 param_count,
  *        u16 tick_us_max, u16 late_us_max   (since the last heartbeat)
  *        u16 tx_dropped (samples that did not fit, total), u16 rx_bad_crc
+ *        u16 events_latest (newest event seq), u8 startup_step (self-test
+ *        check running: 1 ESC, 2 IMU, 3 barometer, 4 receiver, 5 sticks,
+ *        6 motor test, 7 finished)
+ *   0x03 EVENT  14 bytes: u32 time_ms, u16 seq, u8 severity, u8 code,
+ *        u16 aux, i32 value (events.h)
+ *   0x04 TEXT   u8 flags, char text[<= 60]: one line of the board's console
+ *        during the self-test.  flags bit0: the line ended with a bare CR, so
+ *        the next line redraws it (live stick display); bit1: the line goes
+ *        on in the next TEXT frame (lines longer than 60 characters).
  *   0x02 SAMPLE  at stream_hz, 58 bytes
  *        u32 count (control updates since boot; gaps = lost samples)
  *        u32 time_us
@@ -43,7 +53,8 @@
  *        i32 default, u8 decimals, u8 flags, char name[16] (NUL padded)
  *        values are real value * 10^decimals (see params.h)
  *   0x11 ACK  4 bytes: u8 cmd, u8 status (0 = ok, else param_status_t;
- *        4 = refused because the board is NOT_SAFE), u16 param id (or 0)
+ *        4 = refused because the board is NOT_SAFE, 11 = refused because the
+ *        self-test is still running), u16 param id (or 0)
  *
  * PC -> BOARD
  *   0x81 PING                       -> ACK
@@ -84,8 +95,26 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* After orchestrator_init() and params_init(). */
+/* Brings up UART2.  Safe to call more than once (later calls do nothing). */
 void tune_link_init(void);
+
+/* Power-on, right after the console UART: the link runs from here on, in the
+ * STARTING state (heartbeats, events, TEXT; commands except PING refused). */
+void tune_link_begin_startup(void);
+
+/* The self-test reports which check runs and what has FAILed so far. */
+void tune_link_startup_step(uint8_t step, uint8_t fail_mask);
+
+/* Called from the self-test's wait loops: services the link (at most once a
+ * millisecond), reading UART0 itself because gcs_link is not running yet. */
+void tune_link_startup_poll(void);
+
+/* Console text from the self-test -> TEXT frames (line buffered). */
+void tune_link_text(const char *s, uint32_t len);
+
+/* Self-test passed and flight control started (after orchestrator_init and
+ * params_init): normal service from here on. */
+void tune_link_set_running(void);
 
 #define TL_FAIL_ESC     0x01U
 #define TL_FAIL_IMU     0x02U

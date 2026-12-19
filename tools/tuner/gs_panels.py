@@ -88,16 +88,67 @@ class EventsPanel(QtWidgets.QWidget):
                                  "connect.")
         help_.setWordWrap(True)
         help_.setStyleSheet("color:#999")
+        # Board messages: the start-up checks' console, line by line.
+        self.lines = []
+        self._last_redraw = False
+        self._joiner = tp.TextLines()
+        self.console = QtWidgets.QPlainTextEdit()
+        self.console.setReadOnly(True)
+        self.console.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+        self.console.setPlaceholderText("The board's start-up checks appear here as they run "
+                                        "(from power-on, over Wi-Fi or USB).")
+        lbl_console = QtWidgets.QLabel("<b>Board messages</b> — start-up checks, live")
+        box = QtWidgets.QWidget()
+        bl = QtWidgets.QVBoxLayout(box)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.addWidget(lbl_console)
+        bl.addWidget(self.console, 1)
+        evbox = QtWidgets.QWidget()
+        el = QtWidgets.QVBoxLayout(evbox)
+        el.setContentsMargins(0, 0, 0, 0)
+        el.addLayout(top)
+        el.addWidget(self.table, 1)
+        split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        split.addWidget(evbox)
+        split.addWidget(box)
+        split.setSizes([400, 300])
+
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(help_)
-        lay.addLayout(top)
-        lay.addWidget(self.table, 1)
+        lay.addWidget(split, 1)
 
     def clear(self):
         self.seen.clear()
         self.rows.clear()
         self.table.setRowCount(0)
         self.summary.setText("No events yet.")
+
+    def add_text(self, t):
+        """A TEXT frame (tp.Text).  Returns the whole line once complete.  A
+        line after a redraw-line replaces it."""
+        done = self._joiner.feed(t)
+        if done is None:
+            return None
+        text, redraw = done
+        if self._last_redraw and self.lines:
+            self.lines[-1] = text
+            self.console.setPlainText("\n".join(self.lines))
+        else:
+            self.lines.append(text)
+            if len(self.lines) > 2000:
+                self.lines = self.lines[-1500:]
+                self.console.setPlainText("\n".join(self.lines))
+            else:
+                self.console.appendPlainText(text)
+        self._last_redraw = redraw
+        sb = self.console.verticalScrollBar()
+        sb.setValue(sb.maximum())
+        return text
+
+    def board_restarted(self):
+        if self.lines:
+            self._joiner = tp.TextLines()
+            self.add_text(tp.Text("----- board restarted -----", False))
 
     def add(self, ev, params_by_id=None):
         key = (ev.seq, ev.time_ms)
@@ -287,6 +338,10 @@ class LogsPanel(QtWidgets.QWidget):
         info_tabs.addTab(self.report, "Health check")
         info_tabs.addTab(self.ev_list, "Events")
         info_tabs.addTab(self.param_view, "Parameters")
+        self.startup_view = QtWidgets.QPlainTextEdit()
+        self.startup_view.setReadOnly(True)
+        self.startup_view.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+        info_tabs.addTab(self.startup_view, "Start-up")
 
         vsplit = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
         vsplit.addWidget(self.glw)
@@ -378,8 +433,10 @@ class LogsPanel(QtWidgets.QWidget):
                     self.reachable = False
                     self.progress.hide()
                     self.lbl_esp.setText(
-                        "<span style='color:#f0a040'>Drone not reachable.</span> Connect this laptop to the "
-                        "Wi-Fi network <b>Lattice-Drone</b> (password <b>lattice123</b>) with the drone powered."
+                        "<span style='color:#f0a040'>Drone not reachable.</span> Power the drone and keep this "
+                        "laptop on the same Wi-Fi as the ESP32 (your hotspot). If the hotspot was off when the "
+                        "drone powered up, join the drone's own network <b>Lattice-Drone</b> (password "
+                        "<b>lattice123</b>) instead."
                         f"<br><span style='color:#888'>({res[1]}: {res[2][:80]})</span>")
                     self.remote = []
                     self.remote_table.setRowCount(0)
@@ -485,6 +542,11 @@ class LogsPanel(QtWidgets.QWidget):
             self.param_view.setPlainText("Parameters at the start of this log:\n\n" + "\n".join(lines))
         else:
             self.param_view.setPlainText("No parameter list in this log.")
+        if L.texts:
+            self.startup_view.setPlainText("\n".join(f"[{_fmt_time(t)}] {line}" for t, line in L.texts))
+        else:
+            self.startup_view.setPlainText("No start-up messages in this log (the log began after the board "
+                                           "had started, or the board firmware is older than protocol 3).")
 
     def _plot(self):
         L = self.log

@@ -28,11 +28,19 @@ flowchart LR
   two ports at once: UART2 (ESP32) always gets heartbeats + events, UART0
   (USB) only while the app talks there. Replies go to the asking port; each
   port has its own sample rate (USB ≤ 100 Hz).
-- **ESP32** (`tools/tuner/lattice_esp32`): Wi-Fi network `Lattice-Drone`
-  (192.168.4.1), forwards frames to the app over UDP, keeps the ARIES port at
-  100 Hz and logs. Single-threaded: downloads are 32 KB chunks so logging never
-  stalls. Built and uploaded from another laptop (Arduino IDE, partition
-  "No OTA 2MB APP/2MB SPIFFS").
+- **ESP32** (`tools/tuner/lattice_esp32`, v1.1): at power-on joins the user's
+  2.4 GHz Wi-Fi/phone hotspot from the uncommitted `wifi_secrets.h` (station
+  mode, mDNS name `lattice-drone.local`), so the laptop keeps internet. If that
+  network is absent for 15 s it falls back to its own AP `Lattice-Drone`
+  (192.168.4.1). The app's `find_esp()` tries the name, then 192.168.4.1.
+  Forwards frames to the app over UDP, keeps the ARIES port at 100 Hz and logs.
+  Single-threaded: downloads are 32 KB chunks so logging never stalls. Partition
+  "No OTA 2MB APP/2MB SPIFFS"; builds with the official arduino-cli + core 2.0.17.
+- **Pitfall found on hardware (v1.0):** `loop()` cached `now = millis()` and
+  compared it with timestamps set later in the same pass (`now - last_ms`
+  wraps to ~4e9), so the app was dropped as "silent" on every packet. Elapsed
+  times must use a fresh `millis()` when the timestamp can be newer than `now`.
+  The host mock hid it because its clock did not move within one pass.
 - **App** (`tools/tuner/lattice_tuner.py` + `gs_panels.py`): tabs Live & Tune,
   Events, Flight logs (download, viewer, health report from `flight_health.py`).
 

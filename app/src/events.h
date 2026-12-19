@@ -57,6 +57,8 @@ typedef enum
     EV_LINK_DROPS,          /* value: samples the link could not send (max 1 per 5 s)           */
     EV_GYRO_CAL,            /* aux: 1 if noisy (bias left at 0)                                 */
     EV_SAVE_FAILED,         /* value: flash error                                               */
+    EV_SELFTEST_ITEM,       /* aux: check (1 ESC, 2 IMU, 3 baro, 4 receiver, 5 sticks, 6 motors),
+                               value: 0 skipped, 1 pass, 2 warn, 3 FAIL                          */
 } ev_code_t;
 
 typedef enum
