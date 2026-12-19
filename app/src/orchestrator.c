@@ -261,7 +261,9 @@ typedef struct
     /* Event bookkeeping */
     uint32_t sat_since_ms;      /* mixer saturated since (0 = not) */
     uint32_t last_overrun_event_ms;
-    bool     baro_ran;          /* this tick ran a blocking barometer call */
+    bool     slow_ran;          /* this tick ran a blocking call that is
+                                   allowed only while not armed (barometer,
+                                   console status line) */
     bool     baro_fail_reported;
     bool     rc_seen;           /* had a link at least once */
 
@@ -1140,7 +1142,7 @@ static void baro_service(uint32_t now)
         if (time_reached(now, g_orch.last_baro_retry_us + ORCH_BARO_RETRY_US))
         {
             g_orch.last_baro_retry_us = now;
-            g_orch.baro_ran = true;
+            g_orch.slow_ran = true;
 
             if (baro_try_init())
                 g_orch.last_baro_us = now;
@@ -1153,7 +1155,7 @@ static void baro_service(uint32_t now)
         return;
 
     g_orch.last_baro_us = now;
-    g_orch.baro_ran = true;
+    g_orch.slow_ran = true;
 
     int ret = barometer_update();
 
@@ -1372,6 +1374,8 @@ static void telemetry_service(uint32_t now)
     if (!g_text_status || g_orch.state == ORCH_STATE_ARMED)
         return;
 
+    g_orch.slow_ran = true;     /* ~13 ms of blocking prints: not an overrun */
+
     console_print("state=");
     console_print(orchestrator_state_name());
 
@@ -1579,17 +1583,17 @@ void orchestrator_step(void)
     if (late > g_orch.late_us_max)
         g_orch.late_us_max = late;
 
-    g_orch.baro_ran = false;
+    g_orch.slow_ran = false;
     orchestrator_tick(now);
 
     uint32_t took = hal_time_us() - now;
 
-    /* The barometer (retry or forced conversion, ~15-50 ms) runs only while
-     * NOT armed (baro_service), where a long tick is harmless: leave such
-     * ticks out of the loop-time figure and the overrun warning, so a
-     * missing barometer does not fill the event log every 5 s and a real
-     * overrun stays visible. */
-    bool expected = g_orch.baro_ran && g_orch.state != ORCH_STATE_ARMED;
+    /* The barometer (retry or forced conversion, ~15-50 ms) and the 2 Hz
+     * console status line (~13 ms) run only while NOT armed, where a long
+     * tick is harmless: leave such ticks out of the loop-time figure and the
+     * overrun warning, so they do not fill the event log and a real overrun
+     * stays visible. */
+    bool expected = g_orch.slow_ran && g_orch.state != ORCH_STATE_ARMED;
     if (!expected && took > g_orch.tick_us_max)
         g_orch.tick_us_max = took;
 
