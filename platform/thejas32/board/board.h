@@ -13,7 +13,6 @@
 /* GPS module compass / magnetometer on I2C0 (shared with the MPU6050 if
  * fitted and with the GPS module's I2C pins). */
 #define BOARD_I2C_COMPASS_BUS HAL_I2C_BUS_0
-#define BOARD_SPI_FLASH_BUS  HAL_SPI_BUS_0
 /* On-board AT25SF161 (2 MB) boot flash: SPI3, mode 3, CS0, as in the VEGA
  * ARIES Arduino core (libraries/EEPROM_SPI).  Was wrongly SPI0 (unused).
  * The firmware image lives at the start (the core reserves 0x00000-0x3FFFF).

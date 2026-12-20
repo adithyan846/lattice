@@ -57,7 +57,7 @@
 #define PF_BARO_MIN_TEMP_CC         (-2000)     /* -20 C */
 #define PF_BARO_MAX_TEMP_CC         7000        /* +70 C */
 #define PF_BARO_MAX_SPREAD_CM       200         /* 2 m of noise in 1 s = bad */
-If you prefer, you can use the sort menu to change back to showing the oldest comments first.
+
 /* Receiver */
 #define PF_RC_WAIT_MS               10000U
 #define PF_RC_LOW_THROTTLE_US       1050U
