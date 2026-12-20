@@ -13,6 +13,7 @@
  * Owns the complete application wiring:
  *
  *   barometer interface  -> BMP280 / altitude telemetry
+ *   compass interface    -> magnetometer on the GPS module (I2C0)
  *   IMU interface        -> LSM6DSO or MPU6050
  *   control/             -> attitude estimate, gyro calibration, cascade PID,
  *                           Quad-X mixer
@@ -53,6 +54,11 @@ typedef struct
     bool imu_ok;
     bool baro_ok;
     bool rc_ok;          /* iBUS link up and inside its timeout */
+    bool compass_ok;     /* magnetometer found and configured */
+    bool compass_valid;  /* at least one magnetometer sample received */
+
+    int32_t compass_heading_cdeg;      /* 0..35999, level magnetic heading */
+    int32_t compass_mag_mg[3];         /* magnetic field, FRD, mG */
 
     fix16_t roll_deg;
     fix16_t pitch_deg;

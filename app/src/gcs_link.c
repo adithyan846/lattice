@@ -24,8 +24,10 @@
 #include "hal_timer.h"
 #include "imu.h"
 #include "barometer.h"
+#include "compass.h"
 #include "ibus.h"
 #include "esc.h"
+#include "gps.h"
 #include "fix16.h"
 
 #define GCS_VERSION             "1"
@@ -36,6 +38,8 @@
 #define GCS_RC_PERIOD_MS        100U
 #define GCS_MOT_PERIOD_MS       200U
 #define GCS_BAR_PERIOD_MS       500U
+#define GCS_GPS_PERIOD_MS       500U
+#define GCS_MAG_PERIOD_MS       500U
 
 #define GCS_MOTOR_MAX_US        1300U
 #define GCS_MOTOR_TIMEOUT_MS    2000U
@@ -58,11 +62,12 @@ static struct
     uint32_t rx_len;
     bool     rx_overflow;
 
-    uint32_t last_hb, last_att, last_rc, last_mot, last_bar;
+    uint32_t last_hb, last_att, last_rc, last_mot, last_bar, last_gps, last_mag;
 
     bool     standalone;        /* flight control not running */
     bool     pc_connected;      /* HELLO received from the PC app */
     uint32_t last_baro_poll;
+    uint32_t last_compass_poll;
 
     int8_t   test_motor;        /* -1 = none, else 0..3 */
     uint16_t test_us;
@@ -419,10 +424,26 @@ static void standalone_poll(uint32_t now_ms, orchestrator_status_t *st)
 
     (void)imu_update();
     (void)ibus_update();
+    (void)gps_update();
     if ((uint32_t)(now_ms - g.last_baro_poll) >= 50U)
     {
         g.last_baro_poll = now_ms;
         (void)barometer_update();
+    }
+    if ((uint32_t)(now_ms - g.last_compass_poll) >= 50U)
+    {
+        g.last_compass_poll = now_ms;
+        (void)compass_update();
+    }
+
+    compass_data_t mag;
+    st->compass_ok = compass_device_selected() != COMPASS_DEVICE_NONE;
+    st->compass_valid = compass_get_latest(&mag) && mag.valid;
+    if (st->compass_valid)
+    {
+        st->compass_heading_cdeg = mag.heading_cdeg;
+        for (int i = 0; i < 3; i++)
+            st->compass_mag_mg[i] = mag.mag_mg[i];
     }
 
     st->imu_ok = imu_get_latest(&d) && d.valid;
@@ -465,7 +486,41 @@ static void send_periodic(uint32_t now_ms)
         ln_field_s(&l, st.imu_ok ? st.imu_name : "none");
         ln_field_i(&l, st.baro_ok ? 1 : 0);
         ln_field_i(&l, ibus_link_ok(now_ms) ? 1 : 0);
+        ln_field_i(&l, gps_alive(now_ms) ? 1 : 0);
+        ln_field_i(&l, st.compass_ok ? 1 : 0);
         ln_send(&l);
+    }
+
+    if (due(&g.last_mag, now_ms, GCS_MAG_PERIOD_MS))
+    {
+        compass_data_t m;
+        if (st.compass_valid && compass_get_latest(&m) && m.valid)
+        {
+            ln_begin(&l, "MAG");
+            ln_field_i(&l, m.heading_cdeg);
+            ln_field_i(&l, m.mag_mg[0]);
+            ln_field_i(&l, m.mag_mg[1]);
+            ln_field_i(&l, m.mag_mg[2]);
+            ln_send(&l);
+        }
+    }
+
+    if (due(&g.last_gps, now_ms, GCS_GPS_PERIOD_MS))
+    {
+        gps_data_t p;
+        if (gps_get_latest(&p) && gps_alive(now_ms))
+        {
+            ln_begin(&l, "GPS");
+            ln_field_i(&l, (int32_t)p.fix);
+            ln_field_i(&l, p.fix_ok ? 1 : 0);
+            ln_field_i(&l, p.num_sv);
+            ln_field_i(&l, p.lat_e7);
+            ln_field_i(&l, p.lon_e7);
+            ln_field_i(&l, p.alt_msl_mm);
+            ln_field_i(&l, (int32_t)p.h_acc_mm);
+            ln_field_i(&l, p.ground_speed_mms);
+            ln_send(&l);
+        }
     }
 
     if (due(&g.last_att, now_ms, GCS_ATT_PERIOD_MS))

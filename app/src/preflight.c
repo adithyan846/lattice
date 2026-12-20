@@ -20,10 +20,13 @@
 #include "hal_uart.h"
 #include "hal_timer.h"
 #include "imu.h"
+#include "compass.h"
 #include "barometer.h"
 #include "bmp280.h"
 #include "ibus.h"
 #include "esc.h"
+#include "gps.h"
+#include "m10q.h"
 #include "events.h"
 #include "tune_link.h"
 
@@ -54,7 +57,7 @@
 #define PF_BARO_MIN_TEMP_CC         (-2000)     /* -20 C */
 #define PF_BARO_MAX_TEMP_CC         7000        /* +70 C */
 #define PF_BARO_MAX_SPREAD_CM       200         /* 2 m of noise in 1 s = bad */
-
+If you prefer, you can use the sort menu to change back to showing the oldest comments first.
 /* Receiver */
 #define PF_RC_WAIT_MS               10000U
 #define PF_RC_LOW_THROTTLE_US       1050U
@@ -419,6 +422,143 @@ static preflight_status_t check_baro(void)
     }
 
     pr_result("Barometer", PREFLIGHT_PASS, "");
+    return PREFLIGHT_PASS;
+}
+
+/* ============================================================================
+ * 3b. GPS  (information only: nothing in flight control uses it yet)
+ * ========================================================================== */
+
+#define PF_GPS_WAIT_MS              2000U
+
+static preflight_status_t check_gps(void)
+{
+    pr("\r\n[3b] GPS (u-blox SAM-M10Q on UART2)\r\n");
+
+    int ret = gps_init();
+    if (ret != 0)
+    {
+        pr("  init code ");
+        pr_i32(ret);
+        if (ret == M10Q_ERR_NO_ACK)
+        {
+            pr(" - the module sends NMEA at ");
+            pr_i32((int32_t)gps_baud());
+            pr(" baud but never answered our setup:\r\n"
+               "     the board UART2 TX -> GPS RX wire is missing or swapped\r\n");
+        }
+        else if (ret == M10Q_ERR_NAK)
+            pr(" - the module rejected the configuration\r\n");
+        else
+            pr(" - nothing at 38400/9600/115200/57600 baud: check GPS TX -> UART2 RX,\r\n"
+               "     GPS RX -> UART2 TX, power (VCC) and GND\r\n");
+        pr_result("GPS", PREFLIGHT_WARN, "not working (not needed to fly yet)");
+        return PREFLIGHT_WARN;
+    }
+
+    pr("  found at ");
+    pr_i32((int32_t)gps_baud());
+    pr(" baud, configured for UBX NAV-PVT at 5 Hz\r\n");
+
+    gps_data_t d;
+    bool have = false;
+    uint32_t start = now_ms();
+    while (!elapsed(start, PF_GPS_WAIT_MS))
+    {
+        (void)gps_update();
+        if (gps_get_latest(&d))
+            have = true;
+    }
+
+    if (!have)
+    {
+        pr_result("GPS", PREFLIGHT_WARN, "configured, but no position messages arrive");
+        return PREFLIGHT_WARN;
+    }
+
+    pr("  fix ");
+    pr(gps_fix_name(d.fix));
+    pr(", satellites ");
+    pr_i32(d.num_sv);
+    if (d.fix >= GPS_FIX_2D)
+    {
+        pr(", accuracy ");
+        pr_i32((int32_t)(d.h_acc_mm / 10U));
+        pr(" cm");
+    }
+    pr("\r\n");
+
+    if (d.fix < GPS_FIX_3D || !d.fix_ok)
+    {
+        pr_result("GPS", PREFLIGHT_WARN,
+                  "no 3D fix yet (needs open sky; first fix can take 30 s+)");
+        return PREFLIGHT_WARN;
+    }
+
+    pr_result("GPS", PREFLIGHT_PASS, "3D fix");
+    return PREFLIGHT_PASS;
+}
+
+/* ============================================================================
+ * 3c. COMPASS  (magnetometer on the GPS module, I2C0)
+ * ========================================================================== */
+
+#define PF_COMPASS_WAIT_MS          500U
+
+static preflight_status_t check_compass(void)
+{
+    pr("\r\n[3c] Compass (magnetometer on GPS module, I2C0)\r\n");
+
+    int ret = compass_init();
+    if (ret != COMPASS_OK)
+    {
+        pr("  init code ");
+        pr_i32(ret);
+        pr(" - no IST8310 (0x0C/0x0E), QMC5883L (0x0D), HMC5883L (0x1E)\r\n"
+           "     or LIS3MDL (0x1C/0x1E) answered on I2C0: check SDA/SCL wiring,\r\n"
+           "     power and GND\r\n");
+        pr_result("Compass", PREFLIGHT_WARN, "not found (not needed to fly yet)");
+        return PREFLIGHT_WARN;
+    }
+
+    pr("  found ");
+    pr(compass_device_name());
+    pr(" on I2C0, ID 0x");
+    pr_hex8(compass_last_device_id());
+    pr("\r\n");
+
+    compass_data_t d;
+    bool have = false;
+    uint32_t start = now_ms();
+    while (!elapsed(start, PF_COMPASS_WAIT_MS))
+    {
+        int r = compass_update();
+        if (r == 0 && compass_get_latest(&d) && d.valid)
+            have = true;
+        wait_ms(10, false);
+    }
+
+    if (!have)
+    {
+        pr_result("Compass", PREFLIGHT_WARN, "configured, but no data arrived");
+        return PREFLIGHT_WARN;
+    }
+
+    pr("  magnetic field [mG] X=");
+    pr_i32(d.mag_mg[0]);
+    pr(" Y=");
+    pr_i32(d.mag_mg[1]);
+    pr(" Z=");
+    pr_i32(d.mag_mg[2]);
+    pr(", heading ");
+    pr_i32(d.heading_cdeg / 100);
+    pr(".");
+    int32_t frac = d.heading_cdeg % 100;
+    pr_i32(frac / 10);
+    pr_i32(frac % 10);
+    pr(" deg\r\n");
+
+    pr_result("Compass", PREFLIGHT_PASS, "reading");
     return PREFLIGHT_PASS;
 }
 
@@ -818,6 +958,8 @@ void preflight_print_summary(const preflight_result_t *r)
     pr_result("ESC outputs", r->esc, "");
     pr_result("IMU        ", r->imu, "");
     pr_result("Barometer  ", r->baro, "");
+    pr_result("GPS        ", r->gps, "");
+    pr_result("Compass    ", r->compass, "");
     pr_result("Receiver   ", r->rc, "");
     pr_result("Sticks     ", r->sticks, "");
     pr_result("Motor test ", r->motors, "");
@@ -873,6 +1015,8 @@ void preflight_run(preflight_result_t *r)
 
     step(3U, r);
     r->baro = check_baro();
+    r->gps  = check_gps();
+    r->compass = check_compass();
     report(3U, r->baro, EV_INFO);   /* does not block flight: WARN/FAIL -> warning */
 
     step(4U, r);
