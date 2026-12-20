@@ -31,6 +31,12 @@
  *   (hal_time_us/ms, delays, SPI and I2C waits, UART0 transmit).  hal_uart_read()
  *   reads from that ring.
  *
+ * NON-BLOCKING TRANSMIT
+ *   hal_uart_write_nb() queues bytes in a software TX ring; the same poller
+ *   moves one byte into the transmit register whenever it is empty (the FIFO
+ *   stays off, as above).  The superloop spins in hal_time_us() between ticks,
+ *   so the queue drains in the idle time without the control loop waiting.
+ *
  * READ SEMANTICS
  *   hal_uart_read() returns the NUMBER OF BYTES READ (>= 0), or a negative
  *   errno.  timeout_ms == 0: non-blocking.  timeout_ms > 0: wait up to that
@@ -50,6 +56,7 @@
 #define UART_LSR_THR_EMPTY      0x20U
 
 #define UART_RX_RING            256U        /* power of two, per port */
+#define UART_TX_RING            1024U       /* power of two, per port */
 
 typedef struct
 {
@@ -62,6 +69,15 @@ typedef struct
 
 /* UART0 (console, already running) is buffered from boot. */
 static uart_rx_t g_rx[UART_COUNT] = { [0] = { .active = true } };
+
+typedef struct
+{
+    uint8_t           buf[UART_TX_RING];
+    volatile uint32_t head;                 /* written by write_nb    */
+    volatile uint32_t tail;                 /* advanced by the poller */
+} uart_tx_t;
+
+static uart_tx_t g_tx[UART_COUNT];
 static bool g_polling;                      /* re-entry guard */
 
 static bool uart_valid(hal_uart_t uart)
@@ -100,6 +116,16 @@ void thejas32_uart_poll(void)
             }
             r->buf[r->head & (UART_RX_RING - 1U)] = b;
             r->head++;
+        }
+
+        /* Transmit queue: one byte whenever the register is free. */
+        uart_tx_t *t = &g_tx[u];
+        if (t->tail != t->head &&
+            (UartReg(u).UART_LSR & UART_LSR_THR_EMPTY) != 0U)
+        {
+            UartReg(u).UART_DR = t->buf[t->tail & (UART_TX_RING - 1U)];
+            __asm__ __volatile__ ("fence");
+            t->tail++;
         }
     }
 
@@ -173,6 +199,10 @@ int hal_uart_write(hal_uart_t uart, const uint8_t *data, uint32_t len)
     if (!uart_valid(uart) || data == NULL)
         return -EINVAL;
 
+    /* Queued bytes go first so the two kinds of write never interleave. */
+    while (g_tx[uart].tail != g_tx[uart].head)
+        thejas32_uart_poll();
+
     for (uint32_t i = 0; i < len; i++)
     {
         while ((UartReg(uart).UART_LSR & UART_LSR_THR_EMPTY) == 0U)
@@ -184,6 +214,32 @@ int hal_uart_write(hal_uart_t uart, const uint8_t *data, uint32_t len)
     }
 
     return 0;
+}
+
+int hal_uart_write_nb(hal_uart_t uart, const uint8_t *data, uint32_t len)
+{
+    if (!uart_valid(uart) || data == NULL)
+        return -EINVAL;
+
+    uart_tx_t *t = &g_tx[uart];
+    uint32_t used = t->head - t->tail;
+    if (len > UART_TX_RING - used)
+        return -EAGAIN;
+
+    for (uint32_t i = 0; i < len; i++)
+        t->buf[(t->head + i) & (UART_TX_RING - 1U)] = data[i];
+    __asm__ __volatile__ ("fence");
+    t->head += len;
+
+    thejas32_uart_poll();                   /* start sending right away */
+    return (int)len;
+}
+
+uint32_t hal_uart_tx_pending(hal_uart_t uart)
+{
+    if (!uart_valid(uart))
+        return 0;
+    return g_tx[uart].head - g_tx[uart].tail;
 }
 
 /* ============================================================================

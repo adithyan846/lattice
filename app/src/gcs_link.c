@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "gcs_link.h"
+#include "tune_link.h"
 #include "orchestrator.h"
 #include "hal_uart.h"
 #include "hal_timer.h"
@@ -90,14 +91,19 @@ static void tx_push(const char *s, uint32_t n)
         g.tx[(g.tx_head++) & (GCS_TX_BUF - 1U)] = (uint8_t)s[i];
 }
 
+/* Non-blocking: the UART0 queue is shared with the PID tuner's frames, and a
+ * blocking write would wait for all of them. */
 static void tx_drain(void)
 {
     uint8_t chunk[GCS_TX_BYTES_PER_PASS];
     uint32_t n = 0;
-    while (n < GCS_TX_BYTES_PER_PASS && g.tx_tail != g.tx_head)
-        chunk[n++] = g.tx[(g.tx_tail++) & (GCS_TX_BUF - 1U)];
-    if (n > 0)
-        hal_uart_write(GCS_UART, chunk, n);
+    while (n < GCS_TX_BYTES_PER_PASS && (g.tx_tail + n) != g.tx_head)
+    {
+        chunk[n] = g.tx[(g.tx_tail + n) & (GCS_TX_BUF - 1U)];
+        n++;
+    }
+    if (n > 0 && hal_uart_write_nb(GCS_UART, chunk, n) > 0)
+        g.tx_tail += n;                 /* else: queue full, retry next pass */
 }
 
 /* Line builder: $TYPE,a,b,c*CS\r\n */
@@ -209,7 +215,11 @@ static void motor_service(uint32_t now_ms)
         return;
 
     if (motor_block_reason() != NULL ||
-        (uint32_t)(now_ms - g.test_last_cmd_ms) > GCS_MOTOR_TIMEOUT_MS)
+        (int32_t)(now_ms - g.test_last_cmd_ms) > (int32_t)GCS_MOTOR_TIMEOUT_MS)
+        /* Signed: now_ms is read before the command that stamps
+         * test_last_cmd_ms is handled, so the stamp can be 1 ms "newer" and
+         * an unsigned difference wrapped to ~4e9 - the motor test stopped
+         * at random (seen on the bench). */
     {
         motor_stop();
         send_nak("MOTOR", "stopped");
@@ -333,6 +343,24 @@ static void handle_line(char *line)
             send_ack("MOTOR");
         }
     }
+#ifdef LATTICE_HANG_TEST
+    /* Bench test of the ESC hang guard, PROPS OFF.  Only in a build made with
+     * EXTRA_CFLAGS=-DLATTICE_HANG_TEST.  Freezes the firmware while armed:
+     * the motors must stop within ~0.2 s + the ESC's signal-loss time. */
+    else if (!strcmp(cmd, "HANGTEST"))
+    {
+        if (!orchestrator_is_armed())
+        {
+            send_nak("HANGTEST", "arm first (PROPS OFF)");
+        }
+        else
+        {
+            static const char msg[] = "\r\n[HANGTEST] firmware frozen now - motors must stop\r\n";
+            hal_uart_write(GCS_UART, (const uint8_t *)msg, sizeof(msg) - 1U);
+            for (;;) { }
+        }
+    }
+#endif
     else
     {
         send_nak(cmd, "unknown, try HELP");
@@ -346,6 +374,9 @@ static void rx_service(void)
 
     for (int i = 0; i < n; i++)
     {
+        if (tune_link_feed_usb(buf[i]))
+            continue;                   /* PID tuner frame, not a text command */
+
         char c = (char)buf[i];
         if (c == '\r' || c == '\n')
         {
@@ -569,6 +600,7 @@ void gcs_link_service(void)
 
     rx_service();
     motor_service(now_ms);
-    send_periodic(now_ms);
+    if (!tune_link_usb_active())        /* the tuner needs UART0's bandwidth */
+        send_periodic(now_ms);
     tx_drain();
 }

@@ -39,6 +39,14 @@ int hal_pwm_write(const uint32_t *pulse_us, uint32_t count);
  * hal_pwm_write() when several channels change together. */
 int hal_pwm_set_pulse_us(hal_pwm_ch_t ch, uint32_t pulse_us);
 
+/* Hang guard.  frames > 0: every following write sends that many frames and
+ * then the outputs STOP on their own (one-shot mode with a repeat count), so
+ * if the firmware stops writing - a crash or an endless loop - the pulses end
+ * within frames * period_us and an ESC sees signal loss.  Each write restarts
+ * the count.  frames = 0: continuous output (the default).  Takes effect on
+ * the next write. */
+int hal_pwm_set_auto_stop(uint32_t frames);
+
 int hal_pwm_start(void);
 int hal_pwm_stop(void);
 int hal_pwm_deinit(hal_pwm_ch_t ch);

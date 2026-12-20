@@ -115,4 +115,10 @@ uint32_t ibus_frame_count(void);
  * these with no good frames = wrong baud rate or a noisy / inverted signal. */
 uint32_t ibus_bad_checksum_count(void);
 
+/* true while the receiver sends its failsafe frames (transmitter signal lost;
+ * the FS-iA6B marks them with the top bits of the channel words).  While
+ * true, ibus_link_ok() is false. */
+bool     ibus_in_failsafe(void);
+uint32_t ibus_failsafe_frame_count(void);
+
 #endif /* LATTICE_IBUS_H */

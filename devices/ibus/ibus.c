@@ -44,6 +44,8 @@ typedef struct
     uint32_t      last_frame_ms;
     uint32_t      frame_count;
     uint32_t      bad_checksum;
+    bool          failsafe;       /* receiver is sending its failsafe frames */
+    uint32_t      failsafe_frames;
 } ibus_t;
 
 static ibus_t g_ibus;
@@ -113,16 +115,55 @@ static bool win_frame_ok(void)
     return sum == rx;
 }
 
+/*
+ * iBUS channel values are 12 bits (0..4095).  The top 4 bits of each 16-bit
+ * word are NOT part of the value: some receivers use them for extra channels,
+ * and the FlySky FS-iA6B sets them in the frames it sends while in FAILSAFE.
+ * Seen on hardware (transmitter switched off, failsafe set on the FS-i6):
+ *     raw 0xC5DB 0xB5DD 0x23E8 0xC5DC 0xF3E8 0x8414
+ *     low 12 bits = 1499 1501 1000 1500 1000 1044  (the failsafe values)
+ * Used unmasked, throttle read 9192 (= full) and AUX1 62440 (= armed), so a
+ * lost signal drove the motors to full power.  Values are masked to 12 bits,
+ * and top bits on any stick channel (1..4) mark the frame as failsafe: the
+ * link is then reported as lost.  Normal frames from the FS-iA6B never set
+ * them (every channel < 4096).
+ */
+#define IBUS_VALUE_MASK         0x0FFFU
+#define IBUS_FLAG_MASK          0xF000U
+#define IBUS_STICK_CHANNELS     4U
+#define IBUS_PLAUSIBLE_MIN_US   800U
+#define IBUS_PLAUSIBLE_MAX_US   2200U
+
 static void ibus_commit_frame(uint32_t now_ms)
 {
+    bool failsafe = false;
+
     for (uint32_t ch = 0; ch < IBUS_MAX_CHANNELS; ch++)
     {
         uint32_t lo = 2U + ch * 2U;
-        g_ibus.channel[ch] = (uint16_t)g_ibus.win[lo]
-                           | (uint16_t)((uint16_t)g_ibus.win[lo + 1U] << 8);
+        uint16_t raw = (uint16_t)g_ibus.win[lo]
+                     | (uint16_t)((uint16_t)g_ibus.win[lo + 1U] << 8);
+
+        uint16_t value = (uint16_t)(raw & IBUS_VALUE_MASK);
+
+        /* Stick channels: flag bits set, or a value no real stick can
+         * produce, means this is not live pilot input. */
+        if (ch < IBUS_STICK_CHANNELS &&
+            ((raw & IBUS_FLAG_MASK) != 0U ||
+             value < IBUS_PLAUSIBLE_MIN_US || value > IBUS_PLAUSIBLE_MAX_US))
+            failsafe = true;
+
+        g_ibus.channel[ch] = value;
+    }
+
+    g_ibus.frame_count++;
+    g_ibus.failsafe = failsafe;
+    if (failsafe)
+    {
+        g_ibus.failsafe_frames++;
+        return;                 /* not a live frame: let the link time out */
     }
     g_ibus.last_frame_ms = now_ms;
-    g_ibus.frame_count++;
 }
 
 static void ibus_feed(uint8_t v, uint32_t now_ms)
@@ -185,8 +226,8 @@ uint16_t ibus_read_channel(uint8_t channel)
 
 bool ibus_link_ok(uint32_t now_ms)
 {
-    if (!g_ibus.ready || g_ibus.frame_count == 0)
-        return false;
+    if (!g_ibus.ready || g_ibus.frame_count == 0 || g_ibus.failsafe)
+        return false;           /* receiver says: no transmitter signal */
 
     return (uint32_t)(now_ms - g_ibus.last_frame_ms) < IBUS_LINK_TIMEOUT_MS;
 }
@@ -199,6 +240,16 @@ uint32_t ibus_last_frame_ms(void)
 uint32_t ibus_frame_count(void)
 {
     return g_ibus.frame_count;
+}
+
+bool ibus_in_failsafe(void)
+{
+    return g_ibus.failsafe;
+}
+
+uint32_t ibus_failsafe_frame_count(void)
+{
+    return g_ibus.failsafe_frames;
 }
 
 uint32_t ibus_bad_checksum_count(void)

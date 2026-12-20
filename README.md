@@ -1,200 +1,192 @@
-# Lattice - FreeRTOS on THEJAS32 (ARIES)
+# Lattice
 
-**Clone → Build → Flash → Done. No IDE, no Docker, no config files.**
+**Bare-metal flight controller firmware for the CDAC VEGA ARIES v3 (THEJAS32, RISC-V), with a Wi-Fi ground station and PID tuning tools.**
 
-## Quick Start
+Lattice flies an F450 quadcopter from an ARIES v3 board: a fixed-rate 500 Hz control loop in fixed-point arithmetic, a pre-flight self test, parameters stored in the board's own flash, and an ESP32 that streams live telemetry and flight logs to a laptop over Wi-Fi.
 
-```bash
-# 1. Clone with submodules
-git clone --recurse-submodules <your-repo-url>
+> **Status: v1 prototype.** Hover-tested on an F450 (December 2026). Not yet flight-proven beyond short, low hovers. See [Known issues](#known-issues) before flying.
+
+---
+
+## Contents
+
+- [Features](#features)
+- [Hardware](#hardware)
+- [System overview](#system-overview)
+- [Getting started](#getting-started)
+- [Ground station and PID tuning](#ground-station-and-pid-tuning)
+- [Testing](#testing)
+- [Repository layout](#repository-layout)
+- [Documentation](#documentation)
+- [Known issues](#known-issues)
+- [Safety](#safety)
+- [License](#license)
+
+## Features
+
+**Flight firmware (ARIES v3)**
+- 500 Hz cascaded control: angle loop → rate PID per axis, Quad-X mixer, 250 Hz ESC output
+- Fixed-point maths throughout (Q16.16, Q4.28 gains); no floating point in the loop
+- I-term hold until takeoff throttle, gyro and D-term low-pass filters, level trim and level calibration
+- Pre-flight self test on every power-up: ESC outputs, IMU, barometer, receiver, stick check, optional motor test
+- Arming only by an off → on switch flip, disarmed, throttle at zero, tilt under 25°
+- ESC hang guard: if the firmware stops writing, the PWM pulses end within ~200 ms and the ESCs stop the motors
+- FlySky iBUS receiver with failsafe-frame detection (lost signal never reads as throttle up or armed)
+- Parameters saved in the last 8 KB of the boot flash: two copies, CRC-32, power-cut safe, writes outside that area refused by the driver
+- Event log (arming, failsafes, overruns, saturation, self-test results) streamed live and kept for replay
+
+**Ground station**
+- ESP32 bridge on UART2: joins your Wi-Fi (or makes its own), logs every flight to its flash, serves logs over HTTP
+- **Lattice PID Tuner** (PyQt6): live graphs, parameter editing, save to board, event console with the start-up checks from power-on, flight-log viewer and an automatic flight-health report
+- Works over Wi-Fi (ESP32) or directly over the ARIES USB cable
+
+## Hardware
+
+| Part | Used | Connection |
+|---|---|---|
+| Flight controller | CDAC VEGA ARIES v3 (THEJAS32, RV32IM, 100 MHz) | — |
+| IMU | LSM6DSO (MPU6050 also supported) | LSM6DSO on SPI1 (J7), MPU6050 on I2C0 |
+| Barometer | BMP280 | SPI2 (J4) |
+| Receiver | FlySky FS-iA6B, iBUS | UART1 RX |
+| ESCs | 4 × PWM ESC (BLHeli / AM32) | PWM0–PWM3 |
+| Telemetry bridge | ESP32 DevKit (WROOM) | UART2 (TX2/RX2) ↔ GPIO16/17, 250000 baud |
+| Frame | F450, 3S, 10" props, 3110 900 KV motors | — |
+
+**Motor order (Betaflight Quad-X):**
+
+| Output | Position | Spin |
+|---|---|---|
+| M1 / PWM0 | rear-right | CW |
+| M2 / PWM1 | front-right | CCW |
+| M3 / PWM2 | rear-left | CCW |
+| M4 / PWM3 | front-left | CW |
+
+## System overview
+
+```
+ FlySky TX ──radio──▶ FS-iA6B ──iBUS──▶ ┌──────────────────────────┐ ──PWM──▶ 4 × ESC ─▶ motors
+                                         │   ARIES v3 (THEJAS32)    │
+         LSM6DSO IMU / BMP280 ───SPI───▶ │  self test → 500 Hz loop │
+                                         │  params in boot flash    │
+                                         └───┬──────────────────┬───┘
+                                        USB (UART0)         UART2 250 kbaud
+                                             │                  │
+                                             │               ESP32 ── logs to flash
+                                             │                  │
+                                             └──── laptop ◀─Wi-Fi (UDP + HTTP)
+                                                   Lattice PID Tuner
+```
+
+The firmware is a single superloop (no RTOS in the flight path). Drivers sit behind a small portable HAL (`hal/include`), implemented for THEJAS32 in `platform/thejas32`.
+
+## Getting started
+
+### Requirements
+
+- **VEGA RISC-V toolchain** (`riscv32-vega-elf-gcc`), default `~/vega-tools` — override with `VEGA_TOOLS=/path`
+- **VEGA flasher** (`flasher.bat`, `reset`, `xmodemflasher`), default `~/vega-flasher`
+- Serial access: `sudo usermod -aG dialout $USER`, then log in again
+- `picocom` for `make monitor`
+- Optional: `tools/udev/99-aries-cp210x-gpio.rules` lets `make flash` reset the board without `sudo`
+
+### Build and flash
+
+```sh
+git clone --recurse-submodules https://github.com/adithyan846/lattice.git
 cd lattice
-
-# 2. Initialize (if not cloned with --recurse-submodules)
-make init
-
-# 3. Build FreeRTOS demo (bare-metal SPI HAL)
-make
-
-# 4. Build with FreeRTOS SPI HAL (mutex + timeout)
-make WITH_FREERTOS=1
-
-# 5. Flash to board
-make flash
-
-# 6. Open serial monitor (Ctrl-A Ctrl-Q to quit)
-make monitor
+make            # build the flight firmware  -> build/firmware.bin
+make flash      # reset the ARIES into its loader and upload
+make monitor    # serial console, 115200 (Ctrl-A Ctrl-Q quits)
 ```
 
-## Build Modes
+`make flash` keeps the parameters saved on the board. `make help` lists every target; `make info` shows the resolved toolchain, serial port and flasher.
 
-| Mode | Command | SPI HAL | RAM | FreeRTOS |
-|------|---------|---------|-----|----------|
-| **Bare-metal** (default) | `make` | `spi_baremetal.c` | 68 KB | ❌ |
-| **FreeRTOS** | `make WITH_FREERTOS=1` | `spi_freertos.c` | 90 KB | ✅ Mutex + timeout |
+| Variable | Default | Purpose |
+|---|---|---|
+| `VEGA_TOOLS` | `~/vega-tools` | toolchain location |
+| `SERIAL_PORT` | auto-detected ARIES, else `/dev/ttyUSB0` | board serial port |
+| `FLASH_TOOL` | `~/vega-flasher/flasher.bat` | flasher script |
+| `OPT` | `-Og -g` | optimisation flags |
+| `TEST` | — | build a hardware test instead of the firmware (see [Testing](#testing)) |
 
-## Build Your Own App
+### First power-up
 
-```bash
-# Edit your code
-vim app/src/main.c
+1. Transmitter **on**, throttle **down**, arm switch **off**.
+2. Power the drone and keep it level and still: the self test runs for ~10–40 s.
+3. Move the sticks when the stick check asks. The board then reaches **DISARMED** (or **NOT SAFE** with the reason).
+4. Arm with the arm switch (AUX1). Raise the throttle briskly through takeoff.
 
-# Build app (bare-metal SPI)
-make app
+## Ground station and PID tuning
 
-# Build app with FreeRTOS SPI
-make WITH_FREERTOS=1 app
-
-# Flash your app
-make flash-app
-
-# Monitor
-make monitor
+```sh
+sh tools/tuner/install.sh       # adds "Lattice PID Tuner" to the app menu
 ```
 
-## HAL APIs in `hal/include/`
+The ESP32 firmware is in `tools/tuner/lattice_esp32`. Copy `wifi_secrets.example.h` to `wifi_secrets.h` (git-ignored) with your 2.4 GHz network, then build and upload with the Arduino IDE or arduino-cli (board *ESP32 Dev Module*, partition scheme *No OTA (2MB APP/2MB SPIFFS)*). `make esp32-build` runs a compile check.
 
-| Category | Header | Key Functions |
-|----------|--------|---------------|
-| **SPI** | `hal_spi.h` | `hal_spi_init`, `hal_spi_transfer`, `hal_spi_write_read`, `hal_spi_write`, `hal_spi_read`, `hal_spi_set_cs`, `hal_spi_set_baud_div`, `hal_spi_set_mode`, `hal_spi_check_overrun` |
-| **GPIO** | `hal_gpio.h` | `hal_gpio_init`, `hal_gpio_write`, `hal_gpio_read`, `hal_gpio_toggle`, `hal_gpio_set_dir` |
-| **UART** | `hal_uart.h` | `hal_uart_init`, `hal_uart_write`, `hal_uart_read`, `hal_uart_deinit` |
-| **Timer** | `hal_timer.h` | `hal_timer_delay_ms` |
-| **FreeRTOS Kernel** | `FreeRTOS.h`, `task.h`, `queue.h`, `semphr.h`, `timers.h`, `event_groups.h`, `stream_buffer.h` | `xTaskCreate`, `xQueueCreate`, `xSemaphoreCreateMutex`, `xTimerCreate`, `xEventGroupCreate`, `xStreamBufferCreate` |
+The ESP32 is reachable as `lattice-drone.local`; if it cannot join your network within 15 s it creates **Lattice-Drone** at `192.168.4.1`.
 
-## SPI HAL — Key Features
+Full setup, every-session steps and troubleshooting: **[tools/tuner/README.md](tools/tuner/README.md)**.
 
-```c
-// Config (both builds)
-typedef enum { HAL_SPI_BAUD_DIV_4, ..., HAL_SPI_BAUD_DIV_2048 } hal_spi_baud_div_t;
-typedef enum { HAL_SPI_CS_MODE_CSAAT, HAL_SPI_CS_MODE_GPIO, HAL_SPI_CS_MODE_NONE } hal_spi_cs_mode_t;
+## Testing
 
-typedef struct {
-    hal_spi_mode_t       mode;
-    hal_spi_bit_order_t  bit_order;
-    hal_spi_cs_mode_t    cs_mode;
-    union { uint8_t gpio_pin; hal_spi_cs_hw_t hw_cs; };
-    uint32_t             freq_hz;       // 0 = use baud_div
-    hal_spi_baud_div_t   baud_div;      // Explicit divider
-    uint8_t              word_size;     // 8 only
-} hal_spi_config_t;
+| Command | What it runs | Needs |
+|---|---|---|
+| `make test-host` | Unit tests of the firmware modules (events, params, param store, tune_link protocol, PID, iBUS, ESC) against fake hardware with ASan/UBSan, plus the Python tests of the ground station | laptop only |
+| `make list-tests` | Lists the hardware test programs in `tests/` | — |
+| `make flash TEST=<name>` | Builds and flashes one hardware test instead of the firmware; read it with `make monitor` | ARIES |
+| `make esp32-build` | Compile check of the ESP32 firmware | arduino-cli + esp32 core 2.0.x |
 
-// All blocking calls accept timeout_ms (0 = infinite)
-int hal_spi_init(hal_spi_bus_t bus, const hal_spi_config_t *config);
-int hal_spi_transfer(hal_spi_bus_t bus, const uint8_t *tx, uint8_t *rx, uint32_t len, uint32_t timeout_ms);
-int hal_spi_write_read(hal_spi_bus_t bus, const uint8_t *tx, uint32_t tx_len, uint8_t *rx, uint32_t rx_len, uint32_t timeout_ms);
-int hal_spi_write(hal_spi_bus_t bus, const uint8_t *data, uint32_t len, uint32_t timeout_ms);
-int hal_spi_read(hal_spi_bus_t bus, uint8_t *data, uint32_t len, uint32_t timeout_ms);
-int hal_spi_set_cs(hal_spi_bus_t bus, bool assert);
-int hal_spi_set_baud_div(hal_spi_bus_t bus, hal_spi_baud_div_t div);
-int hal_spi_set_mode(hal_spi_bus_t bus, hal_spi_mode_t mode);
-int hal_spi_check_overrun(hal_spi_bus_t bus);
-```
+Hardware tests exercise one part at a time — for example `flash_params` (boot flash and write window), `esp32_link` (UART2 link quality), `ibus_rc` (receiver and failsafe), `esc_hang_guard` (**props off**). Run `make flash` afterwards to put the flight firmware back. Details: **[tests/README.md](tests/README.md)**.
 
-## Make Targets
-
-| Command | Description |
-|---------|-------------|
-| `make` / `make demo` | Build FreeRTOS demo (bare-metal SPI) |
-| `make WITH_FREERTOS=1` | Build with FreeRTOS SPI HAL (mutex + timeout) |
-| `make app` | Build your app from `app/src/` |
-| `make WITH_FREERTOS=1 app` | Build app with FreeRTOS SPI HAL |
-| `make flash` / `make flash-app` | Flash via xmodem |
-| `make monitor` | Open picocom serial console |
-| `make size` / `make size-app` | Show memory usage |
-| `make clean` | Remove all build artifacts |
-| `make info` | Show build configuration |
-| `make help` | Show all targets |
-
-## Override Variables
-
-```bash
-# Toolchain location
-make VEGA_TOOLS=/opt/vega-tools
-make TOOLCHAIN_BIN=/opt/vega-tools/bin
-
-# Build mode
-make                    # Bare-metal SPI HAL
-make WITH_FREERTOS=1    # FreeRTOS SPI HAL (mutex + timeout)
-
-# Serial/flasher
-make SERIAL=/dev/ttyACM0
-make FLASHER=/usr/local/bin/xmodemflasher
-
-# Build type
-make OPT=-O2            # Release
-make OPT="-Og -g"       # Debug (default)
-```
-
-## Project Structure
+## Repository layout
 
 ```
-lattice/
-├── freertos-thejas32/              # FreeRTOS port (git submodule)
-│   ├── FreeRTOS_Source/            # Kernel source
-│   └── Demo/RISCV_CDAC_THEJAS32/   # Demo + VEGA BSP
-├── app/
-│   └── src/                        # YOUR CODE HERE
-│       └── main.c                  # Entry point
-├── hal/
-│   └── include/                    # Portable HAL headers
-│       ├── hal_spi.h
-│       ├── hal_gpio.h
-│       ├── hal_uart.h
-│       └── hal_timer.h
-├── platform/thejas32/
-│   ├── spi_baremetal.c             # SPI HAL (no RTOS)
-│   ├── spi_freertos.c              # SPI HAL (FreeRTOS mutex + timeout)
-│   ├── gpio.c
-│   ├── uart.c
-│   ├── timer.c
-│   └── board/
-├── notes/
-│   └── embedded/spi/               # SPI HAL documentation
-│       ├── 01-bsp-structure.md
-│       ├── 02-thejas32-spi-hardware.md
-│       ├── 03-vega-bsp-implementation.md
-│       ├── 04-hal-design.md
-│       ├── 05-platform-implementation.md
-│       ├── debugging-report.md
-│       ├── freertos-rationale.md
-│       └── hal-bsp-analysis.md
-├── Makefile                        # Single build script
-└── README.md
+app/src/            flight application: main, orchestrator (control loop), preflight,
+                    params, param_store, events, tune_link (tuner protocol), gcs_link
+control/            fixed-point maths, PID, filters, attitude estimate, angle loop, mixer
+devices/            drivers: lsm6dso, mpu6050, bmp280, ibus, esc
+interfaces/         sensor-agnostic IMU and barometer interfaces
+hal/include/        portable HAL headers (gpio, uart, spi, i2c, pwm, timer, flash)
+platform/thejas32/  HAL implementation, board pin map, linker script
+tests/              hardware test programs (one part each) and tests/host unit tests
+tools/tuner/        PID Tuner app, protocol library, flight-health report, ESP32 firmware
+tools/gcs_app/      earlier serial GCS app
+sim/                laptop SITL experiments
+notes/              design notes and wiki
+freertos-thejas32/  VEGA BSP and FreeRTOS port (git submodule)
 ```
 
-## Requirements
+## Documentation
 
-1. **VEGA Toolchain** (`riscv32-vega-elf-gcc`)
-   - Default: `~/vega-tools/bin`
-   - Set `VEGA_TOOLS=/path` if elsewhere
-   - Needs `libisl.so.22` (install isl-0.22 if missing)
+| Topic | Where |
+|---|---|
+| Ground station, protocol, ESP32 | [notes/wiki/Ground Station.md](notes/wiki/Ground%20Station.md) |
+| Tuning history and decisions | [notes/wiki/PID Tuning Notes.md](notes/wiki/PID%20Tuning%20Notes.md) |
+| Developer notes and project history | [notes/wiki/Developer Notes.md](notes/wiki/Developer%20Notes.md) |
+| Flashing workflow | [notes/wiki/Flash Workflow.md](notes/wiki/Flash%20Workflow.md) |
+| HAL and SPI design | [notes/embedded/](notes/embedded/) |
 
-2. **xmodemflasher**
-   - Default: `~/Desktop/vega-flasher/xmodemflasher`
-   - Set `FLASHER=/path` if elsewhere
+## Known issues
 
-3. **Serial Access**
-   - Board typically: `/dev/ttyUSB0`
-   - Add user to dialout: `sudo usermod -aG dialout $USER` (logout/login)
+Tracked on GitHub: <https://github.com/adithyan846/lattice/issues>. The main ones for v1:
 
-4. **picocom** (for monitor)
-   - `sudo apt install picocom`
+- Receiver loss while armed disarms immediately — the drone falls ([#5](https://github.com/adithyan846/lattice/issues/5))
+- Flight logs can have 2–3 s gaps; the ESP32's log storage fills up ([#2](https://github.com/adithyan846/lattice/issues/2), [#3](https://github.com/adithyan846/lattice/issues/3))
+- No authentication on the Wi-Fi tuning commands ([#6](https://github.com/adithyan846/lattice/issues/6))
+- The barometer is read but not used for control (no altitude hold)
 
-## Reproducing on Another Machine
+## Safety
 
-```bash
-git clone --recurse-submodules <repo>
-cd lattice
-make init        # Only if submodules not cloned
-make             # Build demo (bare-metal SPI)
-make flash       # Flash
-make monitor     # See output
-```
+This is experimental flight software.
 
-That's it. One Makefile, standard tools, portable HAL.
+- Remove the propellers for any bench work, motor test or firmware change.
+- Fly in an open area, away from people, with the arm switch under your thumb.
+- Keep the throttle near hover if the drone drifts; do not cut it while tilted in the air.
+- Change parameters only while disarmed unless you know the in-flight limits (see the PID Tuner README).
 
 ## License
 
-FreeRTOS: MIT (see `freertos-thejas32/FreeRTOS_Source/LICENSE.md`)
-BSP/HAL: CDAC VEGA SDK licenses
-This build system: Use freely
+Lattice is released under the [MIT License](LICENSE).
+
+Third-party code keeps its own license: FreeRTOS (MIT, `freertos-thejas32/FreeRTOS_Source/LICENSE.md`) and the CDAC VEGA SDK (its own terms, in the submodule).

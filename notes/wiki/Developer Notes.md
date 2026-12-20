@@ -4,7 +4,7 @@
 tags: [index, overview, status, bring-up, hal]
 status: active
 created: 2026-11-01
-updated: 2026-11-18
+updated: 2026-12-08
 ---
 
 # Developer Notes
@@ -48,6 +48,7 @@ THEJAS32 (ARIES v3) RISC-V board.
 | Host viewer | ✅ works | `sim/drone_viz` **binary is tracked** so friends can run it without compiling (x86-64) |
 
 Detailed I2C write-up: **[[01-hal-i2c-port|HAL I2C Port]]**.
+Flight-controller tuning (defaults and why, 10" filters, I-term hold, level trim, PID Tuner): **[[PID Tuning Notes]]**.
 
 ---
 
@@ -393,9 +394,29 @@ exact commands: **[[#The BMP280 Saga (why there are three drivers)]]** above.
 8. **`CFLAGS :=` overwrote `-DWITH_FREERTOS`** in the Makefile. Fixed
    2026-11-18; macro is now appended after `CFLAGS` is defined. Do not move it
    back above.
-9. **FreeRTOS hooks after the merge** — the working-tree `main.c` lost
-   `vApplicationMallocFailedHook`/idle/tick. Guarded stubs were added under
-   `#ifdef WITH_FREERTOS`; the stack-overflow hook lives in `board.c`.
+9. **FreeRTOS hooks — one definition each, and `board.c` owns the stack-overflow
+   hook.** `FreeRTOSConfig.h` enables `configUSE_IDLE_HOOK`,
+   `configUSE_MALLOC_FAILED_HOOK` and `configCHECK_FOR_STACK_OVERFLOW 2`, and the
+   kernel (`tasks.c` and friends) is **always** in `C_SOURCES` — even for the
+   bare-metal build — so every image must resolve all four hooks exactly once.
+   - `vApplicationStackOverflowHook` is defined **only** in
+     `platform/thejas32/board/board.c`. That file is always compiled and is the
+     platform layer (it already includes `FreeRTOS.h`/`task.h`), so it provides a
+     single definition no matter which app is currently in `app/src/main.c`; a
+     stack overflow is an OS-fatal "spin forever" trap, not app policy.
+     **Never define it in `app/src/main.c` or `tests/*.c`** — that yields
+     `multiple definition of vApplicationStackOverflowHook` at link time (this
+     is what broke `make flash` when `tests/baro_imu.c` was copied into
+     `app/src/main.c`).
+   - The entry file (whichever app is swapped into `app/src/main.c`) must
+     provide the other three: `vApplicationMallocFailedHook`,
+     `vApplicationIdleHook`, `vApplicationTickHook`. Omitting one gives
+     `undefined reference`. All current `tests/*.c` follow this split;
+     `tests/mpu6050.c` had none and got them added 2026-12-08.
+   - History: `7914b72` added the stack-overflow hook to `board.c` and deleted
+     it from `main.c` in the same diff (merged into `main` via `2d06977`). The
+     old `#ifdef WITH_FREERTOS` guard is gone — the stubs are unconditional now.
+   When copying a test in, check its trailing hook block matches this split.
 10. **`hal_pwm` is time-based.** `hal_pwm.h` +
     `platform/thejas32/pwm.c` mirror the verified `esc_write()` sequence
     from `tests/motors_sensors.c` 1:1: microsecond periods/pulses, atomic

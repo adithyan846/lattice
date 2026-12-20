@@ -36,3 +36,10 @@ vega-tools/
 # Flash tool
 Desktop/vega-flasher/
 
+
+# ESP32 Wi-Fi password (local only)
+tools/tuner/lattice_esp32/wifi_secrets.h
+
+# Python caches
+__pycache__/
+*.pyc
