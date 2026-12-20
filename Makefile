@@ -77,6 +77,20 @@ CMODEL   ?= -mcmodel=medany
 # ---------------------------------------------------------------------------
 ROOT := $(CURDIR)
 FREERTOS_DIR := $(ROOT)/freertos-thejas32
+
+# Hardware test programs (tests/<name>.c): `make flash TEST=<name>` builds and
+# flashes that test instead of the flight firmware (its own main(), own build
+# folder).  Plain `make` / `make flash` build the flight firmware as before.
+TEST ?=
+ifneq ($(TEST),)
+    ifeq ($(wildcard tests/$(TEST).c),)
+        $(error tests/$(TEST).c not found - see `make list-tests`)
+    endif
+    BUILD_DIR ?= $(ROOT)/build/test-$(TEST)
+    APP_MAIN  := tests/$(TEST).c
+else
+    APP_MAIN  := app/src/main.c
+endif
 BUILD_DIR   ?= $(ROOT)/build
 TARGET_NAME ?= firmware
 
@@ -90,7 +104,7 @@ CHIP_EXT    := $(FREERTOS)/portable/GCC/RISC-V/chip_specific_extensions/VEGA-THE
 
 # Explicit Lattice sources (using wildcard function for subdirs)
 LATTICE_SRCS := \
-	app/src/main.c \
+	$(APP_MAIN) \
 	app/src/orchestrator.c \
 	app/src/preflight.c \
 	app/src/gcs_link.c \
@@ -329,7 +343,7 @@ endif
 # ---------------------------------------------------------------------------
 # Rules
 # ---------------------------------------------------------------------------
-.PHONY: all build clean distclean flash run monitor size disasm info help check-toolchain check-serial
+.PHONY: all build clean distclean flash run monitor size disasm info help check-toolchain check-serial test-host list-tests esp32-build
 .DEFAULT_GOAL := all
 
 .PHONY: sources
@@ -481,6 +495,29 @@ info:
 	@echo "C sources     : $(words $(C_SOURCES))"
 	@echo "ASM sources   : $(words $(ASM_SOURCES))"
 
+# Host unit tests: each new firmware module on its own with fake hardware
+# (tests/host), plus the Python ground-station tests.  No board needed.
+test-host:
+	@$(MAKE) --no-print-directory -C tests/host run
+	@cd tools/tuner && python3 -m pytest -q tests
+
+# ESP32 logger firmware: compile check (needs arduino-cli with esp32:esp32
+# 2.0.x installed; see tools/tuner/README.md).  Upload is separate.
+ESP32_FQBN ?= esp32:esp32:esp32:PartitionScheme=no_ota
+ARDUINO_CLI ?= arduino-cli
+esp32-build:
+	@$(ARDUINO_CLI) compile -b $(ESP32_FQBN) --warnings default \
+	    --output-dir $(ROOT)/build/esp32 tools/tuner/lattice_esp32 2>&1 | grep -v setlocale
+
+list-tests:
+	@echo "Hardware tests - build + flash one with: make flash TEST=<name>"
+	@for f in tests/*.c; do \
+	    n=$$(basename $$f .c); \
+	    d=$$(sed -n 's/^ \* DESCRIPTION *: *//p' $$f | head -1); \
+	    printf '  %-22s %s\n' "$$n" "$$d"; \
+	done
+	@echo "Host unit tests (no board): make test-host"
+
 help:
 	@echo "make            build the firmware (bare-metal SPI HAL)"
 	@echo "make WITH_FREERTOS=1  build with FreeRTOS SPI HAL (mutex + timeout)"
@@ -493,5 +530,9 @@ help:
 	@echo "make disasm     regenerate disassembly listings"
 	@echo "make info       show resolved configuration"
 	@echo "make check-serial  verify the serial port is present and accessible"
+	@echo "make test-host  host unit tests + Python tests (no board needed)"
+	@echo "make list-tests list the hardware test programs in tests/"
+	@echo "make esp32-build  compile check of the ESP32 logger firmware (arduino-cli)"
+	@echo "make flash TEST=<name>  build + flash tests/<name>.c instead of the firmware"
 
 -include $(OBJECTS:.o=.d)

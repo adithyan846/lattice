@@ -1,0 +1,43 @@
+/***********************************************************************************
+ * FILE ID         : fake_hal.h
+ * PROJECT         : LATTICE - ARIES V3
+ * DESCRIPTION     : Host fakes for the HAL (time, UART, flash, PWM) used by the
+ *                   unit tests in tests/host.  Tests drive and inspect them
+ *                   through the fake_* functions below.
+ ***********************************************************************************/
+#ifndef LATTICE_FAKE_HAL_H
+#define LATTICE_FAKE_HAL_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "hal_uart.h"
+
+/* ---- time ---- */
+void fake_time_set_us(uint64_t us);
+void fake_time_advance_ms(uint32_t ms);
+
+/* ---- UART: bytes the "other side" sends in, bytes the firmware sent out ---- */
+#define FAKE_UART_BUF   65536U
+void     fake_uart_reset(void);
+void     fake_uart_push_rx(hal_uart_t u, const uint8_t *data, uint32_t len);
+uint32_t fake_uart_tx_len(hal_uart_t u);
+const uint8_t *fake_uart_tx(hal_uart_t u);
+void     fake_uart_tx_clear(hal_uart_t u);
+void     fake_uart_set_nb_space(hal_uart_t u, uint32_t space);  /* write_nb limit */
+
+/* ---- flash: a 2 MB chip in RAM, erased (0xFF) at reset ---- */
+#define FAKE_FLASH_SIZE 0x200000UL
+void     fake_flash_reset(void);
+uint8_t *fake_flash_mem(void);
+uint32_t fake_flash_writes_outside_window(void);  /* must stay 0 */
+uint32_t fake_flash_erase_count(void);
+void     fake_flash_fail_after_bytes(int32_t bytes);  /* -1: never; simulates power cut */
+void     fake_flash_fail_erase(bool fail);
+
+/* ---- PWM ---- */
+void     fake_pwm_reset(void);
+uint32_t fake_pwm_pulse(uint32_t ch);
+uint32_t fake_pwm_write_count(void);
+uint32_t fake_pwm_auto_stop(void);
+
+#endif

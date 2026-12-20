@@ -136,7 +136,7 @@ static void app_update(void)
     /* Get latest measurement */
     if (barometer_get_latest(&data)) {
         uart_print("temp=");
-        uart_print_centi((int32_t)(data.temperature_c * 100));
+        uart_print_centi(data.temperature_centi_c);
         uart_print(" C  pressure=");
         uart_print_u32((uint32_t)data.pressure_pa);
         uart_print(" Pa\r\n");
@@ -173,5 +173,5 @@ int main(void)
 
 void vApplicationMallocFailedHook(void) { for (;;); }
 void vApplicationIdleHook(void) { }
-void vApplicationStackOverflowHook(void *pxTask, char *pcTaskName) { (void)pxTask; (void)pcTaskName; for (;;); }
+/* vApplicationStackOverflowHook: defined in platform/thejas32/board/board.c */
 void vApplicationTickHook(void) { }

@@ -435,5 +435,5 @@ int main(void)
 
 void vApplicationMallocFailedHook(void) { for (;;); }
 void vApplicationIdleHook(void) { }
-void vApplicationStackOverflowHook(void *pxTask, char *pcTaskName) { (void)pxTask; (void)pcTaskName; for (;;); }
+/* vApplicationStackOverflowHook: defined in platform/thejas32/board/board.c */
 void vApplicationTickHook(void) { }
