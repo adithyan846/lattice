@@ -131,7 +131,12 @@ LATTICE_INCLUDES := \
 	-I$(ROOT)/devices/lsm6dso \
 	-I$(ROOT)/control \
 	-I$(ROOT)/devices/mpu6050 \
+	-I$(ROOT)/devices/ist8310 \
+	-I$(ROOT)/devices/qmc5883l \
+	-I$(ROOT)/devices/hmc5883l \
+	-I$(ROOT)/devices/lis3mdl \
 	-I$(ROOT)/interfaces/barometer \
+	-I$(ROOT)/interfaces/compass \
 	-I$(ROOT)/interfaces/imu \
 	-I$(ROOT)/interfaces/gps \
 	-I$(ROOT)/devices/m10q \
@@ -179,13 +184,18 @@ C_SOURCES := \
   $(BSP)/drivers/uart/debug_uart.c \
   $(BSP)/drivers/uart/uart.c \
   $(ROOT)/interfaces/barometer/barometer.c \
+  $(ROOT)/interfaces/compass/compass.c \
   $(ROOT)/interfaces/imu/imu.c \
   $(ROOT)/interfaces/gps/gps.c \
   $(ROOT)/devices/bmp280/bmp280.c \
   $(ROOT)/devices/esc/esc.c \
+  $(ROOT)/devices/hmc5883l/hmc5883l.c \
   $(ROOT)/devices/ibus/ibus.c \
+  $(ROOT)/devices/ist8310/ist8310.c \
+  $(ROOT)/devices/lis3mdl/lis3mdl.c \
   $(ROOT)/devices/lsm6dso/lsm6dso.c \
   $(ROOT)/devices/m10q/m10q.c \
+  $(ROOT)/devices/qmc5883l/qmc5883l.c \
   $(wildcard $(ROOT)/devices/mpu6050/*.c) \
   $(FREERTOS)/tasks.c \
   $(FREERTOS)/list.c \

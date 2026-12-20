@@ -10,6 +10,7 @@
  *   2. IMU           - found, sending data, reads ~1 g, board still and level
  *   3. Barometer     - found, sensible pressure / temperature, not noisy
  *  3b. GPS           - SAM-M10Q answers and sends solutions (fix not required)
+ *  3c. Compass       - magnetometer on the GPS module on I2C0 (not required)
  *   4. Receiver      - iBUS link up, throttle low, arm switch off
  *  4b. Live sticks   - move each real stick to both ends; values, bars and
  *                      switch changes are shown live on the console
@@ -39,6 +40,7 @@ typedef struct
     preflight_status_t imu;
     preflight_status_t baro;
     preflight_status_t gps;     /* never blocks flight (no GPS modes yet) */
+    preflight_status_t compass; /* GPS-module magnetometer on I2C0        */
     preflight_status_t rc;
     preflight_status_t sticks;  /* live test: every stick to both ends  */
     preflight_status_t motors;

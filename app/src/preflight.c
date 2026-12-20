@@ -20,6 +20,7 @@
 #include "hal_uart.h"
 #include "hal_timer.h"
 #include "imu.h"
+#include "compass.h"
 #include "barometer.h"
 #include "bmp280.h"
 #include "ibus.h"
@@ -475,6 +476,69 @@ static preflight_status_t check_gps(void)
 }
 
 /* ============================================================================
+ * 3c. COMPASS  (magnetometer on the GPS module, I2C0)
+ * ========================================================================== */
+
+#define PF_COMPASS_WAIT_MS          500U
+
+static preflight_status_t check_compass(void)
+{
+    pr("\r\n[3c] Compass (magnetometer on GPS module, I2C0)\r\n");
+
+    int ret = compass_init();
+    if (ret != COMPASS_OK)
+    {
+        pr("  init code ");
+        pr_i32(ret);
+        pr(" - no IST8310 (0x0C/0x0E), QMC5883L (0x0D), HMC5883L (0x1E)\r\n"
+           "     or LIS3MDL (0x1C/0x1E) answered on I2C0: check SDA/SCL wiring,\r\n"
+           "     power and GND\r\n");
+        pr_result("Compass", PREFLIGHT_WARN, "not found (not needed to fly yet)");
+        return PREFLIGHT_WARN;
+    }
+
+    pr("  found ");
+    pr(compass_device_name());
+    pr(" on I2C0, ID 0x");
+    pr_hex8(compass_last_device_id());
+    pr("\r\n");
+
+    compass_data_t d;
+    bool have = false;
+    uint32_t start = now_ms();
+    while (!elapsed(start, PF_COMPASS_WAIT_MS))
+    {
+        int r = compass_update();
+        if (r == 0 && compass_get_latest(&d) && d.valid)
+            have = true;
+        wait_ms(10, false);
+    }
+
+    if (!have)
+    {
+        pr_result("Compass", PREFLIGHT_WARN, "configured, but no data arrived");
+        return PREFLIGHT_WARN;
+    }
+
+    pr("  magnetic field [mG] X=");
+    pr_i32(d.mag_mg[0]);
+    pr(" Y=");
+    pr_i32(d.mag_mg[1]);
+    pr(" Z=");
+    pr_i32(d.mag_mg[2]);
+    pr(", heading ");
+    pr_i32(d.heading_cdeg / 100);
+    pr(".");
+    int32_t frac = d.heading_cdeg % 100;
+    pr_i32(frac / 10);
+    pr_i32(frac % 10);
+    pr(" deg\r\n");
+
+    pr_result("Compass", PREFLIGHT_PASS, "reading");
+    return PREFLIGHT_PASS;
+}
+
+/* ============================================================================
  * 4. RECEIVER
  * ========================================================================== */
 
@@ -815,6 +879,7 @@ void preflight_print_summary(const preflight_result_t *r)
     pr_result("IMU        ", r->imu, "");
     pr_result("Barometer  ", r->baro, "");
     pr_result("GPS        ", r->gps, "");
+    pr_result("Compass    ", r->compass, "");
     pr_result("Receiver   ", r->rc, "");
     pr_result("Sticks     ", r->sticks, "");
     pr_result("Motor test ", r->motors, "");
@@ -845,6 +910,7 @@ void preflight_run(preflight_result_t *r)
     r->imu  = check_imu();
     r->baro = check_baro();
     r->gps  = check_gps();
+    r->compass = check_compass();
 
     bool rc_running = false;
     r->rc = check_rc(&rc_running);

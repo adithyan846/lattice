@@ -30,6 +30,7 @@
 
 #include "barometer.h"
 #include "bmp280.h"
+#include "compass.h"
 #include "esc.h"
 #include "gps.h"
 #include "ibus.h"
@@ -59,6 +60,8 @@
 #define ORCH_BARO_RETRY_US          5000000U
 #define ORCH_IMU_RETRY_US           3000000U
 #define ORCH_GPS_RETRY_US           15000000U   /* search blocks ~1.3 s        */
+#define ORCH_COMPASS_PERIOD_US      50000U      /* 20 Hz magnetometer          */
+#define ORCH_COMPASS_RETRY_US       3000000U
 
 #define ORCH_IMU_ERROR_LIMIT        5U
 #define ORCH_DT_MIN_US              500U
@@ -144,6 +147,8 @@ typedef struct
     bool rc_ok;          /* iBUS driver initialised on its UART   */
     bool rc_link;        /* a valid frame seen within the timeout */
     bool gps_ok;         /* receiver found and configured          */
+    bool compass_ok;     /* magnetometer found and configured      */
+    bool compass_valid;  /* at least one sample received           */
 
     orchestrator_state_t state;
 
@@ -156,6 +161,8 @@ typedef struct
     uint32_t last_baro_retry_us;
     uint32_t last_imu_retry_us;
     uint32_t last_gps_retry_us;
+    uint32_t last_compass_us;
+    uint32_t last_compass_retry_us;
 
     uint32_t imu_error_count;
     int32_t calibration_attempt;
@@ -172,6 +179,7 @@ typedef struct
     /* Sensors */
     imu_data_t imu;
     barometer_data_t baro;
+    compass_data_t compass;
 
     /* Control stack */
     attitude_t attitude;
@@ -878,6 +886,59 @@ static void gps_service(uint32_t now)
     (void)gps_try_init();
 }
 
+static bool compass_try_init(void)
+{
+    int ret = compass_init();
+
+    g_orch.compass_ok = (ret == COMPASS_OK);
+    if (g_orch.compass_ok)
+    {
+        console_print("[ORCH] compass ready: ");
+        console_print(compass_device_name());
+        console_print(" on I2C0\r\n");
+    }
+    else
+    {
+        console_print("[ORCH] compass not available (code ");
+        console_i32(ret);
+        console_print(")\r\n");
+    }
+    return g_orch.compass_ok;
+}
+
+static void compass_service(uint32_t now)
+{
+    if (g_orch.compass_ok)
+    {
+        if (!time_reached(now, g_orch.last_compass_us + ORCH_COMPASS_PERIOD_US))
+            return;
+        g_orch.last_compass_us = now;
+
+        int ret = compass_update();
+        if (ret < 0)
+        {
+            console_print("[ORCH] compass read failed (code ");
+            console_i32(ret);
+            console_print(")\r\n");
+            g_orch.compass_ok = false;
+            g_orch.last_compass_retry_us = now;
+            return;
+        }
+
+        if (ret == 0 && compass_get_latest(&g_orch.compass) &&
+            g_orch.compass.valid)
+            g_orch.compass_valid = true;
+        return;
+    }
+
+    if (g_orch.state == ORCH_STATE_ARMED ||
+        !time_reached(now, g_orch.last_compass_retry_us + ORCH_COMPASS_RETRY_US))
+        return;
+
+    g_orch.last_compass_retry_us = now;
+    (void)compass_try_init();
+}
+
 /* ============================================================================
  * MOTOR OUTPUT
  * ========================================================================== */
@@ -1135,6 +1196,21 @@ static void telemetry_service(uint32_t now)
         }
     }
 
+    if (g_orch.compass_valid)
+    {
+        uint32_t hdg = (uint32_t)g_orch.compass.heading_cdeg;
+        console_print(" hdg=");
+        console_u32(hdg / 100U);
+        console_print(".");
+        console_u32((hdg % 100U) / 10U);
+        console_print(" mag=");
+        console_i32(g_orch.compass.mag_mg[0]);
+        console_print(",");
+        console_i32(g_orch.compass.mag_mg[1]);
+        console_print(",");
+        console_i32(g_orch.compass.mag_mg[2]);
+    }
+
     if (g_orch.baro_valid)
     {
         console_print(" alt=");
@@ -1204,12 +1280,15 @@ int orchestrator_init(void)
     g_orch.last_baro_retry_us = now;
     g_orch.last_imu_retry_us = now;
     g_orch.last_gps_retry_us = now;
+    g_orch.last_compass_us = now;
+    g_orch.last_compass_retry_us = now;
     g_orch.last_control_us = 0;
     g_orch.last_esc_us = 0;
     g_orch.next_tick_us = now;
 
     baro_try_init();
     (void)gps_try_init();
+    (void)compass_try_init();
     imu_try_init();
     rc_init();
 
@@ -1259,6 +1338,7 @@ void orchestrator_tick(uint32_t now_us)
 
     esc_service(now_us);
     gps_service(now_us);
+    compass_service(now_us);
     baro_service(now_us);
     telemetry_service(now_us);
 
@@ -1293,6 +1373,11 @@ void orchestrator_get_status(orchestrator_status_t *status)
     status->imu_ok = g_orch.imu_ok;
     status->baro_ok = g_orch.baro_ok;
     status->rc_ok = g_orch.rc_link;
+    status->compass_ok = g_orch.compass_ok;
+    status->compass_valid = g_orch.compass_valid;
+    status->compass_heading_cdeg = g_orch.compass.heading_cdeg;
+    for (uint32_t axis = 0; axis < 3; axis++)
+        status->compass_mag_mg[axis] = g_orch.compass.mag_mg[axis];
 
     status->roll_deg = g_orch.attitude.roll;
     status->pitch_deg = g_orch.attitude.pitch;

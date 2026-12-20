@@ -9,6 +9,10 @@
 #define BOARD_LED_BLUE_PIN   ((hal_gpio_pin_t)23)
 
 #define BOARD_I2C_IMU_BUS    HAL_I2C_BUS_0
+
+/* GPS module compass / magnetometer on I2C0 (shared with the MPU6050 if
+ * fitted and with the GPS module's I2C pins). */
+#define BOARD_I2C_COMPASS_BUS HAL_I2C_BUS_0
 #define BOARD_SPI_FLASH_BUS  HAL_SPI_BUS_0
 
 /* LSM6DSO on header J7: SPI1CLK / SPI1MOSI / SPI1MISO / SPI1CSN (CS0) */

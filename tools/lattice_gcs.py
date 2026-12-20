@@ -179,7 +179,7 @@ class App:
         self.checks = {}
         for key, name in [("hb", "FC connected"), ("esc", "ESC outputs"), ("imu", "IMU"),
                           ("level", "IMU level/still"), ("baro", "Barometer"),
-                          ("gps", "GPS"),
+                          ("gps", "GPS"), ("compass", "Compass"),
                           ("rc", "Receiver link"), ("arm", "Arm switch OFF")]:
             row = ttk.Frame(chk)
             row.pack(fill="x", pady=1)
@@ -200,7 +200,8 @@ class App:
                           ("alt", "Baro alt (cm)"),
                           ("gpsfix", "GPS fix / sats"), ("lat", "Latitude"),
                           ("lon", "Longitude"), ("galt", "GPS alt (m)"),
-                          ("hacc", "GPS accuracy (m)"), ("gspd", "GPS speed (m/s)")]:
+                          ("hacc", "GPS accuracy (m)"), ("gspd", "GPS speed (m/s)"),
+                          ("hdg", "Heading (deg)"), ("mag", "Mag field (mG)")]:
             row = ttk.Frame(sen)
             row.pack(fill="x")
             ttk.Label(row, text=name, width=14).pack(side="left")
@@ -406,6 +407,12 @@ class App:
                 if len(f) > 6 and not int(f[6]):
                     self._set_check("gps", False, "no data")
                     self.sens["gpsfix"].config(text="no data")
+                if len(f) > 7:
+                    ok = bool(int(f[7]))
+                    self._set_check("compass", ok, "ok" if ok else "not found")
+                    if not ok:
+                        self.sens["hdg"].config(text="-")
+                        self.sens["mag"].config(text="-")
             elif kind == "ATT":
                 v = [int(x) for x in f[1:9]]
                 self.roll, self.pitch = v[0] / 100.0, v[1] / 100.0
@@ -445,6 +452,12 @@ class App:
                 else:
                     for k in ("lat", "lon", "galt", "hacc", "gspd"):
                         self.sens[k].config(text="-")
+            elif kind == "MAG":
+                hdg = int(f[1]) / 100.0
+                mx, my, mz = int(f[2]), int(f[3]), int(f[4])
+                self._set_check("compass", True, "reading")
+                self.sens["hdg"].config(text=f"{hdg:6.2f}")
+                self.sens["mag"].config(text=f"{mx:+5d} {my:+5d} {mz:+5d}")
             elif kind == "RC":
                 link = int(f[1])
                 chans = [int(x) for x in f[2:8]]
