@@ -328,6 +328,21 @@ static int bmp280_read_calibration(bmp280_dev_t *dev)
  *   5. Configure IIR filter and oversampling, stay in sleep mode.
  */
 
+/*
+ * IDs that answer with the BMP280 register map.  Modules sold as "BMP280"
+ * often carry a sample part (0x56 / 0x57) or a BME280 (0x60).  A BME280 has
+ * the same pressure / temperature registers, calibration block and
+ * compensation; its humidity channel is simply left off.  Accepting only
+ * 0x58 made those boards report "barometer not found".
+ */
+static bool bmp280_chip_id_supported(uint8_t id)
+{
+    return id == BMP280_CHIP_ID ||
+           id == BMP280_CHIP_ID_SAMPLE1 ||
+           id == BMP280_CHIP_ID_SAMPLE2 ||
+           id == BME280_CHIP_ID;
+}
+
 static int bmp280_init_device(bmp280_dev_t *dev, hal_spi_bus_t bus)
 {
     int ret;
@@ -348,7 +363,7 @@ static int bmp280_init_device(bmp280_dev_t *dev, hal_spi_bus_t bus)
     if (ret != BMP280_OK)
         return ret;
 
-    if (dev->chip_id != BMP280_CHIP_ID)
+    if (!bmp280_chip_id_supported(dev->chip_id))
         return BMP280_ERR_CHIP_ID;
 
     /* Reset BMP280. */
@@ -681,6 +696,11 @@ int bmp280_update(void)
     return BMP280_OK;
 }
 
+
+bool bmp280_is_bme280(void)
+{
+    return bmp280_device.chip_id == BME280_CHIP_ID;
+}
 
 uint8_t bmp280_last_chip_id(void)
 {

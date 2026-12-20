@@ -77,6 +77,20 @@ CMODEL   ?= -mcmodel=medany
 # ---------------------------------------------------------------------------
 ROOT := $(CURDIR)
 FREERTOS_DIR := $(ROOT)/freertos-thejas32
+
+# Hardware test programs (tests/<name>.c): `make flash TEST=<name>` builds and
+# flashes that test instead of the flight firmware (its own main(), own build
+# folder).  Plain `make` / `make flash` build the flight firmware as before.
+TEST ?=
+ifneq ($(TEST),)
+    ifeq ($(wildcard tests/$(TEST).c),)
+        $(error tests/$(TEST).c not found - see `make list-tests`)
+    endif
+    BUILD_DIR ?= $(ROOT)/build/test-$(TEST)
+    APP_MAIN  := tests/$(TEST).c
+else
+    APP_MAIN  := app/src/main.c
+endif
 BUILD_DIR   ?= $(ROOT)/build
 TARGET_NAME ?= firmware
 
@@ -90,7 +104,14 @@ CHIP_EXT    := $(FREERTOS)/portable/GCC/RISC-V/chip_specific_extensions/VEGA-THE
 
 # Explicit Lattice sources (using wildcard function for subdirs)
 LATTICE_SRCS := \
-	app/src/main.c \
+	$(APP_MAIN) \
+	app/src/orchestrator.c \
+	app/src/preflight.c \
+	app/src/gcs_link.c \
+	app/src/params.c \
+	app/src/param_store.c \
+	app/src/events.c \
+	app/src/tune_link.c \
 	$(wildcard core/*.c) \
 	$(wildcard devices/*.c) \
 	$(wildcard interfaces/*.c) \
@@ -101,6 +122,7 @@ LATTICE_SRCS := \
 	platform/thejas32/gpio.c \
 	platform/thejas32/timer.c \
 	platform/thejas32/uart.c \
+	platform/thejas32/flash.c \
 	platform/thejas32/pwm.c \
 	platform/thejas32/div64.c
 
@@ -120,8 +142,11 @@ endif
 
 LATTICE_INCLUDES := \
 	-I$(ROOT)/app/include \
+	-I$(ROOT)/app/src \
 	-I$(ROOT)/core/include \
 	-I$(ROOT)/devices/bmp280 \
+	-I$(ROOT)/devices/esc \
+	-I$(ROOT)/devices/ibus \
 	-I$(ROOT)/devices/lsm6dso \
 	-I$(ROOT)/control \
 	-I$(ROOT)/devices/mpu6050 \
@@ -173,6 +198,8 @@ C_SOURCES := \
   $(ROOT)/interfaces/barometer/barometer.c \
   $(ROOT)/interfaces/imu/imu.c \
   $(ROOT)/devices/bmp280/bmp280.c \
+  $(ROOT)/devices/esc/esc.c \
+  $(ROOT)/devices/ibus/ibus.c \
   $(ROOT)/devices/lsm6dso/lsm6dso.c \
   $(wildcard $(ROOT)/devices/mpu6050/*.c) \
   $(FREERTOS)/tasks.c \
@@ -225,7 +252,7 @@ COMMON_FLAGS := \
 
 OPT ?= -Og -g
 
-CFLAGS      := $(COMMON_FLAGS) $(INCLUDES) $(OPT) -std=gnu11 -MMD -MP
+CFLAGS      := $(COMMON_FLAGS) $(INCLUDES) $(OPT) -std=gnu11 -MMD -MP $(EXTRA_CFLAGS)
 ifeq ($(WITH_FREERTOS),1)
     CFLAGS += -DWITH_FREERTOS
 endif
@@ -233,7 +260,9 @@ endif
 # include path, so ASM gets INCLUDES too (harmless, and keeps it simple).
 ASMFLAGS    := $(COMMON_FLAGS) $(INCLUDES) $(OPT) -MMD -MP
 
-LDSCRIPT := $(DEMO)/riscv-thejas32.ld
+# Project copy of the demo script, linked at 0x202000 where the ARIES v3
+# bootloader really places the image (see the header of the .ld file).
+LDSCRIPT := $(ROOT)/platform/thejas32/thejas32.ld
 
 LDFLAGS := \
   $(ARCH) $(ABI) $(CMODEL) \
@@ -253,7 +282,15 @@ LDLIBS := -Wl,--start-group -lgcc -lc -lm -Wl,--end-group
 # ---------------------------------------------------------------------------
 # Flash configuration (ARIES / THEJAS32 board)
 # ---------------------------------------------------------------------------
-SERIAL_PORT ?= /dev/ttyUSB0
+# The ARIES v3 USB chip is a CP2102N with the reset GPIO (it registers a
+# "cp210x" gpiochip); the ESP32 DevKit's CP2102 does not.  So the ARIES is the
+# ttyUSB that sits on the same USB interface as that gpiochip - found here so
+# plugging the ESP32 in first (it then takes ttyUSB0) cannot send the firmware
+# to the wrong board.  Falls back to /dev/ttyUSB0.
+ARIES_TTY := $(firstword $(shell for c in /sys/class/gpio/gpiochip*; do \
+  [ "$$(cat $$c/label 2>/dev/null)" = cp210x ] || continue; \
+  ls "$$(readlink -f $$c/device)" 2>/dev/null | grep '^ttyUSB'; done))
+SERIAL_PORT ?= /dev/$(if $(ARIES_TTY),$(ARIES_TTY),ttyUSB0)
 # flasher.bat pulses the board into its loader (sudo reset) and then runs
 # xmodemflasher, so no RESET press is needed. It asks for the sudo password.
 FLASH_TOOL_CANDIDATES := \
@@ -267,6 +304,20 @@ FLASH_TOOL  ?= $(firstword $(wildcard $(FLASH_TOOL_CANDIDATES)) \
 FLASH_DIR   := $(dir $(FLASH_TOOL))
 FLASH_RESET := $(FLASH_DIR)reset
 FLASH_XMODEM := $(FLASH_DIR)xmodemflasher
+
+# The reset tool pulses the first CP210x GPIO chip it finds; it cannot be told
+# which one.  If a CP210x GPIO chip belongs to some other device than
+# SERIAL_PORT, it would reset the wrong board and the flasher waits forever.
+# Prints: own   = the only CP210x GPIO chip belongs to SERIAL_PORT (safe)
+#         other = a CP210x GPIO chip of another device exists (do not reset)
+#         none  = no CP210x GPIO chip at all
+FLASH_GPIO_STATE := port=$$(dirname "$$(readlink -f /sys/class/tty/$(notdir $(SERIAL_PORT))/device 2>/dev/null)"); \
+  own=0; other=0; \
+  for c in /sys/class/gpio/gpiochip*; do \
+    [ "$$(cat $$c/label 2>/dev/null)" = cp210x ] || continue; \
+    if [ -n "$$port" ] && [ "$$(readlink -f $$c/device)" = "$$port" ]; then own=1; else other=1; fi; \
+  done; \
+  if [ $$other = 1 ]; then echo other; elif [ $$own = 1 ]; then echo own; else echo none; fi
 FLASH_BAUD  ?= 115200
 
 # Serial console used by `make monitor`.
@@ -292,7 +343,7 @@ endif
 # ---------------------------------------------------------------------------
 # Rules
 # ---------------------------------------------------------------------------
-.PHONY: all build clean distclean flash run monitor size disasm info help check-toolchain check-serial
+.PHONY: all build clean distclean flash run monitor size disasm info help check-toolchain check-serial test-host list-tests esp32-build
 .DEFAULT_GOAL := all
 
 .PHONY: sources
@@ -398,7 +449,12 @@ flash: $(BIN) check-serial
 	    echo "       set FLASH_TOOL=/path/to/vega-flasher/flasher.bat"; \
 	    exit 1; \
 	fi
-	@if [ -x "$(FLASH_RESET)" ] && "$(FLASH_RESET)" >/dev/null 2>&1; then \
+	@gpio=$$($(FLASH_GPIO_STATE)); \
+	if [ "$$gpio" = other ]; then \
+	    echo "  RESET  the reset GPIO belongs to another USB device: not using the reset tool."; \
+	    echo "         >>> Press the RESET button on the ARIES now. <<<"; \
+	    "$(FLASH_XMODEM)" $(SERIAL_PORT) $(BIN); \
+	elif [ "$$gpio" = own ] && [ -x "$(FLASH_RESET)" ] && "$(FLASH_RESET)" >/dev/null 2>&1; then \
 	    echo "  RESET  board put into loader (no sudo)"; \
 	    "$(FLASH_XMODEM)" $(SERIAL_PORT) $(BIN); \
 	else \
@@ -439,6 +495,29 @@ info:
 	@echo "C sources     : $(words $(C_SOURCES))"
 	@echo "ASM sources   : $(words $(ASM_SOURCES))"
 
+# Host unit tests: each new firmware module on its own with fake hardware
+# (tests/host), plus the Python ground-station tests.  No board needed.
+test-host:
+	@$(MAKE) --no-print-directory -C tests/host run
+	@cd tools/tuner && python3 -m pytest -q tests
+
+# ESP32 logger firmware: compile check (needs arduino-cli with esp32:esp32
+# 2.0.x installed; see tools/tuner/README.md).  Upload is separate.
+ESP32_FQBN ?= esp32:esp32:esp32:PartitionScheme=no_ota
+ARDUINO_CLI ?= arduino-cli
+esp32-build:
+	@$(ARDUINO_CLI) compile -b $(ESP32_FQBN) --warnings default \
+	    --output-dir $(ROOT)/build/esp32 tools/tuner/lattice_esp32 2>&1 | grep -v setlocale
+
+list-tests:
+	@echo "Hardware tests - build + flash one with: make flash TEST=<name>"
+	@for f in tests/*.c; do \
+	    n=$$(basename $$f .c); \
+	    d=$$(sed -n 's/^ \* DESCRIPTION *: *//p' $$f | head -1); \
+	    printf '  %-22s %s\n' "$$n" "$$d"; \
+	done
+	@echo "Host unit tests (no board): make test-host"
+
 help:
 	@echo "make            build the firmware (bare-metal SPI HAL)"
 	@echo "make WITH_FREERTOS=1  build with FreeRTOS SPI HAL (mutex + timeout)"
@@ -451,5 +530,9 @@ help:
 	@echo "make disasm     regenerate disassembly listings"
 	@echo "make info       show resolved configuration"
 	@echo "make check-serial  verify the serial port is present and accessible"
+	@echo "make test-host  host unit tests + Python tests (no board needed)"
+	@echo "make list-tests list the hardware test programs in tests/"
+	@echo "make esp32-build  compile check of the ESP32 logger firmware (arduino-cli)"
+	@echo "make flash TEST=<name>  build + flash tests/<name>.c instead of the firmware"
 
 -include $(OBJECTS:.o=.d)

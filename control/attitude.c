@@ -45,10 +45,13 @@ void attitude_update(attitude_t *a,
         return;
     }
 
-    /* tilt from the direction of gravity */
-    fix16_t roll_acc  = fix16_atan2(ay, az);
+    /* tilt from the direction of gravity.
+     * Body frame is FRD (x forward, y right, z down), so the accelerometer
+     * reports (0, 0, -1 g) at level and the signs are inverted relative to
+     * a z-up sensor. */
+    fix16_t roll_acc  = fix16_atan2(fix16_sub(0, ay), fix16_sub(0, az));
     fix16_t yz        = fix16_sqrt(fix16_add(fix16_mul(ay, ay), fix16_mul(az, az)));
-    fix16_t pitch_acc = fix16_atan2(fix16_sub(0, ax), yz);
+    fix16_t pitch_acc = fix16_atan2(ax, yz);
 
     /* first good reading: start from the accelerometer instead of 0 */
     if (!a->initialised) {

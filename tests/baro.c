@@ -136,7 +136,7 @@ static void app_update(void)
     /* Get latest measurement */
     if (barometer_get_latest(&data)) {
         uart_print("temp=");
-        uart_print_centi((int32_t)(data.temperature_c * 100));
+        uart_print_centi(data.temperature_centi_c);
         uart_print(" C  pressure=");
         uart_print_u32((uint32_t)data.pressure_pa);
         uart_print(" Pa\r\n");

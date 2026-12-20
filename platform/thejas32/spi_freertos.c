@@ -1,5 +1,6 @@
 #include "hal_spi.h"
 #include "hal_errno.h"
+#include "uart_poll.h"
 #include "stdlib.h"
 #include "spi.h"
 #include "config.h"
@@ -56,6 +57,7 @@ static inline int spi_wait_status(uint8_t vega_spi, uint32_t mask, int want_set,
         if (((status & mask) != 0U) == (want_set != 0)) {
             return 0;
         }
+        thejas32_uart_poll();   /* keep the receiver UART drained */
         if (timeout_ms != 0) {
             TickType_t now = xTaskGetTickCount();
             if ((now - start_tick) >= pdMS_TO_TICKS(timeout_ms)) {
