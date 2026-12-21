@@ -54,6 +54,9 @@
 #define BMP280_CTRL_MEAS_FORCED \
     ((BMP280_OSRS_T << 5) | (BMP280_OSRS_P << 2) | 0x01)
 
+#define BMP280_CTRL_MEAS_NORMAL \
+    ((BMP280_OSRS_T << 5) | (BMP280_OSRS_P << 2) | 0x03)
+
 #define BMP280_CTRL_MEAS_SLEEP \
     ((BMP280_OSRS_T << 5) | (BMP280_OSRS_P << 2) | 0x00)
 
@@ -121,6 +124,8 @@ typedef struct
 static bmp280_dev_t bmp280_device;
 
 static bool bmp280_ready = false;
+static bool bmp280_continuous = false;
+static uint32_t bmp280_last_poll_ms = 0;
 
 
 /* ============================================================================
@@ -404,48 +409,19 @@ static int bmp280_init_device(bmp280_dev_t *dev, hal_spi_bus_t bus)
  * ========================================================================== */
 
 /*
- * Trigger a forced measurement and read raw pressure and temperature ADC
- * values.
+ * Read the raw pressure and temperature ADC registers (no conversion start,
+ * no waiting: the caller guarantees a completed measurement).
  */
 
-static int bmp280_read_raw(
+static int bmp280_read_adc(
     bmp280_dev_t *dev,
     int32_t *adc_P,
     int32_t *adc_T)
 {
-    uint8_t status;
     uint8_t pbuf[3];
     uint8_t tbuf[3];
     int ret;
 
-    uint32_t timeout = BMP280_POLL_TIMEOUT_MS;
-
-    /* Start forced-mode measurement. */
-    ret = bmp280_write_reg(dev, BMP280_REG_CTRL_MEAS, BMP280_CTRL_MEAS_FORCED);
-    if (ret != BMP280_OK)
-        return ret;
-
-    delay_ms(BMP280_MEASURE_DELAY_MS);
-
-    /* Wait until measurement is complete. */
-    for (;;)
-    {
-        ret = bmp280_read_reg(dev, BMP280_REG_STATUS, &status);
-        if (ret != BMP280_OK)
-            return ret;
-
-        if ((status & BMP280_STATUS_MEASURING) == 0)
-            break;
-
-        if (timeout < BMP280_POLL_PERIOD_MS)
-            return BMP280_ERR_TIMEOUT;
-
-        delay_ms(BMP280_POLL_PERIOD_MS);
-
-        timeout -= BMP280_POLL_PERIOD_MS;
-    }
-
-    /* Read pressure and temperature ADC registers. */
     ret = bmp280_read_regs(dev, BMP280_REG_PRESS_MSB, pbuf, 3);
     if (ret != BMP280_OK)
         return ret;
@@ -476,6 +452,50 @@ static int bmp280_read_raw(
     }
 
     return BMP280_OK;
+}
+
+
+/*
+ * Trigger a forced measurement and read raw pressure and temperature ADC
+ * values.
+ */
+
+static int bmp280_read_raw(
+    bmp280_dev_t *dev,
+    int32_t *adc_P,
+    int32_t *adc_T)
+{
+    uint8_t status;
+    int ret;
+
+    uint32_t timeout = BMP280_POLL_TIMEOUT_MS;
+
+    /* Start forced-mode measurement. */
+    ret = bmp280_write_reg(dev, BMP280_REG_CTRL_MEAS, BMP280_CTRL_MEAS_FORCED);
+    if (ret != BMP280_OK)
+        return ret;
+
+    delay_ms(BMP280_MEASURE_DELAY_MS);
+
+    /* Wait until measurement is complete. */
+    for (;;)
+    {
+        ret = bmp280_read_reg(dev, BMP280_REG_STATUS, &status);
+        if (ret != BMP280_OK)
+            return ret;
+
+        if ((status & BMP280_STATUS_MEASURING) == 0)
+            break;
+
+        if (timeout < BMP280_POLL_PERIOD_MS)
+            return BMP280_ERR_TIMEOUT;
+
+        delay_ms(BMP280_POLL_PERIOD_MS);
+
+        timeout -= BMP280_POLL_PERIOD_MS;
+    }
+
+    return bmp280_read_adc(dev, adc_P, adc_T);
 }
 
 
@@ -633,6 +653,24 @@ static int bmp280_read_measurement(bmp280_dev_t *dev)
 }
 
 
+/* Publish the compensated values through the barometer interface. */
+static void bmp280_publish_latest(void)
+{
+    barometer_data_t data = {0};
+
+    data.temperature_centi_c = bmp280_device.last_temp_centi;
+    data.pressure_pa = bmp280_device.last_pressure_pa;
+    data.timestamp_ms = (uint32_t)hal_time_ms();
+    data.valid = true;
+
+    /*
+     * Publish calibrated measurements.
+     * The application accesses them through barometer_get_latest().
+     */
+    barometer_publish(&data);
+}
+
+
 /* ============================================================================
  * PUBLIC DEVICE API
  * ========================================================================== */
@@ -647,6 +685,8 @@ static int bmp280_read_measurement(bmp280_dev_t *dev)
 int bmp280_init(hal_spi_bus_t bus)
 {
     bmp280_ready = false;
+    bmp280_continuous = false;
+    bmp280_last_poll_ms = 0;
 
     int ret = bmp280_init_device(&bmp280_device, bus);
 
@@ -660,7 +700,7 @@ int bmp280_init(hal_spi_bus_t bus)
 
 
 /*
- * Perform one measurement and publish it through the
+ * Perform one blocking forced measurement and publish it through the
  * barometer interface.
  */
 
@@ -669,30 +709,68 @@ int bmp280_update(void)
     if (!bmp280_ready)
         return BMP280_ERR_NOT_READY;
 
+    bmp280_continuous = false;
+
     int ret = bmp280_read_measurement(&bmp280_device);
 
     if (ret != BMP280_OK)
         return ret;
 
-    barometer_data_t data = {0};
+    bmp280_publish_latest();
 
-    data.temperature_centi_c = bmp280_device.last_temp_centi;
-    data.pressure_pa = bmp280_device.last_pressure_pa;
+    return BMP280_OK;
+}
 
-    /*
-     * TODO:
-     * Replace with the Lattice system timestamp API.
-     */
-    data.timestamp_ms = 0;
 
-    data.valid = true;
+/*
+ * Switch the sensor into normal mode so conversions run continuously in the
+ * background.  bmp280_poll() then reads the latest result without waiting.
+ */
 
-    /*
-     * Publish calibrated measurements.
-     * The application accesses them through barometer_get_latest().
-     */
-    barometer_publish(&data);
+int bmp280_start_continuous(void)
+{
+    if (!bmp280_ready)
+        return BMP280_ERR_NOT_READY;
 
+    int ret = bmp280_write_reg(&bmp280_device, BMP280_REG_CTRL_MEAS,
+                               BMP280_CTRL_MEAS_NORMAL);
+    if (ret != BMP280_OK)
+        return ret;
+
+    bmp280_continuous = true;
+    bmp280_last_poll_ms = (uint32_t)hal_time_ms();
+    return BMP280_OK;
+}
+
+
+/*
+ * Non-blocking continuous-mode poll.  Waits at least BMP280_CONVERSION_MS
+ * between reads; never sleeps.
+ */
+
+int bmp280_poll(void)
+{
+    if (!bmp280_ready || !bmp280_continuous)
+        return BMP280_ERR_NOT_READY;
+
+    uint32_t now_ms = (uint32_t)hal_time_ms();
+
+    if ((uint32_t)(now_ms - bmp280_last_poll_ms) < BMP280_CONVERSION_MS)
+        return BMP280_NO_DATA;
+
+    bmp280_last_poll_ms = now_ms;
+
+    int32_t adc_P;
+    int32_t adc_T;
+    int ret = bmp280_read_adc(&bmp280_device, &adc_P, &adc_T);
+    if (ret != BMP280_OK)
+        return ret;
+
+    ret = bmp280_compensate(&bmp280_device, adc_P, adc_T);
+    if (ret != BMP280_OK)
+        return ret;
+
+    bmp280_publish_latest();
     return BMP280_OK;
 }
 

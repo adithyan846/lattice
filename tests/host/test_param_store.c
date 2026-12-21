@@ -68,7 +68,7 @@ static void test_save_load_roundtrip(void)
     CHECK_EQ(get("ITERM_TAKEOFF"), 25);
     param_store_boot_load();
     param_store_info(&info);
-    CHECK_EQ(info.loaded, 24);
+    CHECK_EQ(info.loaded, 30);
     CHECK_EQ(info.skipped, 0);
     CHECK_EQ(get("ITERM_TAKEOFF"), 40);
     CHECK_EQ(get("RATE_ROLL_D"), 210);
@@ -99,7 +99,7 @@ static void test_power_cut_keeps_previous(void)
     setup();
     set("ITERM_TAKEOFF", 40);
     CHECK_EQ(param_store_save(), PSTORE_OK);          /* good copy, seq 1 */
-    for (int32_t cut = 0; cut < 24 * 20 + 16; cut += 37)
+    for (int32_t cut = 0; cut < 30 * 20 + 16; cut += 37)
     {
         set("ITERM_TAKEOFF", 60);
         fake_flash_fail_after_bytes(cut);             /* power lost mid-save */
@@ -155,7 +155,7 @@ static void test_unknown_names_skipped(void)
     CHECK_EQ(param_store_load(), PSTORE_OK);
     pstore_info_t info;
     param_store_info(&info);
-    CHECK_EQ(info.loaded, 23);
+    CHECK_EQ(info.loaded, 29);
     CHECK_EQ(info.skipped, 1);
 }
 

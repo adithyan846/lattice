@@ -850,6 +850,7 @@ class MainWindow(QtWidgets.QMainWindow):
             + ("" if hb.imu_ok else "   |   IMU FAULT") + ("" if hb.rc_link else "   |   no RC link")
             + (("   |   I-term ON" if hb.airborne else "   |   I-term held (below takeoff throttle)")
                if hb.armed else "")
+            + ("   |   ALT HOLD" if hb.alt_hold else "")
             + ("   |   LEVEL CALIBRATION…" if hb.leveling else ""))
         self.lbl_link.setToolTip(
             "tick max: longest control tick (must stay well under 2000 µs)\n"
@@ -1239,7 +1240,7 @@ class MainWindow(QtWidgets.QMainWindow):
         elif hb.not_safe:
             text, bg = "NOT SAFE", "#c0392b"
         elif hb.armed:
-            text, bg = "ARMED", "#c0392b"
+            text, bg = ("ARMED ALT", "#8e24aa") if hb.alt_hold else ("ARMED", "#c0392b")
         elif hb.state == "DISARMED":
             text, bg = "DISARMED", "#2e7d32"
         else:

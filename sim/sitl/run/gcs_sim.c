@@ -92,6 +92,9 @@ int hal_uart_write(hal_uart_t u, const uint8_t *d, uint32_t n)
     }
     return 0;
 }
+int hal_uart_write_nb(hal_uart_t u, const uint8_t *d, uint32_t n)
+{ return hal_uart_write(u, d, n) == 0 ? (int)n : -1; }
+uint32_t hal_uart_tx_pending(hal_uart_t u) { (void)u; return 0; }
 int hal_uart_read(hal_uart_t u, uint8_t *d, uint32_t n, uint32_t t)
 {
     (void)t;
@@ -116,6 +119,7 @@ int hal_pwm_write(const uint32_t *p, uint32_t count)
     for (uint32_t i = 0; i < count && i < 4; i++) motor_us[i] = (uint16_t)p[i];
     return 0;
 }
+int hal_pwm_set_auto_stop(uint32_t frames) { (void)frames; return 0; }
 int hal_gpio_write(uint16_t pin, int level) { (void)pin; (void)level; return 0; }
 int board_init(void) { return 0; }
 
@@ -135,16 +139,63 @@ int mpu6050_init(hal_i2c_bus_t b) { (void)b; return -1; }
 int mpu6050_update(void) { return -1; }
 int mpu6050_calibrate(void) { return -1; }
 uint8_t mpu6050_last_who_am_i(void) { return 0xFF; }
-int bmp280_init(hal_spi_bus_t b) { (void)b; return 0; }
+/* No I2C devices in the simulation (compass probes find nothing). */
+int hal_i2c_init(hal_i2c_bus_t b, uint32_t f) { (void)b; (void)f; return 0; }
+int hal_i2c_deinit(hal_i2c_bus_t b) { (void)b; return 0; }
+int hal_i2c_write(hal_i2c_bus_t b, uint8_t a, const uint8_t *d, uint32_t n)
+{ (void)b; (void)a; (void)d; (void)n; return -1; }
+int hal_i2c_read(hal_i2c_bus_t b, uint8_t a, uint8_t *d, uint32_t n)
+{ (void)b; (void)a; (void)d; (void)n; return -1; }
+int hal_i2c_write_read(hal_i2c_bus_t b, uint8_t a, const uint8_t *w, uint32_t wn,
+                       uint8_t *r, uint32_t rn)
+{ (void)b; (void)a; (void)w; (void)wn; (void)r; (void)rn; return -1; }
+static bool sim_baro_ready, sim_baro_continuous;
+static uint32_t sim_baro_last_poll_ms;
+int bmp280_init(hal_spi_bus_t b)
+{
+    (void)b;
+    sim_baro_ready = true;
+    sim_baro_continuous = false;
+    sim_baro_last_poll_ms = 0;
+    return 0;
+}
 int bmp280_update(void)
 {
     barometer_data_t d;
+    sim_baro_continuous = false;
+    if (!sim_baro_ready || !sim_plant_read_baro(&d)) return -1;
+    d.timestamp_ms = (uint32_t)hal_time_ms();
+    d.valid = true;
+    barometer_publish(&d);
+    return 0;
+}
+int bmp280_start_continuous(void)
+{
+    if (!sim_baro_ready) return -1;
+    sim_baro_continuous = true;
+    sim_baro_last_poll_ms = (uint32_t)hal_time_ms();
+    return 0;
+}
+int bmp280_poll(void)
+{
+    if (!sim_baro_ready || !sim_baro_continuous) return -1;
+    uint32_t now_ms = (uint32_t)hal_time_ms();
+    if ((uint32_t)(now_ms - sim_baro_last_poll_ms) < 45U) return 1;
+    sim_baro_last_poll_ms = now_ms;
+    barometer_data_t d;
     if (!sim_plant_read_baro(&d)) return -1;
+    d.timestamp_ms = now_ms;
     d.valid = true;
     barometer_publish(&d);
     return 0;
 }
 uint8_t bmp280_last_chip_id(void) { return 0x58; }
+int hal_flash_read_id(uint8_t id[3]) { (void)id; return -1; }
+int hal_flash_read(uint32_t a, uint8_t *b, uint32_t n) { (void)a; (void)b; (void)n; return -1; }
+int hal_flash_erase_sector(uint32_t a) { (void)a; return -1; }
+int hal_flash_program(uint32_t a, const uint8_t *d, uint32_t n)
+{ (void)a; (void)d; (void)n; return -1; }
+bool hal_flash_writable(uint32_t a, uint32_t n) { (void)a; (void)n; return false; }
 
 /* ---------------- main ---------------- */
 int main(int argc, char **argv)

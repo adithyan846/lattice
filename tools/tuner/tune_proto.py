@@ -111,6 +111,7 @@ class Heartbeat:
     airborne: bool = False   # armed and I-term released (past takeoff throttle)
     leveling: bool = False   # level calibration running
     startup_step: int = 0    # self-test check running (STARTUP_STEPS), 7 = finished
+    alt_hold: bool = False   # altitude hold engaged
 
     @property
     def not_safe(self):
@@ -237,6 +238,8 @@ EVENT_TEXT = {
     23: ("Gyro calibrated", lambda a, v: "noisy - bias left at zero, keep it still at power-on" if a else "ok"),
     24: ("Parameter save FAILED", lambda a, v: f"flash error {v}"),
     25: ("Start-up check", lambda a, v: f"{SELFTEST_ITEMS.get(a, f'#{a}')}: {SELFTEST_RESULT.get(v, v)}"),
+    26: ("Altitude hold", lambda a, v: {0: f"engaged at {v} cm", 1: "disengaged",
+                                          2: f"aborted: barometer failed (was {v} cm)"}.get(a, f"aux {a}")),
 }
 
 
@@ -305,7 +308,8 @@ def decode(ftype: int, p: bytes):
                          bool(flags & 1), bool(flags & 2), bool(flags & 4), bool(flags & 8),
                          up, hz, pc, tick, late, drop, bad,
                          tuple(name for bit, name in SELFTEST_FAILS if fails & bit), ev,
-                         bool(flags & 0x10), bool(flags & 0x20), step)
+                         bool(flags & 0x10), bool(flags & 0x20), step,
+                         bool(flags & 0x40))
     if ftype == SAMPLE and len(p) >= 58:
         v = struct.unpack_from("<II18hhhH4H", p)
         a = v[2:20]

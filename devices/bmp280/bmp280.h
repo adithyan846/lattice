@@ -91,6 +91,10 @@
 #define BMP280_POLL_TIMEOUT_MS      100
 #define BMP280_POLL_PERIOD_MS       1
 
+/* Minimum spacing between continuous-mode samples: one forced conversion
+ * (temp x2 / pressure x16) takes ~43 ms, so wait slightly longer. */
+#define BMP280_CONVERSION_MS        45U
+
 /* ============================================================================
  * DEFAULT CONFIGURATION
  * ========================================================================== */
@@ -108,7 +112,8 @@
  * ========================================================================== */
 
 #define BMP280_OK                0
-#define BMP280_ERR_NOT_READY    -1   /* bmp280_update() before a good init   */
+#define BMP280_NO_DATA           1    /* bmp280_poll(): no new sample yet     */
+#define BMP280_ERR_NOT_READY    -1   /* update/poll before a good init       */
 #define BMP280_ERR_BUS          -2   /* SPI transaction failed / timed out   */
 #define BMP280_ERR_CHIP_ID      -3   /* 0xD0 not 0x56/0x57/0x58 (BMP) or 0x60 (BME) */
 #define BMP280_ERR_CALIB        -4   /* calibration block all 0x00 / 0xFF    */
@@ -121,7 +126,16 @@
  * by the platform layer before calling bmp280_init().
  */
 int bmp280_init(hal_spi_bus_t bus);
+
+/* Blocking forced conversion, for pre-flight / standalone tools. */
 int bmp280_update(void);
+
+/* Non-blocking continuous sampling in normal mode.  start puts the part in
+ * normal mode; poll never waits: it returns 0 and publishes a sample when the
+ * conversion interval has elapsed, BMP280_NO_DATA while waiting, or a negative
+ * error on a bus/data failure. */
+int bmp280_start_continuous(void);
+int bmp280_poll(void);
 
 /* Last chip ID byte read during bmp280_init(), for diagnostics. */
 uint8_t bmp280_last_chip_id(void);

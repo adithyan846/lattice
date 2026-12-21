@@ -16,6 +16,9 @@ typedef struct
     pid_params_t pid[ORCH_AXIS_COUNT];
     fix16_t      angle_kp, angle_max_rate, gyro_lpf_hz, iterm_takeoff;
     fix16_t      trim_roll, trim_pitch;
+    alt_hold_config_t alt_cfg;
+    bool         alt_hold_active;
+    bool         alt_hold_request;
     uint32_t     tick_count;
     uint32_t     level_starts;
 } fake_orch_t;

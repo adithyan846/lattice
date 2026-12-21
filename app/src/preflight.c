@@ -356,7 +356,7 @@ static preflight_status_t check_baro(void)
         else
             pr(" -> chip found, but reset / calibration / setup failed\r\n");
         pr_result("Barometer", PREFLIGHT_FAIL,
-                  "BMP280 not working (no altitude hold; manual flight still possible)");
+                  "BMP280 not working (altitude hold unavailable; manual flight still possible)");
         return PREFLIGHT_FAIL;
     }
 

@@ -25,11 +25,12 @@ SRC_test_tune_link   := $(ROOT)/app/src/tune_link.c $(ROOT)/app/src/params.c \
                         $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
 SRC_test_tune_link_not_safe := $(SRC_test_tune_link)
 SRC_test_pid         := $(ROOT)/control/pid.c $(CONTROL)
+SRC_test_alt_hold    := $(ROOT)/control/alt_hold.c $(CONTROL)
 SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
-         test_pid test_ibus test_esc
+         test_pid test_alt_hold test_ibus test_esc
 
 .PHONY: all run clean
 all: run

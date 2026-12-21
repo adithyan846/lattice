@@ -26,7 +26,8 @@
  *        self-test failed and flight control never started, 6 = STARTING:
  *        the self-test is still running),
  *        u8 flags (bit0 armed, bit1 imu_ok, bit2 rc_link, bit3 baro_ok,
- *                  bit4 I-term active (airborne), bit5 level calibration running),
+ *                  bit4 I-term active (airborne), bit5 level calibration running,
+ *                  bit6 altitude hold engaged),
  *        u8 self-test FAILs (bit0 ESC, bit1 IMU, bit2 barometer, bit3 receiver),
  *        u32 uptime_ms, u16 stream_hz, u16 param_count,
  *        u16 tick_us_max, u16 late_us_max   (since the last heartbeat)

@@ -12,9 +12,9 @@ import tune_proto as tp
 
 
 def heartbeat(uptime_ms, state=2, armed=False, airborne=False, fails=0, step=7,
-              stream_hz=50, events_latest=0, proto=3):
-    flags = (1 if armed else 0) | 2 | 4 | (0x10 if airborne else 0)
-    p = struct.pack("<BBBBIHHHHHHH", proto, state, flags, fails, uptime_ms, stream_hz, 24,
+              stream_hz=50, events_latest=0, proto=3, alt_hold=False):
+    flags = (1 if armed else 0) | 2 | 4 | (0x10 if airborne else 0) | (0x40 if alt_hold else 0)
+    p = struct.pack("<BBBBIHHHHHHH", proto, state, flags, fails, uptime_ms, stream_hz, 30,
                     350, 2, 0, 0, events_latest) + bytes([step])
     assert len(p) == 23
     return tp.encode(tp.HEARTBEAT, p)

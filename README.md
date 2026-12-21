@@ -28,6 +28,7 @@ Lattice flies an F450 quadcopter from an ARIES v3 board: a fixed-rate 500 Hz con
 - 500 Hz cascaded control: angle loop → rate PID per axis, Quad-X mixer, 250 Hz ESC output
 - Fixed-point maths throughout (Q16.16, Q4.28 gains); no floating point in the loop
 - I-term hold until takeoff throttle, gyro and D-term low-pass filters, level trim and level calibration
+- Barometer altitude hold (AUX2 off → on): alpha-beta altitude / climb-rate estimator feeding an altitude P → climb-rate PI → throttle controller; aborts if barometer samples go stale
 - Pre-flight self test on every power-up: ESC outputs, IMU, barometer, receiver, stick check, optional motor test
 - Arming only by an off → on switch flip, disarmed, throttle at zero, tilt under 25°
 - ESC hang guard: if the firmware stops writing, the PWM pulses end within ~200 ms and the ESCs stop the motors
@@ -115,6 +116,11 @@ make monitor    # serial console, 115200 (Ctrl-A Ctrl-Q quits)
 2. Power the drone and keep it level and still: the self test runs for ~10–40 s.
 3. Move the sticks when the stick check asks. The board then reaches **DISARMED** (or **NOT SAFE** with the reason).
 4. Arm with the arm switch (AUX1). Raise the throttle briskly through takeoff.
+5. In flight, flip **AUX2 off → on** to engage altitude hold. Move the throttle
+   away from the engage position to change the target altitude (up to 100 cm/s),
+   and return it there to stop climbing or descending. Flip AUX2 off (or disarm)
+   to release. A stale barometer aborts the hold and requires cycling AUX2 off
+   before it can be engaged again.
 
 ## Ground station and PID tuning
 
@@ -174,7 +180,6 @@ Tracked on GitHub: <https://github.com/adithyan846/lattice/issues>. The main one
 - Receiver loss while armed disarms immediately — the drone falls ([#5](https://github.com/adithyan846/lattice/issues/5))
 - Flight logs can have 2–3 s gaps; the ESP32's log storage fills up ([#2](https://github.com/adithyan846/lattice/issues/2), [#3](https://github.com/adithyan846/lattice/issues/3))
 - No authentication on the Wi-Fi tuning commands ([#6](https://github.com/adithyan846/lattice/issues/6))
-- The barometer is read but not used for control (no altitude hold)
 
 ## Safety
 
@@ -183,6 +188,7 @@ This is experimental flight software.
 - Remove the propellers for any bench work, motor test or firmware change.
 - Fly in an open area, away from people, with the arm switch under your thumb.
 - Keep the throttle near hover if the drone drifts; do not cut it while tilted in the air.
+- Altitude hold is barometer-only: it holds relative barometric altitude, can drift with air pressure, temperature or airflow, and aborts if samples go stale. Test it at a safe height with a clear area below.
 - Change parameters only while disarmed unless you know the in-flight limits (see the PID Tuner README).
 
 ## License

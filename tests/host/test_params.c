@@ -31,7 +31,7 @@ static void setup(void)
 static void test_table(void)
 {
     setup();
-    CHECK_EQ(params_count(), 24);
+    CHECK_EQ(params_count(), 30);
     param_info_t pi;
     CHECK(!params_get(params_count(), &pi));
     CHECK(!params_get(0, NULL));
@@ -71,6 +71,62 @@ static void test_scaling_roundtrip(void)
     CHECK_EQ(value_of("ACC_TRIM_PITCH"), -40);
     /* other axes untouched */
     CHECK_EQ(value_of("RATE_ROLL_D"), 300);
+}
+
+static void test_alt_hold_scaling_and_rules(void)
+{
+    setup();
+    /* Defaults after SITL tuning, read back at their wire precision. */
+    CHECK_EQ(value_of("ALT_POS_P"), 30);          /* 0.30, 2 decimals */
+    CHECK_EQ(value_of("ALT_VEL_P"), 9);           /* 0.0009, 4 decimals */
+    CHECK_EQ(value_of("ALT_VEL_I"), 20);          /* 0.0002, 5 decimals */
+    CHECK_EQ(value_of("ALT_MAX_VS"), 100);        /* cm/s */
+    CHECK_EQ(value_of("ALT_MIN_THR"), 15);        /* 0.15 */
+    CHECK_EQ(value_of("ALT_MAX_THR"), 85);        /* 0.85 */
+
+    int32_t applied = 0;
+    CHECK_EQ(params_set((uint16_t)id_of("ALT_POS_P"), 45, &applied), PARAM_OK);
+    CHECK_EQ(applied, 45);
+    CHECK_EQ(value_of("ALT_POS_P"), 45);
+    CHECK_EQ(g_fake_orch.alt_cfg.pos_p, (45 * 65536 + 50) / 100);
+
+    CHECK_EQ(params_set((uint16_t)id_of("ALT_VEL_P"), 12, &applied), PARAM_OK);
+    CHECK_EQ(value_of("ALT_VEL_P"), 12);
+    CHECK_EQ(g_fake_orch.alt_cfg.vel_p, (12 * 65536 + 5000) / 10000);
+
+    CHECK_EQ(params_set((uint16_t)id_of("ALT_VEL_I"), 50, &applied), PARAM_OK);
+    CHECK_EQ(value_of("ALT_VEL_I"), 50);
+    CHECK_EQ(g_fake_orch.alt_cfg.vel_i, (50 * 65536 + 50000) / 100000);
+
+    CHECK_EQ(params_set((uint16_t)id_of("ALT_MAX_VS"), 150, &applied), PARAM_OK);
+    CHECK_EQ(g_fake_orch.alt_cfg.max_vs, F16(150.0));
+
+    CHECK_EQ(params_set((uint16_t)id_of("ALT_MIN_THR"), 20, &applied), PARAM_OK);
+    CHECK_EQ(g_fake_orch.alt_cfg.min_thr, (20 * 65536 + 50) / 100);
+    CHECK_EQ(params_set((uint16_t)id_of("ALT_MAX_THR"), 75, &applied), PARAM_OK);
+    CHECK_EQ(g_fake_orch.alt_cfg.max_thr, (75 * 65536 + 50) / 100);
+
+    /* Range clamps: 10 cm/s minimum climb rate, 1.00 maximum throttle. */
+    CHECK_EQ(params_set((uint16_t)id_of("ALT_MAX_VS"), 0, &applied), PARAM_OK);
+    CHECK_EQ(applied, 10);
+    CHECK_EQ(params_set((uint16_t)id_of("ALT_MAX_THR"), 999, &applied), PARAM_OK);
+    CHECK_EQ(applied, 100);
+    CHECK_EQ(g_fake_orch.alt_cfg.max_thr, FIX16_ONE);
+
+    /* All six gains are disarmed-only. */
+    fix16_t pos_before = g_fake_orch.alt_cfg.pos_p;
+    g_fake_orch.state = ORCH_STATE_ARMED;
+    CHECK_EQ(params_set((uint16_t)id_of("ALT_POS_P"), 40, &applied), PARAM_ERR_ARMED);
+    CHECK_EQ(g_fake_orch.alt_cfg.pos_p, pos_before);
+    g_fake_orch.state = ORCH_STATE_DISARMED;
+
+    CHECK_EQ(params_reset_defaults(), PARAM_OK);
+    CHECK_EQ(value_of("ALT_POS_P"), 30);
+    CHECK_EQ(value_of("ALT_VEL_P"), 9);
+    CHECK_EQ(value_of("ALT_VEL_I"), 20);
+    CHECK_EQ(value_of("ALT_MAX_VS"), 100);
+    CHECK_EQ(value_of("ALT_MIN_THR"), 15);
+    CHECK_EQ(value_of("ALT_MAX_THR"), 85);
 }
 
 static void test_clamp_and_bad_id(void)
@@ -119,6 +175,7 @@ int main(void)
 {
     RUN(test_table);
     RUN(test_scaling_roundtrip);
+    RUN(test_alt_hold_scaling_and_rules);
     RUN(test_clamp_and_bad_id);
     RUN(test_armed_rules);
     RUN(test_reset_defaults);

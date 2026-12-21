@@ -59,6 +59,8 @@ typedef enum
     EV_SAVE_FAILED,         /* value: flash error                                               */
     EV_SELFTEST_ITEM,       /* aux: check (1 ESC, 2 IMU, 3 baro, 4 receiver, 5 sticks, 6 motors),
                                value: 0 skipped, 1 pass, 2 warn, 3 FAIL                          */
+    EV_ALTHOLD,             /* aux: 0 engaged, 1 disengaged, 2 aborted (baro fault);
+                               value: altitude cm                                           */
 } ev_code_t;
 
 typedef enum

@@ -165,7 +165,7 @@ static void test_running_heartbeat(void)
     if (!hb) return;
     CHECK_EQ(hb->p[1], 2);                 /* DISARMED */
     CHECK_EQ(hb->p[2] & 0x06, 0x06);       /* imu ok, rc ok */
-    CHECK_EQ(h_u16(hb->p + 10), 24);       /* param count */
+    CHECK_EQ(h_u16(hb->p + 10), 30);       /* param count */
     CHECK_EQ(h_u16(hb->p + 12), 350);      /* tick max from the orchestrator */
     CHECK_EQ(hb->p[22], 7);                /* start-up finished */
 }
@@ -176,7 +176,7 @@ static void test_param_list(void)
     h_pump(60);
     int n = h_frames(UART_ESP, F, 400, NULL), params = 0;
     for (int i = 0; i < n; i++) if (F[i].type == T_PARAM) params++;
-    CHECK_EQ(params, 24);
+    CHECK_EQ(params, 30);
 }
 
 static void test_param_set_and_event(void)
@@ -264,6 +264,49 @@ static void test_save_over_link(void)
     CHECK_EQ(fake_flash_writes_outside_window(), 0);
 }
 
+static void test_althold_heartbeat_and_event(void)
+{
+    /* heartbeat flag bit6 mirrors orchestrator_alt_hold_active() */
+    h_frames(UART_ESP, F, 400, NULL);
+    g_fake_orch.alt_hold_active = true;
+    h_pump(250);
+    int n = h_frames(UART_ESP, F, 400, NULL);
+    const frame_t *hb = h_find(F, n, T_HEARTBEAT);
+    CHECK(hb != NULL);
+    if (hb) CHECK_EQ(hb->p[2] & 0x40, 0x40);
+    g_fake_orch.alt_hold_active = false;
+    h_pump(250);
+    n = h_frames(UART_ESP, F, 400, NULL);
+    hb = h_find(F, n, T_HEARTBEAT);
+    CHECK(hb != NULL);
+    if (hb) CHECK_EQ(hb->p[2] & 0x40, 0);
+
+    /* EV_ALTHOLD code 26: aux = 0 engaged, 1 disengaged, 2 aborted; value cm */
+    CHECK_EQ(EV_ALTHOLD, 26);
+    events_post(EV_WARNING, EV_ALTHOLD, 2, 5234);
+    uint16_t seq = events_latest();
+    event_t e;
+    CHECK(events_get(seq, &e));
+    CHECK_EQ(e.code, EV_ALTHOLD);
+    CHECK_EQ(e.aux, 2);
+    CHECK_EQ(e.value, 5234);
+
+    uint8_t from[2] = { (uint8_t)seq, (uint8_t)(seq >> 8) };
+    h_send(UART_ESP, C_EVENTS, from, 2);
+    h_pump(10);
+    n = h_frames(UART_ESP, F, 400, NULL);
+    const frame_t *ev = NULL;
+    for (int i = 0; i < n; i++)
+        if (F[i].type == T_EVENT && F[i].len >= 14 && F[i].p[7] == EV_ALTHOLD)
+            ev = &F[i];
+    CHECK(ev != NULL);
+    if (ev)
+    {
+        CHECK_EQ(h_u16(ev->p + 8), 2);
+        CHECK_EQ((int32_t)h_u32(ev->p + 10), 5234);
+    }
+}
+
 static void test_events_replay(void)
 {
     h_frames(UART_ESP, F, 400, NULL);
@@ -309,6 +352,7 @@ int main(void)
     RUN(test_bad_frame_ignored);
     RUN(test_stream);
     RUN(test_save_over_link);
+    RUN(test_althold_heartbeat_and_event);
     RUN(test_events_replay);
     RUN(test_usb_port);
     TEST_MAIN_END();

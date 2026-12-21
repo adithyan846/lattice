@@ -6,6 +6,7 @@
 
 #include "fix16.h"
 #include "pid.h"
+#include "alt_hold.h"
 
 /* ============================================================================
  * FLIGHT ORCHESTRATOR
@@ -67,6 +68,13 @@ typedef struct
     fix16_t yaw_rate_sp_dps;
     fix16_t throttle;
 
+    /* Altitude hold (barometer) */
+    bool    alt_hold;            /* controller engaged and armed */
+    int32_t altitude_cm;         /* estimated altitude, cm */
+    int32_t alt_target_cm;       /* commanded altitude, cm */
+    fix16_t vertical_speed_cm_s; /* estimated climb rate, cm/s */
+    fix16_t alt_hold_throttle;   /* throttle commanded by the controller */
+
     uint16_t motor_us[4];        /* mixer output for the next ESC frame */
     uint16_t applied_us[4];      /* last frame actually written         */
 
@@ -83,6 +91,12 @@ void orchestrator_set_attitude_setpoint(fix16_t roll_deg,
                                         fix16_t pitch_deg,
                                         fix16_t yaw_rate_dps);
 void orchestrator_set_throttle(fix16_t throttle);   /* 0..1 */
+/* Altitude hold request (RC AUX2 off -> on also drives this).  The controller
+ * engages only while armed, airborne and with a fresh barometer; releasing
+ * the request disengages.  A barometer failure aborts and latches until the
+ * request is cycled off; leaving ARMED cancels the request. */
+void orchestrator_set_alt_hold(bool hold);
+bool orchestrator_alt_hold_active(void);
 /* Arming is accepted only from DISARMED with throttle at zero; while ARMED a
  * repeated arm request just keeps it armed.  Leaving ARMED for any reason
  * (disarm, IMU fault, ESC fault) cancels the request, so recovery from
@@ -123,6 +137,9 @@ void    orchestrator_set_angle(fix16_t kp, fix16_t max_rate_dps);
 
 fix16_t orchestrator_get_gyro_lpf_hz(void);
 void    orchestrator_set_gyro_lpf_hz(fix16_t hz);
+
+void orchestrator_get_alt_hold_config(alt_hold_config_t *config);
+void orchestrator_set_alt_hold_config(const alt_hold_config_t *config);
 
 typedef struct
 {

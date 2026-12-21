@@ -312,7 +312,8 @@ static void send_heartbeat(uint32_t now_ms)
                               (st.rc_ok   ? 0x04U : 0U) |
                               (st.baro_ok ? 0x08U : 0U) |
                               (orchestrator_is_airborne()      ? 0x10U : 0U) |
-                              (orchestrator_level_cal_active() ? 0x20U : 0U));
+                              (orchestrator_level_cal_active() ? 0x20U : 0U) |
+                              (orchestrator_alt_hold_active()  ? 0x40U : 0U));
     if (g.not_safe || g.starting)
         flags = 0;                          /* orchestrator never started */
 

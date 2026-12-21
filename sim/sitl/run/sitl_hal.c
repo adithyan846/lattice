@@ -21,6 +21,8 @@ void     sitl_get_motors(uint16_t m[4]) { for (int i = 0; i < 4; i++) m[i] = mot
 
 uint32_t hal_time_us(void) { return now_us; }
 uint64_t hal_time_ms(void) { return now_us / 1000U; }
+int hal_timer_delay_ms(uint32_t ms) { (void)ms; return 0; }
+int hal_timer_delay_us(uint32_t us) { (void)us; return 0; }
 
 int hal_uart_init(hal_uart_t u, const hal_uart_config_t *c) { (void)u; (void)c; return 0; }
 int hal_uart_deinit(hal_uart_t u) { (void)u; return 0; }
@@ -39,3 +41,5 @@ int hal_pwm_write(const uint32_t *p, uint32_t count)
     for (uint32_t i = 0; i < count && i < 4; i++) motor_us[i] = (uint16_t)p[i];
     return 0;
 }
+int hal_pwm_set_auto_stop(uint32_t frames) { (void)frames; return 0; }
+int hal_gpio_write(uint16_t pin, int level) { (void)pin; (void)level; return 0; }
