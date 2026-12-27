@@ -81,6 +81,13 @@ static const size_t   WBUF_SIZE      = 8192;
 static const uint32_t FLUSH_MS       = 1000;
 static const size_t   MAX_CHUNK      = 32768;            // per download request
 
+// Bench test only: 1 = at power-on, fill the storage with dummy old logs until
+// deleting starts within seconds of arming.  REAL LOGS STILL ON THE ESP32 ARE
+// DELETED FIRST, so download them before.  Always 0 for flying.
+#ifndef LATTICE_BENCH_FILL
+#define LATTICE_BENCH_FILL 0
+#endif
+
 // --------------------------- protocol constants -----------------------------
 static const uint8_t SYNC1 = 0xA5, SYNC2 = 0x5A;
 static const uint8_t T_HEARTBEAT = 0x01, T_SAMPLE = 0x02, T_EVENT = 0x03, T_TEXT = 0x04;
@@ -105,7 +112,42 @@ struct Board {
   uint8_t  flags = 0;
   uint16_t stream_hz = 0;
   uint32_t frames = 0, bad_crc = 0;
+  uint16_t tx_dropped = 0;         // board: samples it could not queue for us
+  uint16_t rx_bad = 0;             // board: damaged frames it received from us
 } board;
+
+// Timing and loss counters for finding the cause of log gaps (issue #2).
+// They only watch; nothing depends on them.  Printed in the 10 s status.
+struct Stats {
+  // longest since the last status line, in microseconds
+  uint32_t loop_us = 0, flush_us = 0, free_us = 0, del_us = 0;
+  size_t   rx_peak = 0;            // most bytes found waiting in Serial2's buffer
+  // totals since power-on
+  uint32_t flushes = 0, deletes = 0;
+  uint32_t stream_stops = 0;       // the board's sample rate went from on to 0
+  // written by the serial event task
+  volatile uint32_t fifo_ovf = 0;       // the 128-byte hardware FIFO overflowed
+  volatile uint32_t fifo_ovf_flush = 0; // ... during a log write, or within 5 ms after it
+  volatile uint32_t buf_full = 0;       // Serial2's 16 KB buffer was full
+  // read by the serial event task
+  volatile bool     in_flush = false;
+  volatile uint32_t flush_end_ms = 0;
+} stats;
+
+static void stat_max(uint32_t &m, uint32_t start_us) {
+  uint32_t d = micros() - start_us;
+  if (d > m) m = d;
+}
+
+// Runs in the serial event task: count only.
+static void on_serial2_error(hardwareSerial_error_t e) {
+  if (e == UART_FIFO_OVF_ERROR) {
+    stats.fifo_ovf = stats.fifo_ovf + 1;
+    if (stats.in_flush || millis() - stats.flush_end_ms <= 5) stats.fifo_ovf_flush = stats.fifo_ovf_flush + 1;
+  } else if (e == UART_BUFFER_FULL_ERROR) {
+    stats.buf_full = stats.buf_full + 1;
+  }
+}
 
 struct App {
   bool      active = false;
@@ -265,7 +307,9 @@ static bool find_oldest(char *out, size_t outlen) {
 }
 
 static uint32_t fs_free() {
+  uint32_t t0 = micros();
   size_t total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
+  stat_max(stats.free_us, t0);
   return used >= total ? 0 : (uint32_t)(total - used);
 }
 
@@ -279,17 +323,31 @@ static void log_info(uint8_t kind, uint32_t value) {
   wbuf_put(f, n);
 }
 
+static void log_write_out();
+
 // Write the buffer to the file; make room first (oldest logs go).
 static void log_flush() {
   lg.last_flush_ms = millis();
   if (!lg.file || lg.wlen == 0) return;
+  uint32_t t0 = micros();
+  stats.in_flush = true;
+  log_write_out();
+  stats.flush_end_ms = millis();
+  stats.in_flush = false;
+  stats.flushes++;
+  stat_max(stats.flush_us, t0);
+}
 
+static void log_write_out() {
   uint32_t free_b = fs_free();
   while (free_b < MIN_FREE_BYTES) {
     char old[24];
     if (!find_oldest(old, sizeof(old))) break;
     char path[40]; snprintf(path, sizeof(path), "/logs/%s", old);
+    uint32_t t0 = micros();
     LittleFS.remove(path);
+    stat_max(stats.del_us, t0);
+    stats.deletes++;
     Serial.printf("[log] storage low: deleted %s\n", old);
     uint32_t nf = fs_free();
     if (nf <= free_b) break;
@@ -398,7 +456,11 @@ static void on_board_frame(const uint8_t *f, size_t n) {
       send_to_board(T_PARAM_LIST, nullptr, 0);   // self-test done: parameters exist now -> log them
     board.state = p[1];
     board.flags = p[2];
-    board.stream_hz = get_u16(p + 8);
+    uint16_t hz = get_u16(p + 8);
+    if (board.stream_hz != 0 && hz == 0) stats.stream_stops++;
+    board.stream_hz = hz;
+    board.tx_dropped = get_u16(p + 16);
+    board.rx_bad = get_u16(p + 18);
     if (first || restarted || !lg.file) log_open_session(up);
 
     bool armed = board.flags & 0x01;
@@ -652,6 +714,29 @@ static void h_root() {
   server.send(200, "text/html", page);
 }
 
+#if LATTICE_BENCH_FILL
+// Bench test: dummy logs of 64 KB until only a little more than MIN_FREE_BYTES is left.
+static void bench_fill() {
+  static uint8_t block[1024];
+  memset(block, 0, sizeof(block));
+  Serial.println("[bench] BENCH BUILD - NOT FOR FLYING: filling the storage ...");
+  while (fs_free() > MIN_FREE_BYTES + 80 * 1024) {
+    char path[40]; snprintf(path, sizeof(path), "/logs/%05u.ltl", (unsigned)lg.next_num++);
+    File f = LittleFS.open(path, FILE_WRITE);
+    if (!f) break;
+    bool ok = true;
+    for (int i = 0; ok && i < 64; i++) {
+      memcpy(block, "LTLOG001", i == 0 ? 8 : 0);
+      ok = f.write(block, sizeof(block)) == sizeof(block);
+      memset(block, 0, 8);
+    }
+    f.close();
+    if (!ok) break;
+  }
+  Serial.printf("[bench] done, %lu KB free\n", (unsigned long)(fs_free() / 1024));
+}
+#endif
+
 // ------------------------------- setup / loop --------------------------------
 void setup() {
   Serial.begin(115200);
@@ -682,6 +767,9 @@ void setup() {
     Serial.printf("[log] storage %lu KB, free %lu KB, next log %05lu\n",
                   (unsigned long)(LittleFS.totalBytes() / 1024), (unsigned long)(fs_free() / 1024),
                   (unsigned long)lg.next_num);
+#if LATTICE_BENCH_FILL
+    bench_fill();
+#endif
   } else {
     Serial.println("[log] LittleFS failed - check Partition Scheme (No OTA 2MB APP/2MB SPIFFS)");
   }
@@ -727,13 +815,19 @@ void setup() {
   server.on("/api/log", HTTP_GET, h_log_get);
   server.on("/api/log", HTTP_DELETE, h_log_delete);
   server.begin();
+
+  // Count losses from here on: forget those from setup, when nobody read Serial2.
+  Serial2.eventQueueReset();
+  Serial2.onReceiveError(on_serial2_error);
 }
 
 void loop() {
   uint32_t now = millis();
+  uint32_t loop_t0 = micros();
 
   // 1. ARIES -> parse, log, forward
   int avail = Serial2.available();
+  if (avail > 0 && (size_t)avail > stats.rx_peak) stats.rx_peak = avail;
   while (avail-- > 0) parse_board_byte((uint8_t)Serial2.read());
 
   // 2. keep the ARIES streaming to us (it stops after 3 s without a frame)
@@ -770,6 +864,8 @@ void loop() {
   else                             on = (now / 700) % 2;                                    // slow
   digitalWrite(LED_PIN, on ? HIGH : LOW);
 
+  stat_max(stats.loop_us, loop_t0);              // (the status print below is not included)
+
   // 7. status every 10 s on the USB serial (115200)
   static uint32_t last_print = 0;
   if (now - last_print >= 10000) {
@@ -781,5 +877,14 @@ void loop() {
                   lg.full ? " FULL" : "", (unsigned long)(fs_free() / 1024), app.active ? "yes" : "no",
                   (unsigned long)app.rx_packets, wifi_sta ? (WiFi.status() == WL_CONNECTED ? "joined" : "LOST") : "own",
                   wifi_ip().c_str());
+    // max = longest in these 10 s; the other numbers are totals since power-on
+    Serial.printf("[timing] max ms: loop %.1f flush %.1f free %.1f delete %.1f | rx peak %u B | fifo ovf %lu (%lu in flush) buf full %lu | flushes %lu deletes %lu | stream %u Hz stops %lu | board rx_bad %u tx_drop %u%s\n",
+                  stats.loop_us / 1000.0, stats.flush_us / 1000.0, stats.free_us / 1000.0, stats.del_us / 1000.0,
+                  (unsigned)stats.rx_peak, (unsigned long)stats.fifo_ovf, (unsigned long)stats.fifo_ovf_flush,
+                  (unsigned long)stats.buf_full, (unsigned long)stats.flushes, (unsigned long)stats.deletes,
+                  board.stream_hz, (unsigned long)stats.stream_stops, board.rx_bad, board.tx_dropped,
+                  LATTICE_BENCH_FILL ? " | BENCH BUILD" : "");
+    stats.loop_us = stats.flush_us = stats.free_us = stats.del_us = 0;
+    stats.rx_peak = 0;
   }
 }
