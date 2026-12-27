@@ -4,6 +4,8 @@ Each check returns plain-language findings: what was seen, why it matters and
 what to try.  Thresholds are deliberately simple and explained, so a finding
 can be checked by eye in the log viewer.
 
+Command line: python3 flight_health.py LOG.ltl   lists the gaps in a log.
+
 Motor layout (Betaflight order, see app/src/orchestrator / mixer.c):
     M1 rear-right CW, M2 front-right CCW, M3 rear-left CCW, M4 front-left CW
 """
@@ -17,6 +19,14 @@ OK, INFO, WARN, BAD = "ok", "info", "warning", "problem"
 MOTOR_NAME = {1: "M1 rear-right", 2: "M2 front-right", 3: "M3 rear-left", 4: "M4 front-left"}
 FLYING_THROTTLE = 0.25          # = ITERM_TAKEOFF default: above this the quad is flying
 IDLE_US, MAX_US = 1050, 2000
+GAP_S = 0.1                     # samples come every 20 ms; report holes longer than this
+TICKS_PER_SAMPLE = 10           # control ticks (`count`) between logged samples, 500 Hz / 50 Hz
+MICROS_WRAP_S = 2 ** 32 / 1e6   # the board's 32-bit microsecond clock starts again (71.6 min)
+
+# why samples are missing
+STREAM_STOPPED = "the flight controller stopped sending samples"
+BOARD_DROPPED = "the flight controller dropped samples (its send queue was full)"
+LINK_LOST = "samples were sent but did not reach the log"
 
 
 @dataclass
@@ -25,6 +35,65 @@ class Finding:
     title: str
     detail: str
     t: float = None             # board time (s) to jump to, if any
+
+
+@dataclass
+class Gap:
+    t: float                    # board time (s) of its start
+    length: float               # seconds of ARMED time without samples
+    missing: int                # samples missing in the whole hole, also its disarmed part (0: unknown)
+    cause: str                  # STREAM_STOPPED / BOARD_DROPPED / LINK_LOST
+
+
+def find_gaps(log, min_s=GAP_S):
+    """Holes longer than min_s in the fast samples while armed.
+
+    Pauses while disarmed are normal (the logger only keeps samples around a
+    flight), so only the armed part of a hole counts."""
+    out = []
+    ts, counts = log.col("t"), log.col("count")
+    for a, b in log.flights:
+        # Sample time is a 32-bit us clock, `a` comes from the ms clock: take
+        # each sample at the wrap nearest to this flight.
+        t = a + (ts - a + MICROS_WRAP_S / 2) % MICROS_WRAP_S - MICROS_WRAP_S / 2
+        order = np.argsort(t, kind="stable")
+        t, c = t[order], counts[order]
+        # the armed period's own ends count too: samples can be missing there
+        edges = np.concatenate(([-np.inf], t, [np.inf]))
+        for k in np.flatnonzero(np.diff(edges) > min_s):
+            t0, t1 = max(edges[k], a), min(edges[k + 1], b)
+            if t1 - t0 <= min_s:
+                continue
+            missing = 0
+            if 0 < k < len(t):
+                missing = max(0, round((c[k] - c[k - 1]) % 2 ** 32 / TICKS_PER_SAMPLE) - 1)
+            out.append(Gap(float(t0), float(t1 - t0), missing, _gap_cause(log, t0, t1)))
+    return out
+
+
+def _gap_cause(log, t0, t1):
+    if any(hb.stream_hz == 0 for t, hb in log.heartbeats if t0 <= t <= t1):
+        return STREAM_STOPPED
+    before = [hb.tx_dropped for t, hb in log.heartbeats if t <= t0]
+    after = [hb.tx_dropped for t, hb in log.heartbeats if t >= t1]
+    if before and after and after[0] != before[-1]:
+        return BOARD_DROPPED
+    return LINK_LOST
+
+
+def check_gaps(log, fly):
+    gaps = find_gaps(log)
+    out = []
+    for cause in (STREAM_STOPPED, BOARD_DROPPED, LINK_LOST):
+        g = [x for x in gaps if x.cause == cause]
+        if not g:
+            continue
+        worst = max(g, key=lambda x: x.length)
+        out.append(Finding(WARN if worst.length >= 0.25 else INFO,
+                           f"Log has {len(g)} gap{'s' if len(g) > 1 else ''} while armed, the longest {worst.length:.2f} s",
+                           f"{sum(x.length for x in g):.1f} s without samples in total: {cause}. Only the log is "
+                           "affected, not the flight, but the other checks cannot see these moments.", worst.t))
+    return out
 
 
 def _flying_mask(log):
@@ -258,7 +327,7 @@ def analyze(log):
                                 f"Less than 1 s above {FLYING_THROTTLE * 100:.0f}% throttle - flight checks skipped."))
     findings += check_events(log)
     osc_axes = set()
-    for fn in (check_motor_balance, check_saturation, check_oscillation, check_noise, check_tracking, check_iterm):
+    for fn in (check_gaps, check_motor_balance, check_saturation, check_oscillation, check_noise, check_tracking, check_iterm):
         try:
             if fn is check_noise:
                 res = fn(log, fly, osc_axes)
@@ -271,3 +340,25 @@ def analyze(log):
             findings.append(Finding(INFO, f"{fn.__name__} could not run", str(e)))
     order = {BAD: 0, WARN: 1, INFO: 2, OK: 3}
     return sorted(findings, key=lambda f: order.get(f.level, 9))
+
+
+def main(argv):
+    import tune_proto as tp
+    if not argv:
+        print("usage: python3 flight_health.py LOG.ltl [LOG.ltl ...]")
+        return 2
+    for path in argv:
+        log = tp.FlightLog(path)
+        gaps = find_gaps(log)
+        armed = sum(b - a for a, b in log.flights)
+        print(f"{path}: {len(log.flights)} flights, {armed:.0f} s armed, {len(gaps)} gaps over "
+              f"{GAP_S * 1000:.0f} ms, {sum(g.length for g in gaps):.1f} s in total, "
+              f"longest {max((g.length for g in gaps), default=0) * 1000:.0f} ms")
+        for g in gaps:
+            print(f"  at {g.t:9.2f} s  {g.length * 1000:6.0f} ms  {g.missing or '?':>4} samples  {g.cause}")
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main(sys.argv[1:]))

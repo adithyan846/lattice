@@ -12,10 +12,10 @@ import tune_proto as tp
 
 
 def heartbeat(uptime_ms, state=2, armed=False, airborne=False, fails=0, step=7,
-              stream_hz=50, events_latest=0, proto=3):
+              stream_hz=50, events_latest=0, proto=3, tx_dropped=0):
     flags = (1 if armed else 0) | 2 | 4 | (0x10 if airborne else 0)
     p = struct.pack("<BBBBIHHHHHHH", proto, state, flags, fails, uptime_ms, stream_hz, 24,
-                    350, 2, 0, 0, events_latest) + bytes([step])
+                    350, 2, tx_dropped, 0, events_latest) + bytes([step])
     assert len(p) == 23
     return tp.encode(tp.HEARTBEAT, p)
 
@@ -46,14 +46,22 @@ def log_bytes(frames, session=7):
 
 
 def flight(seconds=20.0, rate_hz=50, hover_thr=0.52, motor_bias=(0, 0, 0, 0),
-           osc_hz=None, osc_amp_dps=0.0, noise_dps=1.0, seed=1, extra_events=()):
+           osc_hz=None, osc_amp_dps=0.0, noise_dps=1.0, seed=1, extra_events=(),
+           gap=None, start_s=0.0):
     """Frames of a short session: disarmed 2 s, armed + hover, disarmed 2 s.
-    motor_bias adds us to M1..M4 while flying; osc_* adds a roll oscillation."""
+    motor_bias adds us to M1..M4 while flying; osc_* adds a roll oscillation.
+    gap=(kind, start, length) in seconds from the start of the log leaves out
+    samples: "stream" the board stops streaming (heartbeats say 0 Hz), "link"
+    everything is lost, "board" the board drops them and counts it.
+    start_s is the board's uptime at the start of the log."""
     rng = np.random.default_rng(seed)
     frames = [text("Lattice PRE-FLIGHT CHECK"), text("  [PASS] IMU")]
     dt = 1.0 / rate_hz
+    kind, g0, g_len = gap or ("", 0.0, 0.0)
+    dropped = 0
+    ms = lambda t: int((start_s + t) * 1000)
     t0, t_arm, t_dis, t_end = 0.0, 2.0, 2.0 + seconds, 4.0 + seconds
-    frames.append(event(int(t_arm * 1000), 1, 1, 3, 3, 0))           # state: ARMED
+    frames.append(event(ms(t_arm), 1, 1, 3, 3, 0))           # state: ARMED
     n = int(t_end * rate_hz)
     for k in range(n):
         t = t0 + k * dt
@@ -66,10 +74,16 @@ def flight(seconds=20.0, rate_hz=50, hover_thr=0.52, motor_bias=(0, 0, 0, 0),
         g_p = rng.normal(0, noise_dps)
         base = 1000 + int(thr * 1000) if armed else 1000
         motors = tuple(min(2000, base + (motor_bias[m] if fly else 0)) for m in range(4))
-        if k % (rate_hz // 5) == 0:
-            frames.append(heartbeat(int(t * 1000), state=3 if armed else 2, armed=armed, airborne=fly))
-        frames.append(sample(k, int(t * 1e6), gyro=(g_r, g_p, 0.0), thr=thr, motors=motors))
-    frames.append(event(int(t_dis * 1000), 2, 0, 3, 2, 0))           # state: DISARMED
+        missing = g0 < t < g0 + g_len
+        if k % (rate_hz // 5) == 0 and not (missing and kind == "link"):
+            frames.append(heartbeat(ms(t), state=3 if armed else 2, armed=armed, airborne=fly,
+                                    stream_hz=0 if missing and kind == "stream" else rate_hz,
+                                    tx_dropped=dropped))
+        if missing:
+            dropped += kind == "board"
+            continue
+        frames.append(sample(k * 10, int((start_s + t) * 1e6) & 0xFFFFFFFF, gyro=(g_r, g_p, 0.0), thr=thr, motors=motors))
+    frames.append(event(ms(t_dis), 2, 0, 3, 2, 0))           # state: DISARMED
     frames.extend(extra_events)
-    frames.append(heartbeat(int(t_end * 1000)))
+    frames.append(heartbeat(ms(t_end), tx_dropped=dropped))
     return frames
