@@ -1,6 +1,7 @@
 #include "gps.h"
 #include "m10q.h"
 #include "board.h"
+#include "hal_errno.h"
 #include "hal_timer.h"
 
 #include <stddef.h>
@@ -18,14 +19,23 @@
 static gps_data_t latest_data;
 static bool data_available = false;
 
+bool gps_enabled(void)
+{
+    return GPS_ON_UART2 != 0;
+}
+
 int gps_init(void)
 {
     data_available = false;
+    if (!gps_enabled())
+        return -ENODEV;             /* UART2 belongs to the ESP32 link */
     return m10q_init(BOARD_GPS_UART);
 }
 
 int gps_update(void)
 {
+    if (!gps_enabled())
+        return -ENODEV;
     return m10q_update();
 }
 

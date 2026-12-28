@@ -29,8 +29,15 @@
 /* BMP280 on header J4: SPI2CLK / SPI2MOSI / SPI2MISO / SPI2CSN (CS0) */
 #define BOARD_SPI_BARO_BUS   HAL_SPI_BUS_2
 
-/* UART0 = USB console + GCS link, UART1 = FlySky iBUS receiver.
- * u-blox SAM-M10Q GPS on UART2: GPS TX -> UART2 RX, GPS RX -> UART2 TX. */
+/* UART0 = USB console + GCS link, UART1 = FlySky iBUS receiver,
+ * UART2 = ESP32 link OR the GPS, never both: the GPS driver changes the baud
+ * rate, and each of the two would read the other's bytes.
+ *   default             UART2 is the ESP32's (250000 baud), GPS off
+ *   make GPS_ON_UART2=1 UART2 is the GPS's, no ESP32 link
+ *                       (GPS TX -> UART2 RX, GPS RX -> UART2 TX) */
+#ifndef GPS_ON_UART2
+#define GPS_ON_UART2         0
+#endif
 #define BOARD_GPS_UART       HAL_UART_2
 
 /*
