@@ -153,7 +153,7 @@ static void sim_run(double seconds)
 static double err_pos(int first, int last)
 {
     pos_est_output_t o; double s = 0;
-    pos_est_get(&S.est, &o);
+    pos_est_get(&S.est, now_ms(), &o);
     for (int i = first; i <= last; i++) s += pow(fx(o.pos_m[i]) - S.p[i], 2);
     return sqrt(s);
 }
@@ -161,7 +161,7 @@ static double err_pos(int first, int last)
 static double err_vel(int first, int last)
 {
     pos_est_output_t o; double s = 0;
-    pos_est_get(&S.est, &o);
+    pos_est_get(&S.est, now_ms(), &o);
     for (int i = first; i <= last; i++) s += pow(fx(o.vel_mps[i]) - S.v[i], 2);
     return sqrt(s);
 }
@@ -241,6 +241,290 @@ static void test_longitude_and_clock_wrap(void)
     CHECK(err_vel(0, 1) < 0.05);
 }
 
+/* Delay longer than the fix period: the second fix was measured BEFORE the
+ * first correction, which must not be applied twice. */
+static void test_long_delay_not_corrected_twice(void)
+{
+    sim_start(5000);
+    pos_est_init(&S.est, 300);
+    sim_run(5);
+    for (int i = 0; i < 2; i++)
+    {
+        do sim_tick(); while (!gps_due());
+        gps_data_t g = sim_gps();
+        g.lat_e7 += 359;                            /* 3.99 m */
+        CHECK_EQ(pos_est_gps(&S.est, &g, now_ms()), POS_EST_GPS_USED);
+    }
+    /* 10 % then 10 % of the rest: 0.76 m + 0.016 m of velocity, not 0.82 */
+    CHECK(err_pos(0, 0) > 0.74 && err_pos(0, 0) < 0.79);
+}
+
+/* --- faults -------------------------------------------------------------- */
+static pos_est_output_t out_now(void)
+{
+    pos_est_output_t o;
+    pos_est_get(&S.est, now_ms(), &o);
+    return o;
+}
+
+/* run to the next GPS slot and return its solution without using it */
+static gps_data_t next_fix(void)
+{
+    do sim_tick(); while (!gps_due());
+    return sim_gps();
+}
+
+static pos_est_gps_result_t feed(const gps_data_t *g)
+{
+    return pos_est_gps(&S.est, g, now_ms());
+}
+
+static void test_starts_only_after_consistent_fixes(void)
+{
+    sim_start(5000);
+    gps_data_t wild = next_fix();
+    wild.lat_e7 += 500000;                      /* 5.5 km off, "good" quality */
+    CHECK_EQ(feed(&wild), POS_EST_GPS_WAITING);
+    CHECK(!out_now().horiz_valid);
+    for (int i = 0; i < 5; i++)
+    {
+        gps_data_t g = next_fix();
+        CHECK_EQ(feed(&g), POS_EST_GPS_WAITING);
+        CHECK(!out_now().horiz_valid);
+    }
+    gps_data_t g = next_fix();
+    CHECK_EQ(feed(&g), POS_EST_GPS_RESET);
+    CHECK(out_now().horiz_valid && out_now().down_valid);
+    CHECK(err_pos(0, 2) < 0.05);                /* home is not the wild fix */
+}
+
+static void test_bad_fixes_rejected(void)
+{
+    sim_start(5000);
+    sim_run(5);
+    for (int k = 0; k < 11; k++)
+    {
+        gps_data_t g = next_fix();
+        g.lat_e7 += 200;                        /* 2 m: would pass the gate */
+        switch (k)
+        {
+        case 0: g.fix = GPS_FIX_NONE; break;
+        case 1: g.fix = GPS_FIX_2D; break;
+        case 2: g.fix = GPS_FIX_TIME_ONLY; break;
+        case 3: g.fix_ok = false; break;
+        case 4: g.num_sv = 5; break;
+        case 5: g.h_acc_mm = 5001; break;
+        case 6: g.valid = false; break;
+        case 7: g.lat_e7 = INT32_MIN; break;
+        case 8: g.lon_e7 = INT32_MAX; break;
+        case 9: g.vel_n_mms = INT32_MIN; break;
+        case 10: g.lat_e7 = 0; g.lon_e7 = 0; break;
+        }
+        CHECK_EQ(feed(&g), POS_EST_GPS_BAD_FIX);
+        CHECK(err_pos(0, 1) < 0.02);
+        g = next_fix();
+        CHECK_EQ(feed(&g), POS_EST_GPS_USED);
+    }
+}
+
+static void test_duplicate_is_not_fresh(void)
+{
+    sim_start(5000);
+    sim_run(5);
+    gps_data_t g = next_fix();
+    CHECK_EQ(feed(&g), POS_EST_GPS_USED);
+    for (int i = 0; i < 400; i++)               /* 0.8 s of the same solution */
+    {
+        sim_tick();
+        CHECK_EQ(feed(&g), POS_EST_GPS_DUPLICATE);
+    }
+    CHECK(out_now().degraded);
+    CHECK(out_now().horiz_valid);
+    g.timestamp_ms = now_ms();                  /* frozen receiver, new stamp */
+    CHECK_EQ(feed(&g), POS_EST_GPS_DUPLICATE);
+}
+
+static void test_stale_and_future_stamps(void)
+{
+    sim_start(5000);
+    sim_run(5);
+    gps_data_t g = next_fix();
+    g.timestamp_ms = now_ms() - 600;
+    CHECK_EQ(feed(&g), POS_EST_GPS_STALE);
+    g = next_fix();
+    g.timestamp_ms = now_ms() + 5000;
+    CHECK_EQ(feed(&g), POS_EST_GPS_STALE);
+    g = next_fix();
+    g.timestamp_ms = now_ms() + 1;              /* clock read just before */
+    CHECK_EQ(feed(&g), POS_EST_GPS_USED);
+}
+
+static void test_loss_and_recovery(void)
+{
+    sim_start(5000);
+    sim_run(5);
+    S.a[0] = 0.5;
+    for (int n = 0; n < 200; n++) sim_tick();
+    CHECK(out_now().horiz_valid && !out_now().degraded);        /* 0.4 s */
+    for (int n = 0; n < 100; n++) sim_tick();
+    CHECK(out_now().horiz_valid && out_now().degraded);         /* 0.6 s */
+    for (int n = 0; n < 650; n++) sim_tick();
+    CHECK(out_now().horiz_valid);                               /* 1.9 s */
+    CHECK(err_pos(0, 1) < 0.10);
+    for (int n = 0; n < 100; n++) sim_tick();
+    CHECK(!out_now().horiz_valid && !out_now().down_valid);     /* 2.1 s */
+    CHECK_EQ(out_now().vel_mps[0], 0);
+    S.a[0] = 0;
+    sim_run(0.9);
+    CHECK(!out_now().horiz_valid);              /* not on the first fix */
+    sim_run(1.1);
+    CHECK(out_now().horiz_valid && out_now().down_valid);
+    CHECK_EQ(out_now().horiz_resets, 2);
+    CHECK(err_pos(0, 2) < 0.05);                /* still the same home */
+}
+
+static void test_single_jump_ignored(void)
+{
+    sim_start(5000);
+    sim_run(5);
+    gps_data_t g = next_fix();
+    g.lat_e7 += 3000;                           /* 33 m */
+    CHECK_EQ(feed(&g), POS_EST_GPS_JUMP);
+    g = next_fix();
+    g.vel_e_mms += 8000;                        /* 8 m/s */
+    CHECK_EQ(feed(&g), POS_EST_GPS_JUMP);
+    CHECK(err_pos(0, 1) < 0.02);
+    CHECK(err_vel(0, 1) < 0.02);
+    g = next_fix();
+    CHECK_EQ(feed(&g), POS_EST_GPS_USED);
+    CHECK_EQ(out_now().horiz_resets, 1);
+}
+
+static void test_flicker_never_resets(void)
+{
+    sim_start(5000);
+    sim_run(5);
+    for (int i = 0; i < 50; i++)                /* every other fix 33 m off */
+    {
+        gps_data_t g = next_fix();
+        if (i & 1) g.lat_e7 += 3000;
+        CHECK_EQ(feed(&g), (i & 1) ? POS_EST_GPS_JUMP : POS_EST_GPS_USED);
+    }
+    CHECK(err_pos(0, 1) < 0.02);
+}
+
+static void test_lasting_jump_resets_once(void)
+{
+    sim_start(5000);
+    sim_run(5);
+    int resets = 0, jumps = 0;
+    for (int i = 0; i < 25; i++)
+    {
+        gps_data_t g = next_fix();
+        g.lat_e7 += 3000;
+        pos_est_gps_result_t r = feed(&g);
+        resets += r == POS_EST_GPS_RESET;
+        jumps  += r == POS_EST_GPS_JUMP;
+    }
+    CHECK_EQ(resets, 1);
+    CHECK_EQ(jumps, 5);                         /* 1 s of fixes */
+    CHECK_EQ(out_now().horiz_resets, 2);        /* the user of it is told */
+    CHECK(fabs(fx(out_now().pos_m[0]) - 33.3) < 0.2);
+}
+
+static void test_bad_height_keeps_horizontal(void)
+{
+    sim_start(5000);
+    sim_run(5);
+    for (int i = 0; i < 15; i++)
+    {
+        gps_data_t g = next_fix();
+        g.v_acc_mm = 20000;
+        g.alt_msl_mm += 50000;
+        CHECK_EQ(feed(&g), POS_EST_GPS_USED);
+    }
+    CHECK(out_now().horiz_valid);
+    CHECK(!out_now().down_valid);
+}
+
+static void test_no_heading_means_gps_only(void)
+{
+    sim_start(5000);
+    sim_run(5);
+    CHECK(!out_now().gps_only);
+    S.in.heading_valid = false;
+    S.in.accel_mg[0] = 0;
+    sim_run(1);
+    CHECK(out_now().gps_only && out_now().horiz_valid);
+    S.a[0] = 1.0; sim_run(4);                   /* GPS alone still follows */
+    S.a[0] = 0.0; sim_run(6);
+    CHECK(err_pos(0, 1) < 0.2);
+    CHECK(err_vel(0, 1) < 0.1);
+    CHECK(err_vel(2, 2) < 0.02);                /* down does not need heading */
+
+    /* marked valid but 0.3 s old: must not be trusted */
+    S.in.heading_valid = true;
+    S.in.att_ms = now_ms(); S.in.heading_ms = now_ms() - 300;
+    pos_est_predict(&S.est, &S.in, 2000, now_ms());
+    CHECK(out_now().gps_only);
+}
+
+static void test_loop_stall(void)
+{
+    sim_start(5000);
+    sim_run(5);
+    CHECK(out_now().horiz_valid);
+    pos_est_output_t o;
+    pos_est_get(&S.est, now_ms() + 150, &o);    /* predict() has stopped */
+    CHECK(!o.horiz_valid && !o.down_valid);
+    S.tick += 100;
+    pos_est_predict(&S.est, &S.in, 200000, now_ms());
+    CHECK(!out_now().horiz_valid);
+    sim_run(2);
+    CHECK(out_now().horiz_valid);
+}
+
+/* Garbage of every kind: must not crash, overflow (UBSan) or hang. */
+static void test_random_garbage(void)
+{
+    uint32_t r = 99, running = 0, used = 0, resets = 0;
+    sim_start(5000);
+    for (int n = 0; n < 200000; n++)
+    {
+        if (n % 1000 == 0)
+            sim_run(1.6);                       /* clean spell: get it going */
+        uint32_t w[24];
+        for (int i = 0; i < 24; i++) { r = r * 1664525U + 1013904223U; w[i] = r ^ (r >> 13); }
+        S.tick++;
+        for (int i = 0; i < 3; i++) S.in.accel_mg[i] = (int32_t)(w[i] % 40000U) - 20000;
+        S.in.roll_deg = (int32_t)w[3]; S.in.pitch_deg = (int32_t)w[4];
+        S.in.heading_deg = (int32_t)w[5];
+        S.in.att_ms = S.in.heading_ms = now_ms();
+        pos_est_predict(&S.est, &S.in, (n % 5000 != 4999) ? w[6] % 5000U : w[6], now_ms());
+        gps_data_t g = sim_gps();
+        g.lat_e7 = (w[7] & 15) ? 450000000 + (int32_t)(w[8] % 2000U) : (int32_t)w[8];
+        g.lon_e7 = (w[7] & 240) ? 70000000 : (int32_t)w[9];
+        g.alt_msl_mm = (int32_t)w[10] >> (w[7] >> 27);
+        g.vel_n_mms = (int32_t)w[11] >> (w[12] >> 27);
+        g.vel_d_mms = (int32_t)w[13] >> (w[14] >> 27);
+        g.h_acc_mm = w[15] >> (w[16] >> 27);
+        g.v_acc_mm = w[17] >> (w[18] >> 27);
+        pos_est_gps_result_t res = feed(&g);
+        used += res == POS_EST_GPS_USED;
+        resets += res == POS_EST_GPS_RESET;
+        running += out_now().horiz_valid;
+        for (int i = 0; i < 3; i++)
+        {
+            CHECK(fabs(fx(out_now().pos_m[i])) <= 30000);
+            CHECK(fabs(fx(out_now().vel_mps[i])) <= 101);
+        }
+    }
+    printf("       garbage: running %u, fixes used %u, resets %u of 200000 ticks\n",
+           running, used, resets);
+    CHECK(running > 50000);
+    CHECK(used > 1000);
+}
+
 int main(void)
 {
     RUN(test_level_and_still_stays_put);
@@ -249,5 +533,18 @@ int main(void)
     RUN(test_delay_is_compensated);
     RUN(test_bias_is_learned);
     RUN(test_longitude_and_clock_wrap);
+    RUN(test_long_delay_not_corrected_twice);
+    RUN(test_starts_only_after_consistent_fixes);
+    RUN(test_bad_fixes_rejected);
+    RUN(test_duplicate_is_not_fresh);
+    RUN(test_stale_and_future_stamps);
+    RUN(test_loss_and_recovery);
+    RUN(test_single_jump_ignored);
+    RUN(test_flicker_never_resets);
+    RUN(test_lasting_jump_resets_once);
+    RUN(test_bad_height_keeps_horizontal);
+    RUN(test_no_heading_means_gps_only);
+    RUN(test_loop_stall);
+    RUN(test_random_garbage);
     TEST_MAIN_END();
 }

@@ -51,7 +51,38 @@ typedef struct
     bool     horiz_valid;           /* north and east may be used             */
     bool     down_valid;            /* down may be used (GPS height is poor:  */
                                     /* do not use it for altitude hold)       */
+    bool     degraded;              /* no good fix for 0.5 s: coasting        */
+    bool     gps_only;              /* no usable heading or attitude: north / */
+                                    /* east follow GPS alone, slow and rough  */
+    uint32_t gps_age_ms;            /* since the last fix used (horizontal)   */
+    uint8_t  horiz_resets;          /* +1 each time the position is set anew  */
+    uint8_t  down_resets;           /* (it JUMPS): move the hold target too   */
 } pos_est_output_t;
+
+/* What happened to a GPS solution (horizontal part). */
+typedef enum
+{
+    POS_EST_GPS_USED = 0,
+    POS_EST_GPS_RESET,              /* used to start or restart the estimate  */
+    POS_EST_GPS_WAITING,            /* good, collecting 1 s before starting   */
+    POS_EST_GPS_DUPLICATE,          /* already seen: not fresh                */
+    POS_EST_GPS_STALE,              /* received too long ago                  */
+    POS_EST_GPS_BAD_FIX,            /* no 3D fix, few satellites, inaccurate  */
+    POS_EST_GPS_JUMP,               /* does not fit the estimate              */
+} pos_est_gps_result_t;
+
+/* North + east, and down, are started, checked and lost separately. */
+typedef struct
+{
+    bool     ready;
+    bool     homed;                 /* home is final, never moves again       */
+    uint32_t last_good_ms;
+    uint8_t  resets;
+
+    /* restart candidate: a run of fixes that agree with each other */
+    uint32_t cand_n, cand_start_ms, cand_last_ms;
+    int64_t  cand_pos[3], cand_vel[3];
+} pos_est_group_t;
 
 typedef struct
 {
@@ -74,11 +105,13 @@ typedef struct
     pos_est_hist_t hist[POS_EST_HIST_LEN];
     uint32_t hist_next, hist_count;
 
-    bool     homed;
     int32_t  home_lat_e7, home_lon_e7, home_alt_mm;
     int32_t  north_scale, east_scale;   /* metres per 1e-7 degree, Q32 */
 
-    bool     ready;
+    pos_est_group_t horiz, down;
+    uint32_t last_predict_ms;
+    uint32_t last_itow_ms;
+    bool     itow_seen;
     uint32_t gps_delay_ms;
 } pos_est_t;
 
@@ -89,9 +122,11 @@ void pos_est_init(pos_est_t *e, uint32_t gps_delay_ms);
 void pos_est_predict(pos_est_t *e, const pos_est_input_t *in,
                      uint32_t dt_us, uint32_t now_ms);
 
-/* With each GPS solution, after pos_est_predict(). */
-void pos_est_gps(pos_est_t *e, const gps_data_t *gps, uint32_t now_ms);
+/* With the latest GPS solution, after pos_est_predict().  May be called every
+ * tick: a solution seen before is ignored. */
+pos_est_gps_result_t pos_est_gps(pos_est_t *e, const gps_data_t *gps, uint32_t now_ms);
 
-void pos_est_get(const pos_est_t *e, pos_est_output_t *out);
+/* Check the valid flags every time; they also drop if predict() stops. */
+void pos_est_get(const pos_est_t *e, uint32_t now_ms, pos_est_output_t *out);
 
 #endif
