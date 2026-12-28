@@ -38,6 +38,7 @@
 
 #define TL_UART_ESP             HAL_UART_2
 #define TL_UART_USB             HAL_UART_0
+#define TL_ESP_ENABLED          (!GPS_ON_UART2) /* board.h: UART2 is the GPS's */
 #define TL_BAUD                 250000U     /* UART2; UART0 stays at 115200 */
 #define TL_PROTO_VERSION        3U          /* 2: events, two ports; 3: link from power-on, TEXT */
 
@@ -212,6 +213,8 @@ static void tx_finish(void)
  * of the UART0 queue than telemetry. */
 static bool tx_write(uint8_t p, bool reply)
 {
+    if (p == P_ESP && !TL_ESP_ENABLED)
+        return true;                        /* no such port: nothing to retry */
     if (p == P_USB &&
         hal_uart_tx_pending(TL_UART_USB) > (reply ? TL_USB_QUEUE_REPLY : TL_USB_QUEUE_STREAM))
         return false;
@@ -246,7 +249,7 @@ static uint16_t q16_u16(fix16_t v, int32_t scale)
  * there. */
 static bool port_listening(uint8_t p)
 {
-    return p == P_ESP || g.port[p].alive;
+    return (p == P_ESP && TL_ESP_ENABLED) || g.port[p].alive;
 }
 
 /* ============================================================================
@@ -761,7 +764,8 @@ void tune_link_init(void)
         .stop_bits = 1,
         .parity = false,
     };
-    (void)hal_uart_init(TL_UART_ESP, &cfg);
+    if (TL_ESP_ENABLED)
+        (void)hal_uart_init(TL_UART_ESP, &cfg);
 
     g.last_hb_ms = (uint32_t)hal_time_ms();
     (void)orchestrator_level_cal_result(&g.level_seq);
@@ -888,7 +892,7 @@ void tune_link_service(void)
 
     /* Commands first, so replies go out before this pass's sample. */
     uint8_t buf[32];
-    int n = hal_uart_read(TL_UART_ESP, buf, sizeof(buf), 0);
+    int n = TL_ESP_ENABLED ? hal_uart_read(TL_UART_ESP, buf, sizeof(buf), 0) : 0;
     for (int i = 0; i < n; i++)
         rx_byte(P_ESP, buf[i], now_ms);
     /* UART0 bytes arrive through tune_link_feed_usb() from gcs_link. */
