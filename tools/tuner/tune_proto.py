@@ -203,6 +203,10 @@ ARM_REASON = {1: "not ready (calibrating or failsafe)", 2: "throttle not at zero
 STATE_NAMES = {i: n for i, n in enumerate(STATES)}
 LEVEL_RESULT = {0: "done", 5: "failed: the drone moved", 6: "failed: tilted more than 10°",
                 8: "stopped: armed"}
+FS_DESCENT = {0: "started, using the barometer", 1: "started without barometer: slow throttle ramp",
+              2: "barometer lost: slow throttle ramp", 3: "signal back: pilot has roll, pitch and yaw",
+              4: "pilot has the throttle again", 5: "touchdown: disarmed", 6: "TIME LIMIT: disarmed",
+              7: "TILTED more than 60°: disarmed", 8: "arm switch off: disarmed"}
 
 
 def _fails(mask):
@@ -217,7 +221,8 @@ EVENT_TEXT = {
     2:  ("Self-test FAILED", lambda a, v: f"failed: {_fails(a)} - flight control not started"),
     3:  ("State", lambda a, v: STATE_NAMES.get(a, str(a))),
     4:  ("Arming refused", lambda a, v: ARM_REASON.get(a, str(a))),
-    5:  ("Receiver signal LOST", lambda a, v: "while ARMED: motors stopped (disarmed)" if a else "disarmed"),
+    5:  ("Receiver signal LOST", lambda a, v: {0: "disarmed", 2: "in flight: descending"}.get(
+         a, "while ARMED: motors stopped (disarmed)")),
     6:  ("Receiver signal back", lambda a, v: ""),
     7:  ("IMU read error", lambda a, v: f"driver code {v}"),
     8:  ("IMU LOST - failsafe", lambda a, v: "motors stopped"),
@@ -240,6 +245,7 @@ EVENT_TEXT = {
     25: ("Start-up check", lambda a, v: f"{SELFTEST_ITEMS.get(a, f'#{a}')}: {SELFTEST_RESULT.get(v, v)}"),
     26: ("Altitude hold", lambda a, v: {0: f"engaged at {v} cm", 1: "disengaged",
                                           2: f"aborted: barometer failed (was {v} cm)"}.get(a, f"aux {a}")),
+    27: ("Signal-loss descent", lambda a, v: f"{FS_DESCENT.get(a, f'aux {a}')} (at {v} cm)"),
 }
 
 

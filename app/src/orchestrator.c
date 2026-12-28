@@ -24,6 +24,7 @@
 
 #include "angle.h"
 #include "attitude.h"
+#include "fs_descent.h"
 #include "gyro_cal.h"
 #include "mixer.h"
 #include "pid.h"
@@ -284,6 +285,10 @@ typedef struct
     alt_hold_t alt_hold;
     alt_hold_config_t alt_hold_cfg;
 
+    /* Descent after a lost radio link.  The state stays ARMED meanwhile. */
+    fs_descent_t fs;
+    uint32_t last_fs_us;
+
     /* Tunable settings (defaults from the #defines, changed by the tuner) */
     pid_params_t rate_params[ORCH_AXIS_COUNT];
     fix16_t angle_kp;
@@ -530,6 +535,7 @@ static void set_state(orchestrator_state_t state)
         reset_pids();
         alt_hold_disengage(&g_orch.alt_hold);
         g_orch.airborne = false;            /* I-term held until takeoff */
+        fs_descent_forget(&g_orch.fs);      /* learn hover throttle again */
         if (g_orch.level_active)
         {
             g_orch.level_active = false;    /* never calibrate while armed */
@@ -551,6 +557,14 @@ static void set_state(orchestrator_state_t state)
          * cycled off / on (and the programmatic API called again). */
         g_orch.arm_request = false;
         g_orch.alt_hold_request = false;
+
+        /* Also ends a link-loss descent, whatever the reason. */
+        if (fs_descent_active(&g_orch.fs))
+        {
+            fs_descent_stop(&g_orch.fs);
+            orchestrator_set_throttle(0);
+            orchestrator_set_attitude_setpoint(0, 0, 0);
+        }
 
         if (was_armed && alt_was_engaged)
         {
@@ -1357,6 +1371,7 @@ static void alt_hold_service(uint32_t now)
     }
 
     if (g_orch.alt_hold_request &&
+        !fs_descent_active(&g_orch.fs) &&
         !g_orch.alt_hold_fault_latched &&
         g_orch.airborne &&
         fresh &&
@@ -1369,6 +1384,101 @@ static void alt_hold_service(uint32_t now)
         console_print(" cm\r\n");
         events_post(EV_NOTICE, EV_ALTHOLD, 0, alt);
     }
+}
+
+/* ============================================================================
+ * LINK-LOSS DESCENT (control/fs_descent.c decides, this connects it)
+ *
+ * No console text in here: hal_uart_write() blocks, and one line takes longer
+ * than a 2 ms tick.  Events carry the same information.
+ * ========================================================================== */
+
+static void fs_event(ev_severity_t severity, ev_fs_descent_t what)
+{
+    events_post(severity, EV_FS_DESCENT, (uint16_t)what,
+                alt_hold_altitude_cm(&g_orch.alt_hold));
+}
+
+/* The throttle the motors are getting now, whoever commands it. */
+static fix16_t throttle_in_use(void)
+{
+    return alt_hold_is_engaged(&g_orch.alt_hold)
+        ? alt_hold_output_throttle(&g_orch.alt_hold) : g_orch.throttle;
+}
+
+static void fs_start(uint32_t now)
+{
+    bool fresh = alt_hold_baro_fresh(now);
+    fix16_t throttle = throttle_in_use();
+
+    if (alt_hold_is_engaged(&g_orch.alt_hold))
+    {
+        events_post(EV_NOTICE, EV_ALTHOLD, 1, alt_hold_altitude_cm(&g_orch.alt_hold));
+        alt_hold_disengage(&g_orch.alt_hold);
+    }
+    orchestrator_set_alt_hold(false);
+
+    fs_descent_start(&g_orch.fs, (uint32_t)hal_time_ms(), throttle,
+                     alt_hold_vertical_speed_cm_s(&g_orch.alt_hold), fresh);
+    orchestrator_set_throttle(throttle);
+    g_orch.last_fs_us = now;
+    fs_event(EV_WARNING, fresh ? EV_FS_START_BARO : EV_FS_START_BLIND);
+}
+
+/* Every tick, before control_update(). */
+static void fs_service(uint32_t now)
+{
+    uint32_t dt_us = now - g_orch.last_fs_us;
+    g_orch.last_fs_us = now;
+    if (g_orch.state != ORCH_STATE_ARMED)
+        return;
+    if (dt_us > ORCH_DT_MAX_US)
+        dt_us = ORCH_DT_MAX_US;
+
+    fs_descent_input_t in =
+    {
+        .now_ms = (uint32_t)hal_time_ms(),
+        .dt_s = us_to_fix16(dt_us),
+        .baro_fresh = alt_hold_baro_fresh(now),
+        .vs_cm_s = alt_hold_vertical_speed_cm_s(&g_orch.alt_hold),
+        .vel_p = g_orch.alt_hold_cfg.vel_p,
+        .vel_i = g_orch.alt_hold_cfg.vel_i,
+        .roll_deg = level_roll(),
+        .pitch_deg = level_pitch(),
+    };
+    for (uint32_t axis = 0; axis < 3; axis++)
+    {
+        in.accel_g[axis] = g_orch.attitude.acc_lpf[axis].state;
+        in.gyro_dps[axis] = g_orch.gyro_filt[axis];
+    }
+
+    if (!fs_descent_active(&g_orch.fs))
+    {
+        if (g_orch.airborne)
+            fs_descent_learn(&g_orch.fs, throttle_in_use(), in.accel_g, in.dt_s);
+        return;
+    }
+
+    fs_descent_mode_t mode = g_orch.fs.mode;
+    fs_descent_result_t result = fs_descent_update(&g_orch.fs, &in);
+
+    if (mode == FS_DESCENT_BARO && g_orch.fs.mode == FS_DESCENT_BLIND)
+        fs_event(EV_WARNING, EV_FS_BARO_STALE);
+
+    if (result == FS_DESCENT_RUNNING)
+    {
+        orchestrator_set_throttle(fs_descent_throttle(&g_orch.fs));
+        return;
+    }
+
+    if (result == FS_DESCENT_TOUCHDOWN)
+        fs_event(EV_NOTICE, EV_FS_TOUCHDOWN);
+    else
+        fs_event(EV_CRITICAL, result == FS_DESCENT_TILT ? EV_FS_TILT : EV_FS_TIME_LIMIT);
+
+    /* At once, not through arm_request: with the link back and the switch ON,
+     * rc_service() would set the request again before it is looked at. */
+    set_state(ORCH_STATE_DISARMED);
 }
 
 static bool gps_try_init(void)
@@ -1584,8 +1694,6 @@ static void rc_service(uint32_t now)
     if (!g_orch.rc_ok)
         return;
 
-    (void)now;   /* ibus_update() timestamps frames from hal_time_ms() */
-
     if (ibus_update() < 0)
     {
         /* Bus error: treat as a dropped link, fail safe below. */
@@ -1603,10 +1711,28 @@ static void rc_service(uint32_t now)
         fix16_t yaw   = rc_axis(ibus_read_channel(IBUS_CH_YAW),
                                 ORCH_YAW_RATE_LIMIT_DPS, ORCH_RC_YAW_INVERT);
 
+        fix16_t stick = rc_norm_throttle(ibus_read_channel(IBUS_CH_THROTTLE));
+
+        /* Link back during a descent: attitude goes to the pilot at once, the
+         * throttle only when the stick meets it, so there is no jump. */
+        if (fs_descent_active(&g_orch.fs))
+        {
+            if (!g_orch.rc_link)
+            {
+                fs_descent_link_back(&g_orch.fs);
+                fs_event(EV_NOTICE, EV_FS_ATTITUDE_BACK);
+            }
+            if (fs_descent_stick_matches(&g_orch.fs, stick))
+            {
+                fs_descent_stop(&g_orch.fs);
+                fs_event(EV_NOTICE, EV_FS_THROTTLE_BACK);
+            }
+        }
+
         /* Throttle first: orchestrator_request_arm() refuses arming unless the
          * throttle is already zero, so the stick state drives the arm gate. */
-        orchestrator_set_throttle(rc_norm_throttle(
-                                      ibus_read_channel(IBUS_CH_THROTTLE)));
+        if (!fs_descent_active(&g_orch.fs))
+            orchestrator_set_throttle(stick);
         orchestrator_set_attitude_setpoint(roll, pitch, yaw);
 
         /* Arm only on an OFF -> ON flip of the switch.  A switch that is
@@ -1619,7 +1745,11 @@ static void rc_service(uint32_t now)
         level_stick_check(sw, now_ms);
 
         if (!sw)
-            orchestrator_request_arm(false);
+        {
+            if (fs_descent_active(&g_orch.fs))
+                fs_event(EV_NOTICE, EV_FS_SWITCH_OFF);
+            orchestrator_request_arm(false);    /* the pilot's kill switch */
+        }
         else if (!g_orch.rc_arm_switch_prev || g_orch.state == ORCH_STATE_ARMED)
             orchestrator_request_arm(true);
 
@@ -1636,15 +1766,27 @@ static void rc_service(uint32_t now)
     }
     else if (g_orch.rc_link)
     {
-        /* Link just dropped: cut throttle and disarm.  The state machine takes
-         * ARMED -> DISARMED on the next tick from the cleared arm request. */
-        console_print("[ORCH] RC link lost, disarming\r\n");
-        events_post(g_orch.state == ORCH_STATE_ARMED ? EV_CRITICAL : EV_WARNING,
-                    EV_RC_LOST, g_orch.state == ORCH_STATE_ARMED ? 1U : 0U, 0);
-        orchestrator_set_throttle(0);
-        orchestrator_set_attitude_setpoint(0, 0, 0);
-        orchestrator_request_arm(false);
-        orchestrator_set_alt_hold(false);
+        if (g_orch.state == ORCH_STATE_ARMED && g_orch.airborne)
+        {
+            /* Flying: level and descend instead of dropping.  A second loss
+             * during a descent continues it with its own time limit. */
+            events_post(EV_CRITICAL, EV_RC_LOST, 2U, 0);
+            orchestrator_set_attitude_setpoint(0, 0, 0);
+            if (!fs_descent_active(&g_orch.fs))
+                fs_start(now);
+        }
+        else
+        {
+            /* On the ground: cut throttle and disarm.  The state machine takes
+             * ARMED -> DISARMED on this tick from the cleared arm request. */
+            console_print("[ORCH] RC link lost, disarming\r\n");
+            events_post(g_orch.state == ORCH_STATE_ARMED ? EV_CRITICAL : EV_WARNING,
+                        EV_RC_LOST, g_orch.state == ORCH_STATE_ARMED ? 1U : 0U, 0);
+            orchestrator_set_throttle(0);
+            orchestrator_set_attitude_setpoint(0, 0, 0);
+            orchestrator_request_arm(false);
+            orchestrator_set_alt_hold(false);
+        }
     }
 
     if (!link)
@@ -1907,6 +2049,7 @@ void orchestrator_tick(uint32_t now_us)
                 set_state(ORCH_STATE_DISARMED);
 
             alt_hold_service(now_us);
+            fs_service(now_us);
 
             if (new_sample)
             {
