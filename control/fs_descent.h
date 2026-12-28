@@ -1,0 +1,105 @@
+#ifndef FS_DESCENT_H
+#define FS_DESCENT_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+#include "fix16.h"
+
+/* ============================================================================
+ * FAILSAFE DESCENT
+ *
+ * Brings an airborne drone down when the radio link is lost.  This module only
+ * decides the throttle and when to disarm; the caller holds the attitude level
+ * and owns arming.  No hardware access, integers only.
+ *
+ *   BARO  : climb-rate PI control to -50 cm/s
+ *   BLIND : barometer stale: slow throttle ramp down (never back to BARO)
+ *
+ * TOUCHDOWN needs all of these for 1 s without a break, so that no single
+ * sensor can cut the motors in the air:
+ *   - throttle at or below 60% of the hover reference (cannot stay up on that)
+ *   - accelerometer near 1 g (a drone falling at 60% thrust reads about 0.6 g;
+ *     on the ground the ground makes up the rest)
+ *   - all gyro axes quiet
+ *   - BARO only: climb rate near zero
+ * In BARO the throttle gets that low only through a test: asked to descend but
+ * not descending, lower the throttle; if the drone starts to fall it was still
+ * flying, and the throttle comes back.
+ * ========================================================================== */
+
+typedef enum
+{
+    FS_DESCENT_OFF = 0,
+    FS_DESCENT_BARO,
+    FS_DESCENT_BLIND,
+} fs_descent_mode_t;
+
+typedef enum
+{
+    FS_DESCENT_RUNNING = 0,
+    FS_DESCENT_TOUCHDOWN,       /* the rest: disarm now */
+    FS_DESCENT_TIME_LIMIT,
+    FS_DESCENT_TILT,
+} fs_descent_result_t;
+
+typedef struct
+{
+    uint32_t now_ms;
+    fix16_t  dt_s;
+    bool     baro_fresh;
+    fix16_t  vs_cm_s;           /* estimated climb rate, up = positive    */
+    fix16_t  vel_p;             /* throttle per (cm/s): ALT_VEL_P         */
+    fix16_t  vel_i;             /* throttle per (cm/s)*s: ALT_VEL_I       */
+    fix16_t  accel_g[3];        /* low-pass filtered, body frame          */
+    fix16_t  gyro_dps[3];
+    fix16_t  roll_deg;
+    fix16_t  pitch_deg;
+} fs_descent_input_t;
+
+/* Throttles ending in _q32 are Q32.32: the slow ramp moves less than one
+ * Q16.16 count per 2 ms tick. */
+typedef struct
+{
+    int64_t  hover_q32;         /* average throttle while flying at ~1 g  */
+    bool     hover_valid;
+
+    fs_descent_mode_t mode;
+    uint32_t start_ms;
+    int64_t  out_q32;           /* commanded throttle                     */
+    int64_t  blind_q32;         /* BLIND: where the ramp is               */
+    int64_t  i_q32;             /* BARO: integral part                    */
+    fix16_t  vs_lpf;
+    bool     testing;           /* lowering the throttle to feel for the ground */
+    bool     still_timing;      /* asked to descend, but not descending   */
+    uint32_t still_ms;
+    bool     ground_timing;     /* every touchdown condition holds        */
+    uint32_t ground_ms;
+
+    bool     stick_seen;
+    fix16_t  stick_prev;
+} fs_descent_t;
+
+void fs_descent_init(fs_descent_t *fd);
+
+/* Call every tick while flying normally: learns the hover throttle. */
+void fs_descent_learn(fs_descent_t *fd, fix16_t throttle,
+                      const fix16_t accel_g[3], fix16_t dt_s);
+void fs_descent_forget(fs_descent_t *fd);       /* on arming */
+
+/* Start from the throttle in use right now, so there is no step. */
+void fs_descent_start(fs_descent_t *fd, uint32_t now_ms, fix16_t throttle,
+                      fix16_t vs_cm_s, bool baro_fresh);
+void fs_descent_stop(fs_descent_t *fd);
+bool fs_descent_active(const fs_descent_t *fd);
+
+/* One control tick.  Anything but RUNNING means: disarm now. */
+fs_descent_result_t fs_descent_update(fs_descent_t *fd, const fs_descent_input_t *in);
+fix16_t fs_descent_throttle(const fs_descent_t *fd);
+
+/* Link back: true once the pilot's stick is within 3% of the current throttle
+ * or has just moved across it.  Call _link_back() when the link returns. */
+void fs_descent_link_back(fs_descent_t *fd);
+bool fs_descent_stick_matches(fs_descent_t *fd, fix16_t stick);
+
+#endif
