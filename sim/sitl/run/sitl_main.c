@@ -22,8 +22,9 @@
  *              check that the stale-sample timeout aborts the hold.
  *   rollhold   hold 10 deg of roll for 3 s and compare the true roll with the
  *              estimate (attitude filter check, sticks through the API).
- * rollhold prints PASS/FAIL lines on stderr and
- * exit non-zero on a failure.
+ *   linklost*, linkback*   radio-link scenarios, see sitl_rc.c.
+ * rollhold and the radio-link scenarios print PASS/FAIL lines on stderr and
+ * exit non-zero on a failure.  All of them: sh sim/sitl/run/run_checks.sh
  * Output: CSV on stdout (truth vs what the flight code estimated),
  *         flight code console messages on stderr.
  */
@@ -32,7 +33,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <math.h>
-#include "events.h"
+#include "sitl.h"
 #include "orchestrator.h"
 #include "sim_plant.h"
 #include "imu.h"
@@ -51,8 +52,8 @@ static uint32_t sim_now_us;
  *  These shims read the plant directly instead.) */
 static bool imu_ready, baro_ready;
 static bool baro_continuous;
-static bool baro_freeze;                 /* no new samples: goes stale        */
-static bool baro_stuck;                  /* new samples, always the same value */
+bool baro_freeze;                        /* see sitl.h */
+bool baro_stuck;
 static uint32_t baro_last_poll_ms;
 /* Default script (kept identical to the original SITL run). */
 int lsm6dso_init(hal_spi_bus_t bus)   { (void)bus; imu_ready = true; return 0; }
@@ -132,9 +133,6 @@ int hal_i2c_write_read(hal_i2c_bus_t bus, uint8_t addr, const uint8_t *w, uint32
 { (void)bus; (void)addr; (void)w; (void)wn; (void)r; (void)rn; return -1; }
 int board_init(void)                  { return 0; }
 
-void sitl_set_time_us(uint32_t t);
-void sitl_get_motors(uint16_t m[4]);
-void sitl_uart1_push(const uint8_t *d, uint32_t n);
 static void drain_console(void) { }   /* console already goes to stderr */
 
 #define F(x) ((fix16_t)((x) * 65536.0))
@@ -145,20 +143,22 @@ static void drain_console(void) { }   /* console already goes to stderr */
  * ========================================================================== */
 static int g_failed;
 
-static void check(bool ok, const char *what, double got, const char *limit)
+void check(bool ok, const char *what, double got, const char *limit)
 {
     fprintf(stderr, "  %s  %-44s %8.3f  (%s)\n", ok ? "PASS" : "FAIL", what, got, limit);
     if (!ok) g_failed++;
 }
 
-static void csv_header(void)
+int check_result(void) { return g_failed ? 1 : 0; }
+
+void csv_header(void)
 {
     printf("t_s,state,alt_m,roll_true,roll_est,pitch_true,pitch_est,"
            "roll_sp,m1,m2,m3,m4,alt_est_cm,alt_target_cm,vs_cm_s,"
            "alt_hold,alt_thr\n");
 }
 
-static void csv_row(double t, double roll_sp)
+void csv_row(double t, double roll_sp)
 {
     sim_truth_t tr;
     orchestrator_status_t st;
@@ -175,7 +175,9 @@ static void csv_row(double t, double roll_sp)
 }
 
 /* One millisecond: physics, then the flight code on every 2nd call (500 Hz). */
-static double sim_ms(void)
+double sim_time_s(void) { return sim_now_us / 1e6; }
+
+void sim_ms(void)
 {
     static uint32_t n;
     uint16_t motors[4];
@@ -185,10 +187,9 @@ static double sim_ms(void)
     sim_plant_set_motors(motors);
     sim_plant_step(0.001);
     if ((n++ & 1U) == 1U) orchestrator_tick(sim_now_us);
-    return sim_now_us / 1e6;
 }
 
-static void sim_start(double alt_m)
+void sim_start(double alt_m)
 {
     sim_plant_config_t cfg;
     sim_plant_default_config(&cfg);
@@ -238,13 +239,15 @@ static int run_rollhold(void)
     check(orchestrator_is_armed(), "still armed", orchestrator_is_armed(), "1");
     check(worst_err < ROLLHOLD_MAX_ERR_DEG, "largest true - estimated roll, deg", worst_err, "< 5");
     check(worst_roll < 10.0 + ROLLHOLD_MAX_ERR_DEG, "largest true roll, deg", worst_roll, "< 15");
-    return g_failed ? 1 : 0;
+    return check_result();
 }
 
 int main(int argc, char **argv)
 {
     const char *scenario = (argc > 1) ? argv[1] : "default";
+    int exit_code;
     if (strcmp(scenario, "rollhold") == 0) { sim_start(1.0); return run_rollhold(); }
+    if (sitl_rc_run(scenario, &exit_code)) return exit_code;
     bool alt_scenario = (strcmp(scenario, "althold") == 0 ||
                          strcmp(scenario, "barofault") == 0);
     bool fault_scenario = (strcmp(scenario, "barofault") == 0);

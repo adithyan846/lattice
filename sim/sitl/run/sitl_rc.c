@@ -1,0 +1,298 @@
+/*
+ * sitl_rc.c - what happens when the radio link is lost?
+ *
+ * A scripted pilot flies with real iBUS frames on UART1, so rc_service() and
+ * the iBUS driver run as on the board: arm by switch, climb to 5 m, hover.
+ * At RC_LOSS_S the frames stop (or become receiver failsafe frames).
+ */
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "sitl.h"
+#include "events.h"
+#include "orchestrator.h"
+#include "sim_plant.h"
+
+#define RC_LOSS_S   14.0
+#define NEVER       1e9
+
+enum { BARO_OK, BARO_FREEZE, BARO_STUCK };      /* from the moment of loss */
+
+typedef struct {
+    const char *name;
+    bool   on_ground;       /* armed on the ground, throttle low            */
+    bool   fs_frames;       /* receiver failsafe frames instead of silence  */
+    int    baro;
+    double back_s;          /* link returns this long after the loss        */
+    bool   back_switch;     /* arm switch position when it returns          */
+    double lost_again_s;    /* second loss, counted from the first          */
+    double tilt_deg;        /* roll stick at the moment of loss             */
+    bool   climb;           /* 50% throttle in the last second              */
+    bool   alt_hold;        /* altitude hold engaged before the loss        */
+    double imu_fault_s;     /* the IMU dies this long after the loss        */
+} rc_case_t;
+
+static const rc_case_t RC[] = {
+    /* the six from notes/agents/TASK_failsafe.md */
+    { .name = "linklost" },
+    { .name = "linklost_baro", .baro = BARO_FREEZE },
+    { .name = "linklost_ground", .on_ground = true },
+    { .name = "linkback_on", .back_s = 3.0, .back_switch = true },
+    { .name = "linkback_off", .back_s = 3.0, .back_switch = false },
+    { .name = "linklost_fsframes", .fs_frames = true },
+    /* extra */
+    { .name = "linklost_stuckbaro", .baro = BARO_STUCK },
+    { .name = "linklost_tilted", .tilt_deg = 20.0 },
+    { .name = "linklost_climb", .climb = true },
+    { .name = "linklost_climb_baro", .climb = true, .baro = BARO_FREEZE },
+    { .name = "linklost_althold", .alt_hold = true },
+    { .name = "linklost_twice", .back_s = 2.0, .back_switch = true, .lost_again_s = 2.6 },
+    { .name = "linklost_imu", .imu_fault_s = 2.0 },
+};
+
+/* What the run measured, from the moment of loss. */
+typedef struct {
+    bool   armed_at_loss, armed_before_back, rearmed, runs_after_fault;
+    double alt_at_loss, max_alt, end_alt;
+    double t_ground, impact, t_disarm, disarm_alt;  /* times: s after loss, -1 = never */
+    double max_down, max_tilt, max_step, back_roll;
+} result_t;
+
+/* ---------------- transmitter ---------------- */
+
+static void push_frame(double thr, double roll_deg, bool arm, bool alt)
+{
+    uint16_t ch[14];
+    for (int i = 0; i < 14; i++) ch[i] = 1500;
+    ch[0] = (uint16_t)lround(1500.0 + roll_deg / 30.0 * 500.0);
+    ch[2] = (uint16_t)lround(thr <= 0.0 ? 1000.0 : 1030.0 + thr * 970.0);
+    ch[4] = arm ? 2000 : 1000;
+    ch[5] = alt ? 2000 : 1000;
+
+    uint8_t f[32] = { 0x20, 0x40 };
+    uint16_t sum = 0xFFFF;
+    for (int i = 0; i < 14; i++) {
+        f[2 + 2 * i] = (uint8_t)(ch[i] & 0xFF);
+        f[3 + 2 * i] = (uint8_t)(ch[i] >> 8);
+    }
+    for (int i = 0; i < 30; i++) sum = (uint16_t)(sum - f[i]);
+    f[30] = (uint8_t)(sum & 0xFF);
+    f[31] = (uint8_t)(sum >> 8);
+    sitl_uart1_push(f, 32);
+}
+
+/* First six channels as captured from the FS-iA6B in failsafe (see ibus.c). */
+static void push_failsafe_frame(void)
+{
+    static const uint16_t raw[6] = { 0xC5DB, 0xB5DD, 0x23E8, 0xC5DC, 0xF3E8, 0x8414 };
+    uint8_t f[32] = { 0x20, 0x40 };
+    uint16_t sum = 0xFFFF;
+    for (int i = 0; i < 14; i++) {
+        uint16_t v = i < 6 ? raw[i] : 1500;
+        f[2 + 2 * i] = (uint8_t)(v & 0xFF);
+        f[3 + 2 * i] = (uint8_t)(v >> 8);
+    }
+    for (int i = 0; i < 30; i++) sum = (uint16_t)(sum - f[i]);
+    f[30] = (uint8_t)(sum & 0xFF);
+    f[31] = (uint8_t)(sum >> 8);
+    sitl_uart1_push(f, 32);
+}
+
+/* ---------------- pilot ---------------- */
+
+/* Throttle and roll the pilot wants.  back = time the link returned. */
+static void pilot(const rc_case_t *c, double t, double back,
+                  const sim_truth_t *tr, double *thr, double *roll)
+{
+    double alt = -tr->pos_ned_m[2], up = -tr->vel_ned_m[2];
+
+    *thr = 0.0;
+    *roll = 0.0;
+    if (c->on_ground || t < 1.5)
+        return;
+
+    *thr = sim_plant_hover_throttle() + 0.06 * (5.0 - alt) - 0.08 * up;
+    *thr = fmax(0.26, fmin(0.45, *thr));
+    if (t > RC_LOSS_S - 1.0 && t < back && c->climb)
+        *thr = 0.50;
+    if (t > RC_LOSS_S - 0.7 && t < back)
+        *roll = c->tilt_deg;
+
+    /* Link back: the stick was pulled down.  Raise it slowly from the bottom
+     * until it meets the drone's own throttle, and try the roll stick. */
+    if (t >= back) {
+        if (t < back + 1.0)      *thr = 0.0;
+        else if (t < back + 4.0) *thr = 0.13 * (t - back - 1.0);
+        if (t > back + 0.1 && t < back + 1.1) *roll = 8.0;
+    }
+}
+
+/* ---------------- one run ---------------- */
+
+static double motor_mean(void)
+{
+    orchestrator_status_t st;
+    orchestrator_get_status(&st);
+    return (st.applied_us[0] + st.applied_us[1] + st.applied_us[2] +
+            st.applied_us[3] - 4000) / 4000.0;
+}
+
+static void print_new_events(double since_loss, double alt)
+{
+    static uint16_t seen;
+    event_t e;
+    while (seen != events_latest()) {
+        if (events_get(++seen, &e) && since_loss >= 0)
+            fprintf(stderr, "  +%6.2f s  alt %6.2f m  event %2u aux %u value %d\n",
+                    since_loss, alt, e.code, e.aux, (int)e.value);
+    }
+}
+
+static void fly(const rc_case_t *c, result_t *r)
+{
+    const double back  = c->back_s > 0 ? RC_LOSS_S + c->back_s : NEVER;
+    const double again = c->lost_again_s > 0 ? RC_LOSS_S + c->lost_again_s : NEVER;
+    const double end   = (back < NEVER && again == NEVER) ? back + 14.0 : RC_LOSS_S + 65.0;
+    const double level_by = c->tilt_deg > 0 ? 1.5 : 0.0;  /* 0.5 s of it: link timeout */
+    double stick = 0, prev_mean = 0, prev_down = 0;
+
+    *r = (result_t){ .t_ground = -1, .t_disarm = -1 };
+    sim_start(0.0);
+    csv_header();
+
+    for (int step = 0; sim_time_s() < end; step++) {
+        double t = sim_time_s() + 0.001;
+        bool lost = (t >= RC_LOSS_S && t < back) || t >= again;
+        sim_truth_t tr;
+        double want, roll;
+
+        /* the pilot moves the stick at a limited speed */
+        sim_plant_truth(&tr);
+        pilot(c, t, back, &tr, &want, &roll);
+        if (lost && t < back && t > RC_LOSS_S + 1.0) want = 0.0;
+        double slew = c->climb ? 0.002 : 0.0005;
+        stick += fmax(-slew, fmin(slew, want - stick));
+
+        if (step % 7 == 0) {
+            bool arm = t > 1.2 && (t < back || c->back_switch);
+            if (!lost)             push_frame(stick, roll, arm, c->alt_hold && t > 9.0);
+            else if (c->fs_frames) push_failsafe_frame();
+        }
+
+        /* faults */
+        if (t >= RC_LOSS_S) {
+            baro_freeze = c->baro == BARO_FREEZE;
+            baro_stuck  = c->baro == BARO_STUCK;
+        }
+        bool imu_dead = c->imu_fault_s > 0 && t >= RC_LOSS_S + c->imu_fault_s;
+        sim_plant_set_imu_dropout(imu_dead);
+
+        if (t < RC_LOSS_S) {
+            r->armed_at_loss = orchestrator_is_armed();
+            r->alt_at_loss = -tr.pos_ned_m[2];
+        }
+        if (t < back) r->armed_before_back = orchestrator_is_armed();
+
+        sim_ms();
+
+        /* measure */
+        sim_plant_truth(&tr);
+        double alt = -tr.pos_ned_m[2], down = tr.vel_ned_m[2], mean = motor_mean();
+        double since = t - RC_LOSS_S;
+        double tilt = fmax(fabs(tr.euler_deg[0]), fabs(tr.euler_deg[1]));
+
+        r->end_alt = alt;
+        if (since >= 0) {
+            if (r->t_ground < 0 && tr.on_ground) { r->t_ground = since; r->impact = prev_down; }
+            if (r->t_ground < 0) {
+                r->max_down = fmax(r->max_down, down);
+                r->max_alt  = fmax(r->max_alt, alt);
+                if (since > level_by && t < back) r->max_tilt = fmax(r->max_tilt, tilt);
+            }
+            if (!orchestrator_is_armed()) {
+                if (r->t_disarm < 0) { r->t_disarm = since; r->disarm_alt = alt; }
+            } else {
+                if (r->t_disarm >= 0) r->rearmed = true;
+                /* altitude hold makes its own steps from barometer noise until
+                 * the 0.5 s link timeout: not what is tested here */
+                if (!c->alt_hold || since > 0.49)
+                    r->max_step = fmax(r->max_step, fabs(mean - prev_mean));
+            }
+            if (t >= back && t < back + 1.5) r->back_roll = fmax(r->back_roll, tr.euler_deg[0]);
+            if (imu_dead && since > c->imu_fault_s + 0.05 && mean > 0) r->runs_after_fault = true;
+        }
+        prev_mean = mean;
+        prev_down = down;
+        print_new_events(since, alt);
+        if (step % 10 == 0) csv_row(t, roll);
+        if (r->t_disarm >= 0 && since > r->t_disarm + 6.0) break;
+    }
+}
+
+/* ---------------- pass / fail ---------------- */
+
+static void check_landing(const rc_case_t *c, const result_t *r)
+{
+    check(r->t_ground > 0, "reached the ground after, s", r->t_ground, "> 0");
+    check(r->t_disarm > 0 && r->t_disarm < 59.0, "disarmed after (not by the time limit), s",
+          r->t_disarm, "0 .. 59");
+    check(r->disarm_alt < 0.05, "height when disarmed, m", r->disarm_alt, "< 0.05");
+    check(r->max_step < 0.035, "largest throttle step in 2 ms", r->max_step, "< 0.035");
+    if (c->back_s <= 0)
+        check(r->max_tilt < 5.0, "largest tilt, deg", r->max_tilt, "< 5");
+    if (c->baro == BARO_OK)
+        check(r->max_down < 1.0, "fastest descent, m/s", r->max_down, "< 1");
+}
+
+static void check_case(const rc_case_t *c, const result_t *r)
+{
+    fprintf(stderr, "[CHECK] %s: lost at %.2f m, highest %.2f m, ground +%.1f s at %.2f m/s, "
+            "disarmed +%.1f s\n", c->name, r->alt_at_loss, r->max_alt,
+            r->t_ground, r->impact, r->t_disarm);
+    check(r->armed_at_loss, "armed when the link was lost", r->armed_at_loss, "1");
+    check(!r->rearmed, "armed again by itself", r->rearmed, "0");
+
+    if (c->on_ground) {
+        check(r->t_disarm >= 0 && r->t_disarm < 0.6, "disarmed after, s", r->t_disarm, "0 .. 0.6");
+        return;
+    }
+    check(r->alt_at_loss > 4.0, "height at the loss, m", r->alt_at_loss, "> 4");
+
+    if (c->imu_fault_s > 0) {
+        check(r->t_disarm >= c->imu_fault_s, "flew until the IMU fault, s", r->t_disarm, ">= 2");
+        check(!r->runs_after_fault, "motors run 50 ms after the fault", r->runs_after_fault, "0");
+        return;
+    }
+    if (c->back_s <= 0) {
+        check_landing(c, r);
+        return;
+    }
+
+    check(r->armed_before_back, "still armed just before the return", r->armed_before_back, "1");
+    if (!c->back_switch) {
+        double d = r->t_disarm - c->back_s;
+        check(d >= 0 && d < 0.05, "disarmed after the return, s", d, "0 .. 0.05");
+    } else if (c->lost_again_s > 0) {
+        check_landing(c, r);
+    } else {
+        check(r->back_roll > 4.0, "pilot can roll the drone, deg", r->back_roll, "> 4");
+        check(r->max_step < 0.035, "largest throttle step in 2 ms", r->max_step, "< 0.035");
+        check(orchestrator_is_armed(), "armed at the end", orchestrator_is_armed(), "1");
+        check(r->end_alt > 4.0, "pilot climbed back, m", r->end_alt, "> 4");
+    }
+}
+
+bool sitl_rc_run(const char *name, int *exit_code)
+{
+    for (unsigned i = 0; i < sizeof(RC) / sizeof(RC[0]); i++) {
+        if (strcmp(name, RC[i].name) != 0)
+            continue;
+        result_t r;
+        fly(&RC[i], &r);
+        check_case(&RC[i], &r);
+        *exit_code = check_result();
+        return true;
+    }
+    return false;
+}
