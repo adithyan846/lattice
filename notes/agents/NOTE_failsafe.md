@@ -63,6 +63,10 @@ Direct, not through `arm_request`: with the link back and the switch ON,
   39 runs (0.65%) briefly sank faster than 1 m/s, worst 1.16. Not fixed.
 - Broken on purpose, tests noticed: kill switch, throttle handover, on-ground
   rule, accelerometer condition, end of the ground test.
+- Broken on purpose, tests did **not** notice (2 of 7):
+  - Touchdown event removed: a real gap. No scenario checks that event, only the disarm.
+  - Stick throttle let through during a descent, in `rc_service()`: no effect,
+    because `fs_service()` overwrites it later in the same tick.
 - `linklost_ground` also passed on the old code: it only guards a regression.
 
 **Test limits and scenarios I changed**
