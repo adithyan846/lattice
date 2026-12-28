@@ -58,6 +58,15 @@ def test_althold_event_text():
     assert "aborted" in aborted.text() and "barometer" in aborted.text().lower()
 
 
+def test_signal_loss_event_text():
+    def text(code, aux, value=0):
+        return tp.decode(tp.EVENT, ls.event(1000, 1, 2, code, aux, value)[4:-2]).text()
+    assert "motors stopped" in text(5, 1)
+    assert "descending" in text(5, 2) and "stopped" not in text(5, 2)
+    assert "touchdown" in text(27, 5, 12) and "12 cm" in text(27, 5, 12)
+    assert all("aux" not in text(27, aux) for aux in range(9))    # every code has words
+
+
 def test_sample_roundtrip():
     f = ls.sample(42, 123456, sp=(10.5, -3.0, 0), gyro=(9.8, -2.5, 1.0), p=(0.012, 0, 0),
                   d=(-0.0105, 0, 0), roll=-1.55, pitch=0.4, thr=0.52, motors=(1500, 1510, 1490, 1505))

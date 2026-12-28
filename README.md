@@ -177,7 +177,7 @@ freertos-thejas32/  VEGA BSP and FreeRTOS port (git submodule)
 
 Tracked on GitHub: <https://github.com/adithyan846/lattice/issues>. The main ones for v1:
 
-- Receiver loss while armed disarms immediately — the drone falls ([#5](https://github.com/adithyan846/lattice/issues/5))
+- Receiver loss in flight now starts a level, controlled descent instead of a fall. This is **tested in the simulator only, not yet flown**; without a working barometer the landing is hard ([#5](https://github.com/adithyan846/lattice/issues/5))
 - Flight logs can have 2–3 s gaps; the ESP32's log storage fills up ([#2](https://github.com/adithyan846/lattice/issues/2), [#3](https://github.com/adithyan846/lattice/issues/3))
 - No authentication on the Wi-Fi tuning commands ([#6](https://github.com/adithyan846/lattice/issues/6))
 
@@ -187,6 +187,7 @@ This is experimental flight software.
 
 - Remove the propellers for any bench work, motor test or firmware change.
 - Fly in an open area, away from people, with the arm switch under your thumb.
+- **The arm switch is the kill switch.** Switching the transmitter off in flight does not stop the motors: the drone descends by itself.
 - Keep the throttle near hover if the drone drifts; do not cut it while tilted in the air.
 - Altitude hold is barometer-only: it holds relative barometric altitude, can drift with air pressure, temperature or airflow, and aborts if samples go stale. Test it at a safe height with a clear area below.
 - Change parameters only while disarmed unless you know the in-flight limits (see the PID Tuner README).
