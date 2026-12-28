@@ -4,6 +4,15 @@
  * A scripted pilot flies with real iBUS frames on UART1, so rc_service() and
  * the iBUS driver run as on the board: arm by switch, climb to 5 m, hover.
  * At RC_LOSS_S the frames stop (or become receiver failsafe frames).
+ *
+ * takeoff:HOVER:SECONDS[:gentle|:sit][:blind][:curve]
+ *   A drone that hovers at throttle HOVER loses the link SECONDS after it
+ *   leaves the ground.  Default: the pilot pulls up fast (1.5 x hover).
+ *   gentle  1.1 x hover instead
+ *   sit     first 10 s on the ground at 30% (or 0.9 x hover if that is less)
+ *   blind   the barometer stops together with the link
+ *   curve   thrust grows with throttle squared, as many real motors do
+ * All of them: sh sim/sitl/run/run_takeoff.sh
  */
 #include <math.h>
 #include <stdio.h>
@@ -31,6 +40,8 @@ typedef struct {
     bool   climb;           /* 50% throttle in the last second              */
     bool   alt_hold;        /* altitude hold engaged before the loss        */
     double imu_fault_s;     /* the IMU dies this long after the loss        */
+    double takeoff_s;       /* loss this long after leaving the ground      */
+    bool   gentle, sit;     /* how the pilot takes off, see the top         */
 } rc_case_t;
 
 static const rc_case_t RC[] = {
@@ -57,6 +68,8 @@ typedef struct {
     double alt_at_loss, max_alt, end_alt;
     double t_ground, impact, t_disarm, disarm_alt;  /* times: s after loss, -1 = never */
     double max_down, max_tilt, max_step, back_roll;
+    double up_detected;     /* climb speed when the loss is noticed (+0.5 s) */
+    double last_up;         /* last moment it still went up                  */
 } result_t;
 
 /* ---------------- transmitter ---------------- */
@@ -112,6 +125,17 @@ static void pilot(const rc_case_t *c, double t, double back,
     if (c->on_ground || t < 1.5)
         return;
 
+    if (c->takeoff_s > 0) {
+        double h = sim_hover_throttle();
+        if (c->sit && t < 11.5) {
+            *thr = fmin(0.30, 0.9 * h);
+            return;
+        }
+        *thr = h + h / 0.327 * (0.06 * (5.0 - alt) - 0.08 * up);
+        *thr = fmax(0.8 * h, fmin((c->gentle ? 1.1 : 1.5) * h, *thr));
+        return;
+    }
+
     *thr = sim_plant_hover_throttle() + 0.06 * (5.0 - alt) - 0.08 * up;
     *thr = fmax(0.26, fmin(0.45, *thr));
     if (t > RC_LOSS_S - 1.0 && t < back && c->climb)
@@ -153,7 +177,8 @@ static void fly(const rc_case_t *c, result_t *r)
 {
     const double back  = c->back_s > 0 ? RC_LOSS_S + c->back_s : NEVER;
     const double again = c->lost_again_s > 0 ? RC_LOSS_S + c->lost_again_s : NEVER;
-    const double end   = (back < NEVER && again == NEVER) ? back + 14.0 : RC_LOSS_S + 65.0;
+    double loss = c->takeoff_s > 0 ? NEVER : RC_LOSS_S;    /* set at takeoff */
+    double end  = (back < NEVER && again == NEVER) ? back + 14.0 : RC_LOSS_S + 65.0;
     const double level_by = c->tilt_deg > 0 ? 1.5 : 0.0;  /* 0.5 s of it: link timeout */
     double stick = 0, prev_mean = 0, prev_down = 0;
 
@@ -163,15 +188,20 @@ static void fly(const rc_case_t *c, result_t *r)
 
     for (int step = 0; sim_time_s() < end; step++) {
         double t = sim_time_s() + 0.001;
-        bool lost = (t >= RC_LOSS_S && t < back) || t >= again;
         sim_truth_t tr;
         double want, roll;
 
-        /* the pilot moves the stick at a limited speed */
         sim_plant_truth(&tr);
+        if (loss == NEVER && t > 1.5 && !tr.on_ground) {
+            loss = t + c->takeoff_s;
+            end = loss + 65.0;
+        }
+        bool lost = (t >= loss && t < back) || t >= again;
+
+        /* the pilot moves the stick at a limited speed */
         pilot(c, t, back, &tr, &want, &roll);
-        if (lost && t < back && t > RC_LOSS_S + 1.0) want = 0.0;
-        double slew = c->climb ? 0.002 : 0.0005;
+        if (lost && t < back && t > loss + 1.0) want = 0.0;
+        double slew = c->climb || (c->takeoff_s > 0 && !c->gentle) ? 0.002 : 0.0005;
         stick += fmax(-slew, fmin(slew, want - stick));
 
         if (step % 7 == 0) {
@@ -181,14 +211,14 @@ static void fly(const rc_case_t *c, result_t *r)
         }
 
         /* faults */
-        if (t >= RC_LOSS_S) {
+        if (t >= loss) {
             baro_freeze = c->baro == BARO_FREEZE;
             baro_stuck  = c->baro == BARO_STUCK;
         }
-        bool imu_dead = c->imu_fault_s > 0 && t >= RC_LOSS_S + c->imu_fault_s;
+        bool imu_dead = c->imu_fault_s > 0 && t >= loss + c->imu_fault_s;
         sim_plant_set_imu_dropout(imu_dead);
 
-        if (t < RC_LOSS_S) {
+        if (t < loss) {
             r->armed_at_loss = orchestrator_is_armed();
             r->alt_at_loss = -tr.pos_ned_m[2];
         }
@@ -199,11 +229,13 @@ static void fly(const rc_case_t *c, result_t *r)
         /* measure */
         sim_plant_truth(&tr);
         double alt = -tr.pos_ned_m[2], down = tr.vel_ned_m[2], mean = motor_mean();
-        double since = t - RC_LOSS_S;
+        double since = t - loss;
         double tilt = fmax(fabs(tr.euler_deg[0]), fabs(tr.euler_deg[1]));
 
         r->end_alt = alt;
         if (since >= 0) {
+            if (since < 0.5)  r->up_detected = -down;
+            if (down < -0.1)  r->last_up = since;
             if (r->t_ground < 0 && tr.on_ground) { r->t_ground = since; r->impact = prev_down; }
             if (r->t_ground < 0) {
                 r->max_down = fmax(r->max_down, down);
@@ -245,6 +277,22 @@ static void check_landing(const rc_case_t *c, const result_t *r)
         check(r->max_down < 1.0, "fastest descent, m/s", r->max_down, "< 1");
 }
 
+/* It must never climb or stay up.  It may only coast: slowing down at 0.15 g
+ * from the speed it had when the loss was noticed, plus 1 s to react; then at
+ * least 0.25 m/s down on average, plus 3 s for the slow start and the landing. */
+static void check_comes_down(const result_t *r)
+{
+    char limit[32];
+    double coast = 0.5 + 1.0 + fmax(r->up_detected, 0.0) / (0.15 * 9.81);
+
+    snprintf(limit, sizeof(limit), "< %.1f", coast);
+    check(r->last_up < coast, "last moment it still went up, s", r->last_up, limit);
+    double down_by = coast + r->max_alt / 0.25 + 3.0;
+    snprintf(limit, sizeof(limit), "0 .. %.1f", down_by);
+    check(r->t_ground > 0 && r->t_ground < down_by, "on the ground in time, s",
+          r->t_ground, limit);
+}
+
 static void check_case(const rc_case_t *c, const result_t *r)
 {
     fprintf(stderr, "[CHECK] %s: lost at %.2f m, highest %.2f m, ground +%.1f s at %.2f m/s, "
@@ -255,6 +303,12 @@ static void check_case(const rc_case_t *c, const result_t *r)
 
     if (c->on_ground) {
         check(r->t_disarm >= 0 && r->t_disarm < 0.6, "disarmed after, s", r->t_disarm, "0 .. 0.6");
+        return;
+    }
+    if (c->takeoff_s > 0) {
+        check(r->alt_at_loss > 0.002, "height at the loss, m", r->alt_at_loss, "> 0.002");
+        check_landing(c, r);
+        check_comes_down(r);
         return;
     }
     check(r->alt_at_loss > 4.0, "height at the loss, m", r->alt_at_loss, "> 4");
@@ -283,8 +337,31 @@ static void check_case(const rc_case_t *c, const result_t *r)
     }
 }
 
+static bool run_takeoff(const char *name, int *exit_code)
+{
+    rc_case_t c = { .name = name };
+    int used = 0;
+    if (sscanf(name, "takeoff:%lf:%lf%n", &sim_hover, &c.takeoff_s, &used) != 2)
+        return false;
+
+    const char *options = name + used;
+    c.gentle  = strstr(options, ":gentle") != NULL;
+    c.sit     = strstr(options, ":sit") != NULL;
+    c.baro    = strstr(options, ":blind") ? BARO_FREEZE : BARO_OK;
+    sim_curve = strstr(options, ":curve") != NULL;
+
+    result_t r;
+    fly(&c, &r);
+    check_case(&c, &r);
+    *exit_code = check_result();
+    return true;
+}
+
 bool sitl_rc_run(const char *name, int *exit_code)
 {
+    if (run_takeoff(name, exit_code))
+        return true;
+
     for (unsigned i = 0; i < sizeof(RC) / sizeof(RC[0]); i++) {
         if (strcmp(name, RC[i].name) != 0)
             continue;

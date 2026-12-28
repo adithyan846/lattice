@@ -185,9 +185,21 @@ void sim_ms(void)
     sim_now_us += 1000;
     sitl_set_time_us(sim_now_us);
     sitl_get_motors(motors);
+    for (int i = 0; sim_curve && i < 4; i++) {
+        double u = (motors[i] - 1000) / 1000.0;
+        motors[i] = (uint16_t)lround(1000.0 + 1000.0 * u * u);
+    }
     sim_plant_set_motors(motors);
     sim_plant_step(0.001);
     if ((n++ & 1U) == 1U) orchestrator_tick(sim_now_us);
+}
+
+double sim_hover;
+bool sim_curve;
+
+double sim_hover_throttle(void)
+{
+    return sim_hover > 0 ? sim_hover : sim_plant_hover_throttle();
 }
 
 void sim_start(double alt_m)
@@ -195,6 +207,9 @@ void sim_start(double alt_m)
     sim_plant_config_t cfg;
     sim_plant_default_config(&cfg);
     cfg.initial_alt_m = alt_m;
+    if (sim_hover > 0)      /* stronger or weaker motors, same weight */
+        cfg.max_thrust_n = cfg.mass_kg * cfg.gravity_mps2 /
+                           (4.0 * sim_hover * (sim_curve ? sim_hover : 1.0));
     const char *seed = getenv("SITL_SEED");     /* another sensor-noise pattern */
     if (seed) cfg.seed = (uint32_t)strtoul(seed, NULL, 0) * 2654435761U;
     sim_plant_init(&cfg);
