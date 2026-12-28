@@ -288,6 +288,7 @@ typedef struct
     /* Descent after a lost radio link.  The state stays ARMED meanwhile. */
     fs_descent_t fs;
     uint32_t last_fs_us;
+    uint32_t last_fs_baro_us;
 
     /* Tunable settings (defaults from the #defines, changed by the tuner) */
     pid_params_t rate_params[ORCH_AXIS_COUNT];
@@ -1430,7 +1431,7 @@ static void fs_service(uint32_t now)
 {
     uint32_t dt_us = now - g_orch.last_fs_us;
     g_orch.last_fs_us = now;
-    if (g_orch.state != ORCH_STATE_ARMED)
+    if (g_orch.state != ORCH_STATE_ARMED && g_orch.state != ORCH_STATE_DISARMED)
         return;
     if (dt_us > ORCH_DT_MAX_US)
         dt_us = ORCH_DT_MAX_US;
@@ -1440,12 +1441,16 @@ static void fs_service(uint32_t now)
         .now_ms = (uint32_t)hal_time_ms(),
         .dt_s = us_to_fix16(dt_us),
         .baro_fresh = alt_hold_baro_fresh(now),
+        .baro_new = g_orch.last_alt_sample_us != g_orch.last_fs_baro_us,
         .vs_cm_s = alt_hold_vertical_speed_cm_s(&g_orch.alt_hold),
         .vel_p = g_orch.alt_hold_cfg.vel_p,
         .vel_i = g_orch.alt_hold_cfg.vel_i,
         .roll_deg = level_roll(),
         .pitch_deg = level_pitch(),
+        .throttle = g_orch.state == ORCH_STATE_ARMED ? throttle_in_use() : 0,
+        .altitude_cm = alt_hold_altitude_cm(&g_orch.alt_hold),
     };
+    g_orch.last_fs_baro_us = g_orch.last_alt_sample_us;
     for (uint32_t axis = 0; axis < 3; axis++)
     {
         in.accel_g[axis] = g_orch.attitude.acc_lpf[axis].state;
@@ -1454,8 +1459,7 @@ static void fs_service(uint32_t now)
 
     if (!fs_descent_active(&g_orch.fs))
     {
-        if (g_orch.airborne)
-            fs_descent_learn(&g_orch.fs, throttle_in_use(), in.accel_g, in.dt_s);
+        fs_descent_learn(&g_orch.fs, &in);
         return;
     }
 
@@ -1766,7 +1770,10 @@ static void rc_service(uint32_t now)
     }
     else if (g_orch.rc_link)
     {
-        if (g_orch.state == ORCH_STATE_ARMED && g_orch.airborne)
+        /* airborne only means "throttle was above 25%".  A light drone can fly
+         * on less, so also ask the sensors. */
+        if (g_orch.state == ORCH_STATE_ARMED &&
+            (g_orch.airborne || fs_descent_flying(&g_orch.fs)))
         {
             /* Flying: level and descend instead of dropping.  A second loss
              * during a descent continues it with its own time limit. */

@@ -48,6 +48,7 @@ typedef struct
     uint32_t now_ms;
     fix16_t  dt_s;
     bool     baro_fresh;
+    bool     baro_new;          /* a sample arrived since the last call   */
     fix16_t  vs_cm_s;           /* estimated climb rate, up = positive    */
     fix16_t  vel_p;             /* throttle per (cm/s): ALT_VEL_P         */
     fix16_t  vel_i;             /* throttle per (cm/s)*s: ALT_VEL_I       */
@@ -55,19 +56,30 @@ typedef struct
     fix16_t  gyro_dps[3];
     fix16_t  roll_deg;
     fix16_t  pitch_deg;
+    fix16_t  throttle;          /* what the motors get now                */
+    int32_t  altitude_cm;       /* barometer estimate                     */
 } fs_descent_input_t;
 
 /* Throttles ending in _q32 are Q32.32: the slow ramp moves less than one
  * Q16.16 count per 2 ms tick. */
 typedef struct
 {
-    int64_t  hover_q32;         /* average throttle while flying at ~1 g  */
-    bool     hover_valid;
+    int64_t  hover_q32;         /* throttle that just carries the weight  */
+    bool     flying;            /* it has really left the ground          */
+    bool     lift_timing;
+    uint32_t lift_ms;
+    int32_t  ground_cm;         /* altitude when the throttle was low     */
+    fix16_t  learn_s;           /* flying time learned from, up to 3 s    */
+    fix16_t  up_cm_s;           /* climb rate, also from the accelerometer */
+    fix16_t  acc_err;           /* accelerometer error found so, cm/s^2   */
+    fix16_t  still_s;           /* time on the ground it was averaged over */
 
     fs_descent_mode_t mode;
     uint32_t start_ms;
     int64_t  out_q32;           /* commanded throttle                     */
     int64_t  blind_q32;         /* BLIND: where the ramp is               */
+    bool     braking;           /* BLIND: stopping a climb first          */
+    uint32_t brake_ms;
     int64_t  i_q32;             /* BARO: integral part                    */
     fix16_t  vs_lpf;
     fix16_t  vs_target;         /* BARO: eases in to -50 cm/s             */
@@ -83,10 +95,13 @@ typedef struct
 
 void fs_descent_init(fs_descent_t *fd);
 
-/* Call every tick while flying normally: learns the hover throttle. */
-void fs_descent_learn(fs_descent_t *fd, fix16_t throttle,
-                      const fix16_t accel_g[3], fix16_t dt_s);
+/* Call every tick while disarmed (throttle 0) or flying normally.  Notices when the drone has
+ * left the ground and from then on measures its hover throttle: in the air the
+ * accelerometer reads thrust / weight, so hover = throttle / reading, for any
+ * drone.  On the ground it reads 1 g whatever the throttle: nothing to learn. */
+void fs_descent_learn(fs_descent_t *fd, const fs_descent_input_t *in);
 void fs_descent_forget(fs_descent_t *fd);       /* on arming */
+bool fs_descent_flying(const fs_descent_t *fd);
 
 /* Start from the throttle in use right now, so there is no step. */
 void fs_descent_start(fs_descent_t *fd, uint32_t now_ms, fix16_t throttle,

@@ -13,33 +13,87 @@
 static fs_descent_t fd;
 static fs_descent_input_t in;
 
-/* Hovering at 0.40, descending as asked, then the link is lost. */
+/* One tick of input: thrust/weight reading, climb rate, a barometer sample
+ * every 44 ms. */
+static void feel(fix16_t lift, fix16_t vs)
+{
+    in.now_ms += 2;
+    in.accel_g[2] = -lift;
+    in.vs_cm_s = vs;
+    in.baro_new = in.baro_fresh && in.now_ms % 44U == 0;
+}
+
+/* Fly normally for ms: a drone that hovers at `hover`, at this throttle. */
+static fix16_t speed;
+static void fly(fix16_t hover, fix16_t throttle, uint32_t ms)
+{
+    fix16_t lift = fix16_div(throttle, hover);
+    for (uint32_t t = 0; t < ms; t += 2)
+    {
+        speed += fix16_mul(fix16_mul(lift - FIX16_ONE, F16(980.7)), DT);
+        feel(lift, speed);
+        in.throttle = throttle;
+        fs_descent_learn(&fd, &in);
+    }
+}
+
+/* On the ground: 1 g whatever the throttle. */
+static void sit(fix16_t throttle, uint32_t ms)
+{
+    speed = 0;
+    for (uint32_t t = 0; t < ms; t += 2)
+    {
+        feel(FIX16_ONE, 0);
+        in.throttle = throttle;
+        fs_descent_learn(&fd, &in);
+    }
+}
+
+static void prepare(void)
+{
+    fs_descent_init(&fd);
+    in = (fs_descent_input_t){
+        .now_ms = 1000, .dt_s = DT, .baro_fresh = true,
+        .vel_p = F16(0.0009), .vel_i = F16(0.0002),
+    };
+    sit(0, 1000);
+}
+
+/* Took off, hovers at 0.40, descends as asked, then the link is lost. */
 static void start(bool baro, fix16_t throttle)
 {
-    const fix16_t hover_acc[3] = { 0, 0, F16(-1.0) };
-
-    fs_descent_init(&fd);
-    for (int i = 0; i < 10; i++)
-        fs_descent_learn(&fd, HOVER, hover_acc, DT);
-
-    in = (fs_descent_input_t){
-        .now_ms = 1000, .dt_s = DT, .baro_fresh = baro, .vs_cm_s = F16(-50.0),
-        .vel_p = F16(0.0009), .vel_i = F16(0.0002),
-        .accel_g = { 0, 0, F16(-1.0) },
-    };
+    prepare();
+    fly(HOVER, F16(0.44), 300);
+    fly(HOVER, F16(0.36), 300);
+    fly(HOVER, F16(0.36), 510);
+    feel(FIX16_ONE, F16(-50.0));
+    fd.up_cm_s = F16(-50.0);
+    in.baro_fresh = baro;
     fs_descent_start(&fd, in.now_ms, throttle, in.vs_cm_s, baro);
 }
 
-/* Run for ms (2 ms ticks); stops early on a disarm. */
+/* Run for ms (2 ms ticks) with the inputs as they are; stops on a disarm. */
 static fs_descent_result_t run(uint32_t ms)
 {
     fs_descent_result_t r = FS_DESCENT_RUNNING;
     for (uint32_t t = 0; t < ms && r == FS_DESCENT_RUNNING; t += 2)
     {
-        in.now_ms += 2;
+        feel(-in.accel_g[2], in.vs_cm_s);
         r = fs_descent_update(&fd, &in);
     }
     return r;
+}
+
+/* Hold this climb rate whatever the throttle does; the accelerometer still
+ * reads the thrust. */
+static void run_at(fix16_t vs, uint32_t ms)
+{
+    for (uint32_t t = 0; t < ms; t += 2)
+    {
+        feel(fix16_div(fs_descent_throttle(&fd), HOVER), vs);
+        fd.up_cm_s = vs;
+        CHECK_EQ(fs_descent_update(&fd, &in), FS_DESCENT_RUNNING);
+    }
 }
 
 static void test_off_does_nothing(void)
@@ -69,48 +123,89 @@ static void test_no_step_at_start(void)
         }
 }
 
-static void test_hover_ignores_a_climb(void)
+static bool near(int64_t q, fix16_t want, fix16_t tol)
 {
-    const fix16_t climb[3] = { 0, 0, F16(-1.5) };
-    start(true, HOVER);
-    for (int i = 0; i < 1000; i++)
-        fs_descent_learn(&fd, F16(0.60), climb, DT);
-    CHECK_EQ(fd.hover_q32 / 65536, HOVER);
+    return q / 65536 >= want - tol && q / 65536 <= want + tol;
 }
 
-static void test_hover_follows_a_steady_throttle(void)
+/* Any drone, any takeoff: found within 0.3 s of leaving the ground, whatever
+ * the throttle was while it still stood there. */
+static void test_hover_is_measured(void)
 {
-    const fix16_t acc[3] = { 0, 0, F16(-1.0) };
-    start(true, HOVER);
-    for (int i = 0; i < 7500; i++)                      /* 15 s = 5 time constants */
-        fs_descent_learn(&fd, F16(0.50), acc, DT);
-    CHECK(fd.hover_q32 / 65536 > F16(0.495) && fd.hover_q32 / 65536 <= F16(0.50));
+    const fix16_t hover[] = { F16(0.15), F16(0.20), F16(0.33), F16(0.50), F16(0.70) };
+    for (int k = 0; k < 5; k++)
+    {
+        fix16_t h = hover[k];
+        prepare();
+        sit(fix16_mul(h, F16(0.9)), 10000);
+        CHECK(!fs_descent_flying(&fd));
+        CHECK(near(fd.hover_q32, fix16_mul(h, F16(0.9)), F16(0.001)));
+        fly(h, fix16_mul(h, F16(1.4)), 300);
+        CHECK(fs_descent_flying(&fd));
+        CHECK(near(fd.hover_q32, h, F16(0.01)));
+        fly(h, h, 5000);
+        CHECK(near(fd.hover_q32, h, F16(0.01)));
+        sit(0, 10);                                     /* landed, throttle down */
+        CHECK(!fs_descent_flying(&fd));
+    }
+}
+
+/* So gentle that the accelerometer shows nothing: the height does. */
+static void test_gentle_takeoff_is_noticed(void)
+{
+    prepare();
+    fly(HOVER, F16(0.41), 1000);
+    CHECK(!fs_descent_flying(&fd));
+    in.altitude_cm = 110;
+    fly(HOVER, F16(0.40), 200);
+    CHECK(fs_descent_flying(&fd));
+}
+
+static void test_a_knock_is_not_a_takeoff(void)
+{
+    prepare();
+    for (int i = 0; i < 20; i++)
+    {
+        sit(F16(0.20), 100);
+        fly(HOVER, F16(0.60), 80);                      /* 1.5 g for 80 ms */
+        CHECK(!fs_descent_flying(&fd));
+    }
+}
+
+/* An accelerometer that reads 4% wrong is found out on the ground. */
+static void test_accelerometer_error(void)
+{
+    for (int sign = -1; sign <= 1; sign += 2)
+    {
+        prepare();
+        for (int i = 0; i < 1500; i++)
+        {
+            feel(FIX16_ONE + sign * F16(0.04), 0);
+            in.throttle = 0;
+            fs_descent_learn(&fd, &in);
+        }
+        CHECK(near((int64_t)fd.acc_err * 65536, sign * F16(39.2), F16(2.0)));
+    }
 }
 
 static void test_baro_direction(void)
 {
     start(true, HOVER);
-    in.vs_cm_s = 0;                                     /* too slow: less throttle */
-    run(300);
+    run_at(0, 300);                                     /* too slow: less throttle */
     CHECK(fs_descent_throttle(&fd) < HOVER);
     start(true, HOVER);
-    in.vs_cm_s = F16(-150.0);                           /* too fast: more throttle */
-    run(300);
+    run_at(F16(-150.0), 300);                           /* too fast: more throttle */
     CHECK(fs_descent_throttle(&fd) > HOVER);
 }
 
 static void test_baro_range_while_flying(void)
 {
     start(true, HOVER);
-    in.vs_cm_s = F16(2000.0);
-    in.accel_g[2] = F16(-0.7);                          /* slowing down: flying */
-    run(5000);
+    run_at(F16(2000.0), 5000);
     CHECK(fs_descent_throttle(&fd) >= F16(0.279) && fs_descent_throttle(&fd) < F16(0.285));
-    in.vs_cm_s = 0;                                     /* no longer climbing: gentler */
-    run(5000);
+    run_at(F16(40.0), 5000);                            /* no longer climbing fast: gentler */
     CHECK(fs_descent_throttle(&fd) >= F16(0.351) && fs_descent_throttle(&fd) < F16(0.357));
-    in.vs_cm_s = F16(-2000.0);
-    run(5000);
+    run_at(F16(-2000.0), 5000);
     CHECK(fs_descent_throttle(&fd) <= F16(0.501));
 }
 
@@ -119,11 +214,9 @@ static void test_extreme_gains(void)
     start(true, HOVER);
     in.vel_p = F16(0.1);                                /* params.c allows 0..0.1 */
     in.vel_i = F16(0.1);
-    in.accel_g[2] = F16(-0.7);
     for (int i = 0; i < 20; i++)
     {
-        in.vs_cm_s = (i & 1) ? F16(2000.0) : F16(-2000.0);
-        run(500);
+        run_at((i & 1) ? F16(2000.0) : F16(-2000.0), 500);
         CHECK(fs_descent_throttle(&fd) >= F16(0.279));
         CHECK(fs_descent_throttle(&fd) <= F16(0.501));
     }
@@ -133,8 +226,8 @@ static void test_extreme_gains(void)
 static void test_blind_ramp_rate(void)
 {
     start(false, HOVER);
-    run(10000);                                         /* 10 s at 0.01 per s */
-    CHECK(fs_descent_throttle(&fd) > F16(0.297) && fs_descent_throttle(&fd) < F16(0.303));
+    run(10000);                     /* from 0.97 x hover, 10 s at 0.01 per s */
+    CHECK(fs_descent_throttle(&fd) > F16(0.285) && fs_descent_throttle(&fd) < F16(0.291));
 }
 
 static void test_blind_does_not_keep_climbing(void)
@@ -212,7 +305,7 @@ static void test_touchdown_needs_every_condition(void)
     CHECK_EQ(run(15000), FS_DESCENT_RUNNING);
 
     start(false, HOVER);                                /* a gap restarts the 1 s */
-    run(16000);
+    run(14700);
     for (int i = 0; i < 10; i++)
     {
         in.accel_g[2] = F16(-1.0);
@@ -274,8 +367,10 @@ int main(void)
 {
     RUN(test_off_does_nothing);
     RUN(test_no_step_at_start);
-    RUN(test_hover_ignores_a_climb);
-    RUN(test_hover_follows_a_steady_throttle);
+    RUN(test_hover_is_measured);
+    RUN(test_gentle_takeoff_is_noticed);
+    RUN(test_a_knock_is_not_a_takeoff);
+    RUN(test_accelerometer_error);
     RUN(test_baro_direction);
     RUN(test_baro_range_while_flying);
     RUN(test_extreme_gains);
