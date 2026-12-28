@@ -36,7 +36,11 @@ TESTS := test_events test_params test_param_store test_tune_link test_tune_link_
 .PHONY: all run clean
 all: run
 
-$(OUT)/%: %.c $(wildcard fakes/*) test.h tune_link_helpers.h
+# Rebuilt when any firmware file changes: a stale test would pass for nothing.
+FIRMWARE := $(wildcard $(ROOT)/app/src/*.[ch] $(ROOT)/control/*.[ch] \
+                       $(ROOT)/devices/*/*.[ch] $(ROOT)/hal/include/*.h)
+
+$(OUT)/%: %.c $(wildcard fakes/*) test.h tune_link_helpers.h Makefile $(FIRMWARE)
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INC) -o $@ $< $(SRC_$*) -lm
 
