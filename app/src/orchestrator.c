@@ -97,7 +97,13 @@
  * They are NOT flight-proven: first hover low/tethered, then tune.
  * ========================================================================== */
 
-#define ORCH_ATT_ALPHA              F16(0.98)
+/* Gyro weight of the attitude filter, applied every 2 ms control update.
+ * Memory = 2 ms / (1 - alpha) = 4 s.  In flight the accelerometer feels thrust,
+ * not gravity, so it reads "level" even while the drone is tilted: it may only
+ * correct slow gyro drift.  Was 0.98 (0.1 s memory): the estimate forgot a real
+ * tilt almost at once and the angle loop kept leaning (SITL, 10 deg held for
+ * 3 s: 48 deg true roll, now 14).  NOT yet flown with this value. */
+#define ORCH_ATT_ALPHA              F16(0.9995)
 #define ORCH_ACC_CUTOFF_HZ          F16(20.0)
 
 #define ORCH_ANGLE_KP               F16(3.0)
