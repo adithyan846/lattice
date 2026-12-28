@@ -18,7 +18,7 @@ typedef struct
 } gains_t;
 
 static const gains_t gains_accel    = { F16(0.10), F16(0.02), F16(0.30), F16(0.05) };
-static const gains_t gains_gps_only = { F16(0.30), F16(0.05), F16(0.60), 0 };
+static const gains_t gains_gps_only = { F16(0.30), F16(0.05), F16(0.80), 0 };
 
 #define HIST_PERIOD_MS      20U
 #define MAX_GPS_DELAY_MS    400U

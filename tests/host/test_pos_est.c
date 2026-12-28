@@ -8,6 +8,7 @@
  ***********************************************************************************/
 #include "test.h"
 #include "pos_est.h"
+#include "attitude.h"
 
 #include <math.h>
 
@@ -66,14 +67,14 @@ static void specific_force(double f[3])
 }
 
 /* standard normal random number, repeatable */
+static uint32_t rand_state = 12345;
 static double randn(void)
 {
-    static uint32_t s = 12345;
     double sum = 0;
     for (int i = 0; i < 12; i++)
     {
-        s = s * 1664525U + 1013904223U;
-        sum += (s >> 8) / 16777216.0;
+        rand_state = rand_state * 1664525U + 1013904223U;
+        sum += (rand_state >> 8) / 16777216.0;
     }
     return sum - 6.0;
 }
@@ -525,6 +526,167 @@ static void test_random_garbage(void)
     CHECK(used > 1000);
 }
 
+/* --- accuracy with noise ------------------------------------------------- */
+typedef enum { HOVER, LINE, CIRCLE } path_t;
+typedef enum { ATT_TRUE, ATT_FILTER, ATT_NONE } att_src_t;
+
+typedef struct { double pos_rms, pos_max, vel_rms, vel_max, down_rms, gps_pos, gps_vel; } score_t;
+
+/* 120 s flight, scored after the first 30 s (bias settling).
+ * GPS: 0.3 m white + 0.8 m slow wander (30 s), 0.1 m/s velocity noise, 5 Hz,
+ * 120 ms late.  Accelerometer: 0.5 m/s^2 noise per sample, bias
+ * (0.10, -0.08, 0.10) m/s^2.  Assumed values, not measured on this drone. */
+static score_t fly(path_t path, att_src_t src, double heading_err, uint32_t seed)
+{
+    score_t r; double raw[4] = { 0, 0, 0, 0 };
+    double wander[3] = { 0, 0, 0 }, gp = 0, gv = 0;
+    uint32_t n = 0;
+    attitude_t att;
+    double roll_old = 0, pitch_old = 0;
+
+    memset(&r, 0, sizeof(r));
+    rand_state = seed;                  /* same noise for every case */
+    sim_start(5000);
+    S.accel_noise = 0.5;
+    S.accel_bias[0] = 0.10; S.accel_bias[1] = -0.08; S.accel_bias[2] = 0.10;
+    attitude_init(&att, F16(0.98), F16(20.0), F16(0.002));  /* as orchestrator.c */
+
+    for (uint32_t k = 0; k < 60000; k++)
+    {
+        /* demanded motion */
+        S.a[0] = S.a[1] = 0;
+        if (path == LINE)                       /* +-1.5 m/s^2, 3 s each way */
+            S.a[0] = ((int)floor((S.t + 1.5) / 3.0) & 1) ? -1.5 : 1.5;
+        if (path == CIRCLE)                     /* 3 m/s, 6 m radius, yawing */
+        {
+            double w = 0.5;
+            if (k == 0) S.v[1] = 3.0;
+            S.a[0] = -1.5 * cos(w * S.t);
+            S.a[1] = -1.5 * sin(w * S.t);
+            S.yaw = fmod(20.0 * S.t, 360.0);
+        }
+        /* a multicopter accelerates by tilting: thrust stays on body -z */
+        double cy = cos(S.yaw * RAD), sy = sin(S.yaw * RAD);
+        double af = S.a[0] * cy + S.a[1] * sy, ar = -S.a[0] * sy + S.a[1] * cy;
+        S.pitch = atan2(-af, G) / RAD;
+        S.roll  = atan2(ar, sqrt(G * G + af * af)) / RAD;
+
+        /* sim_tick() with the attitude and heading the module would really get */
+        double true_r = S.roll, true_p = S.pitch, true_y = S.yaw;
+        pos_est_t before = S.est;
+        sim_tick();
+        S.est = before;
+        if (src == ATT_FILTER)
+        {
+            double gx = (true_r - roll_old) / 0.002, gy = (true_p - pitch_old) / 0.002;
+            if (k == 0) gx = gy = 0;
+            /* body rates from Euler rates, with the yaw rate */
+            double yr = path == CIRCLE ? 20.0 : 0.0;
+            double wx = gx - yr * sin(true_p * RAD);
+            double wy = gy * cos(true_r * RAD) + yr * cos(true_p * RAD) * sin(true_r * RAD);
+            attitude_update(&att, (fix16_t)lround(wx * 65536), (fix16_t)lround(wy * 65536),
+                            (fix16_t)(S.in.accel_mg[0] * 65536LL / 1000),
+                            (fix16_t)(S.in.accel_mg[1] * 65536LL / 1000),
+                            (fix16_t)(S.in.accel_mg[2] * 65536LL / 1000), F16(0.002));
+            S.in.roll_deg = att.roll; S.in.pitch_deg = att.pitch;
+        }
+        roll_old = true_r; pitch_old = true_p;
+        S.in.att_valid = src != ATT_NONE;
+        S.in.heading_deg = (fix16_t)lround((true_y + heading_err) * 65536);
+        pos_est_predict(&S.est, &S.in, 2000, now_ms());
+
+        if (gps_due())
+        {
+            gps_data_t g = sim_gps();
+            double e[3], ev[3];
+            for (int i = 0; i < 3; i++)
+            {
+                wander[i] += -wander[i] * 0.2 / 30.0 + 0.8 * sqrt(2 * 0.2 / 30.0) * randn();
+                e[i] = wander[i] + 0.3 * randn();
+                ev[i] = 0.1 * randn();
+            }
+            g.lat_e7 += (int32_t)lround(e[0] / 0.0111132);
+            g.lon_e7 += (int32_t)lround(e[1] / 0.0078847);
+            g.alt_msl_mm -= (int32_t)lround(e[2] * 1000);
+            g.vel_n_mms += (int32_t)lround(ev[0] * 1000);
+            g.vel_e_mms += (int32_t)lround(ev[1] * 1000);
+            g.vel_d_mms += (int32_t)lround(ev[2] * 1000);
+            CHECK(feed(&g) != POS_EST_GPS_BAD_FIX);
+            raw[0] = (g.lat_e7 - 450000000) * 0.0111132;
+            raw[1] = (g.lon_e7 - 70000000) * 0.0078847;
+            raw[2] = g.vel_n_mms / 1000.0;
+            raw[3] = g.vel_e_mms / 1000.0;
+        }
+        if (k > 15000)
+        {
+            /* home is the first noisy fix: score in the true frame */
+            pos_est_output_t o = out_now();
+            CHECK(o.horiz_valid);
+            double hn = (S.est.home_lat_e7 - 450000000) * 0.0111132;
+            double he = (S.est.home_lon_e7 - 70000000) * 0.0078847;
+            double p = hypot(fx(o.pos_m[0]) + hn - S.p[0], fx(o.pos_m[1]) + he - S.p[1]);
+            double v = err_vel(0, 1);
+            /* GPS alone: the last fix, held until the next one */
+            gp += pow(raw[0] - S.p[0], 2) + pow(raw[1] - S.p[1], 2);
+            gv += pow(raw[2] - S.v[0], 2) + pow(raw[3] - S.v[1], 2);
+            r.pos_rms += p * p; r.vel_rms += v * v;
+            r.down_rms += pow(err_vel(2, 2), 2);
+            r.pos_max = fmax(r.pos_max, p); r.vel_max = fmax(r.vel_max, v);
+            n++;
+        }
+    }
+    r.pos_rms = sqrt(r.pos_rms / n); r.vel_rms = sqrt(r.vel_rms / n);
+    r.down_rms = sqrt(r.down_rms / n);
+    r.gps_pos = sqrt(gp / n); r.gps_vel = sqrt(gv / n);
+    return r;
+}
+
+static score_t report(const char *name, path_t path, att_src_t src, double herr)
+{
+    /* 5 noise seeds: RMS over all of them, worst maximum */
+    enum { SEEDS = 5 };
+    score_t r; memset(&r, 0, sizeof(r));
+    for (uint32_t i = 0; i < SEEDS; i++)
+    {
+        score_t one = fly(path, src, herr, 1000 + 7919 * i);
+        r.pos_rms += one.pos_rms * one.pos_rms / SEEDS;
+        r.vel_rms += one.vel_rms * one.vel_rms / SEEDS;
+        r.down_rms += one.down_rms * one.down_rms / SEEDS;
+        r.gps_pos += one.gps_pos * one.gps_pos / SEEDS;
+        r.gps_vel += one.gps_vel * one.gps_vel / SEEDS;
+        r.pos_max = fmax(r.pos_max, one.pos_max);
+        r.vel_max = fmax(r.vel_max, one.vel_max);
+    }
+    r.pos_rms = sqrt(r.pos_rms); r.vel_rms = sqrt(r.vel_rms);
+    r.down_rms = sqrt(r.down_rms);
+    r.gps_pos = sqrt(r.gps_pos); r.gps_vel = sqrt(r.gps_vel);
+    printf("       %-34s %5.2f %5.2f  %5.2f %5.2f  %5.2f   %5.2f %5.2f\n", name,
+           r.pos_rms, r.pos_max, r.vel_rms, r.vel_max, r.down_rms, r.gps_pos, r.gps_vel);
+    return r;
+}
+
+static void test_accuracy_with_noise(void)
+{
+    printf("       %-34s %11s  %11s  %5s   %11s\n", "", "pos m", "vel m/s", "vel D", "raw GPS rms");
+    printf("       %-34s %5s %5s  %5s %5s  %5s   %5s %5s\n", "", "rms", "max", "rms", "max", "rms", "pos", "vel");
+    score_t h  = report("hover",                       HOVER,  ATT_TRUE, 0);
+    score_t l  = report("line 1.5 m/s2",               LINE,   ATT_TRUE, 0);
+    score_t c  = report("circle, yawing",              CIRCLE, ATT_TRUE, 0);
+    score_t l10 = report("line, heading 10 deg wrong", LINE,   ATT_TRUE, 10);
+    score_t l30 = report("line, heading 30 deg wrong", LINE,   ATT_TRUE, 30);
+    score_t lf = report("line, attitude.c (alpha 0.98)", LINE, ATT_FILTER, 0);
+    score_t cf = report("circle, attitude.c",          CIRCLE, ATT_FILTER, 0);
+    score_t lg = report("line, no attitude (GPS only)", LINE,  ATT_NONE, 0);
+    score_t cg = report("circle, no attitude (GPS only)", CIRCLE, ATT_NONE, 0);
+    /* Position cannot beat the slow GPS wander, only avoid adding to it. */
+    CHECK(h.pos_rms < h.gps_pos && l.pos_rms < l.gps_pos && c.pos_rms < c.gps_pos);
+    CHECK(h.vel_rms < 0.10 && l.vel_rms < 0.10 && c.vel_rms < 0.10);
+    CHECK(h.vel_rms < h.gps_vel && l.vel_rms < l.gps_vel && c.vel_rms < c.gps_vel);
+    CHECK(l10.vel_rms < 0.25 && l10.vel_rms < l30.vel_rms);
+    CHECK(lg.vel_rms < 0.50 && cg.vel_rms < 0.50);
+    (void)lf; (void)cf;     /* reported only: today's attitude.c is the cause */
+}
+
 int main(void)
 {
     RUN(test_level_and_still_stays_put);
@@ -546,5 +708,6 @@ int main(void)
     RUN(test_no_heading_means_gps_only);
     RUN(test_loop_stall);
     RUN(test_random_garbage);
+    RUN(test_accuracy_with_noise);
     TEST_MAIN_END();
 }
