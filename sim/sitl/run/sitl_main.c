@@ -9,7 +9,8 @@
  *
  * Every 1 ms of simulated time:
  *   1. physics steps 1 ms, using the last motor pulses
- *   2. the orchestrator runs one tick (reads fake sensors, runs PID, mixer)
+ *   2. every 2nd step (500 Hz, as on the board) the orchestrator runs one tick
+ *      (reads fake sensors, runs PID, mixer)
  *   3. the motor pulses it wrote to the "ESCs" go back into the physics
  *
  * Scripts:
@@ -19,6 +20,10 @@
  *              small climb with the throttle stick at 8 s, disengage at 12 s.
  *   barofault  same take-off and hold, then freeze the barometer at 10 s to
  *              check that the stale-sample timeout aborts the hold.
+ *   rollhold   hold 10 deg of roll for 3 s and compare the true roll with the
+ *              estimate (attitude filter check, sticks through the API).
+ * rollhold prints PASS/FAIL lines on stderr and
+ * exit non-zero on a failure.
  * Output: CSV on stdout (truth vs what the flight code estimated),
  *         flight code console messages on stderr.
  */
@@ -26,6 +31,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include <math.h>
+#include "events.h"
 #include "orchestrator.h"
 #include "sim_plant.h"
 #include "imu.h"
@@ -44,7 +51,8 @@ static uint32_t sim_now_us;
  *  These shims read the plant directly instead.) */
 static bool imu_ready, baro_ready;
 static bool baro_continuous;
-static bool baro_freeze;
+static bool baro_freeze;                 /* no new samples: goes stale        */
+static bool baro_stuck;                  /* new samples, always the same value */
 static uint32_t baro_last_poll_ms;
 /* Default script (kept identical to the original SITL run). */
 int lsm6dso_init(hal_spi_bus_t bus)   { (void)bus; imu_ready = true; return 0; }
@@ -91,7 +99,9 @@ int bmp280_poll(void)
     if ((uint32_t)(now_ms - baro_last_poll_ms) < 45U) return 1;
     baro_last_poll_ms = now_ms;
     barometer_data_t d;
+    static barometer_data_t held;
     if (!sim_plant_read_baro(&d)) return -1;
+    if (baro_stuck) d = held; else held = d;
     d.timestamp_ms = now_ms;
     d.valid = true;
     barometer_publish(&d);
@@ -124,13 +134,117 @@ int board_init(void)                  { return 0; }
 
 void sitl_set_time_us(uint32_t t);
 void sitl_get_motors(uint16_t m[4]);
+void sitl_uart1_push(const uint8_t *d, uint32_t n);
 static void drain_console(void) { }   /* console already goes to stderr */
 
 #define F(x) ((fix16_t)((x) * 65536.0))
+#define ROLLHOLD_MAX_ERR_DEG 5.0      /* 4.2 with alpha 0.9995, 42 with 0.98 */
+
+/* ============================================================================
+ * CHECKS
+ * ========================================================================== */
+static int g_failed;
+
+static void check(bool ok, const char *what, double got, const char *limit)
+{
+    fprintf(stderr, "  %s  %-44s %8.3f  (%s)\n", ok ? "PASS" : "FAIL", what, got, limit);
+    if (!ok) g_failed++;
+}
+
+static void csv_header(void)
+{
+    printf("t_s,state,alt_m,roll_true,roll_est,pitch_true,pitch_est,"
+           "roll_sp,m1,m2,m3,m4,alt_est_cm,alt_target_cm,vs_cm_s,"
+           "alt_hold,alt_thr\n");
+}
+
+static void csv_row(double t, double roll_sp)
+{
+    sim_truth_t tr;
+    orchestrator_status_t st;
+    sim_plant_truth(&tr);
+    orchestrator_get_status(&st);
+    printf("%.3f,%s,%.3f,%.2f,%.2f,%.2f,%.2f,%.1f,%u,%u,%u,%u,"
+           "%d,%d,%.2f,%d,%.3f\n",
+           t, orchestrator_state_name(), -tr.pos_ned_m[2],
+           tr.euler_deg[0], st.roll_deg / 65536.0,
+           tr.euler_deg[1], st.pitch_deg / 65536.0, roll_sp,
+           st.applied_us[0], st.applied_us[1], st.applied_us[2], st.applied_us[3],
+           st.altitude_cm, st.alt_target_cm, st.vertical_speed_cm_s / 65536.0,
+           st.alt_hold ? 1 : 0, st.alt_hold_throttle / 65536.0);
+}
+
+/* One millisecond: physics, then the flight code on every 2nd call (500 Hz). */
+static double sim_ms(void)
+{
+    static uint32_t n;
+    uint16_t motors[4];
+    sim_now_us += 1000;
+    sitl_set_time_us(sim_now_us);
+    sitl_get_motors(motors);
+    sim_plant_set_motors(motors);
+    sim_plant_step(0.001);
+    if ((n++ & 1U) == 1U) orchestrator_tick(sim_now_us);
+    return sim_now_us / 1e6;
+}
+
+static void sim_start(double alt_m)
+{
+    sim_plant_config_t cfg;
+    sim_plant_default_config(&cfg);
+    cfg.initial_alt_m = alt_m;
+    sim_plant_init(&cfg);
+    sitl_set_time_us(0);
+    orchestrator_init();
+    /* The default trim is the real airframe's IMU mounting offset; the
+     * simulated IMU is mounted perfectly. */
+    orchestrator_set_level_trim(0, 0);
+}
+
+/* ============================================================================
+ * ROLL HOLD: does the estimate stay true during a long tilt?
+ * ========================================================================== */
+static int run_rollhold(void)
+{
+    double worst_err = 0, worst_roll = 0;
+    const double hover = sim_plant_hover_throttle();
+    bool armed = false;
+    csv_header();
+    for (int step = 0; step < 8000; step++) {
+        double t = (sim_now_us + 1000) / 1e6;
+        double sp = (t > 3.0 && t <= 6.0) ? 10.0 : 0.0;
+        if (!armed && orchestrator_state() == ORCH_STATE_DISARMED) {
+            orchestrator_set_throttle(0);
+            orchestrator_request_arm(true);
+            armed = true;
+        }
+        if (orchestrator_is_armed()) {
+            orchestrator_set_throttle(F(hover + 0.05));
+            orchestrator_set_attitude_setpoint(F(sp), 0, 0);
+        }
+        sim_ms();
+        sim_truth_t tr;
+        orchestrator_status_t st;
+        sim_plant_truth(&tr);
+        orchestrator_get_status(&st);
+        if (sp > 0) {
+            double err = fabs(tr.euler_deg[0] - st.roll_deg / 65536.0);
+            if (err > worst_err) worst_err = err;
+            if (fabs(tr.euler_deg[0]) > worst_roll) worst_roll = fabs(tr.euler_deg[0]);
+        }
+        if (step % 10 == 0) csv_row(t, sp);
+    }
+    fprintf(stderr, "[CHECK] rollhold: 10 deg for 3 s\n");
+    check(orchestrator_is_armed(), "still armed", orchestrator_is_armed(), "1");
+    check(worst_err < ROLLHOLD_MAX_ERR_DEG, "largest true - estimated roll, deg", worst_err, "< 5");
+    check(worst_roll < 10.0 + ROLLHOLD_MAX_ERR_DEG, "largest true roll, deg", worst_roll, "< 15");
+    return g_failed ? 1 : 0;
+}
 
 int main(int argc, char **argv)
 {
     const char *scenario = (argc > 1) ? argv[1] : "default";
+    if (strcmp(scenario, "rollhold") == 0) { sim_start(1.0); return run_rollhold(); }
     bool alt_scenario = (strcmp(scenario, "althold") == 0 ||
                          strcmp(scenario, "barofault") == 0);
     bool fault_scenario = (strcmp(scenario, "barofault") == 0);
@@ -144,15 +258,14 @@ int main(int argc, char **argv)
     uint32_t t_us = 0;
     sitl_set_time_us(t_us);
     orchestrator_init();
+    orchestrator_set_level_trim(0, 0);  /* see sim_start() */
     drain_console();
 
     const double hover = sim_plant_hover_throttle();
     fprintf(stderr, "[SITL] scenario=%s plant hover throttle = %.3f\n",
             scenario, hover);
 
-    printf("t_s,state,alt_m,roll_true,roll_est,pitch_true,pitch_est,"
-           "roll_sp,m1,m2,m3,m4,alt_est_cm,alt_target_cm,vs_cm_s,"
-           "alt_hold,alt_thr\n");
+    csv_header();
 
     bool armed_once = false;
     bool alt_started = false;
@@ -208,27 +321,12 @@ int main(int argc, char **argv)
             }
         }
 
-        orchestrator_tick(t_us);
+        if (step & 1) orchestrator_tick(t_us);     /* 500 Hz, as on the board */
         drain_console();
 
-        if (step % 10 == 0) {
-            sim_truth_t tr;
-            orchestrator_status_t st;
-            sim_plant_truth(&tr);
-            orchestrator_get_status(&st);
-            printf("%.3f,%s,%.3f,%.2f,%.2f,%.2f,%.2f,%.1f,%u,%u,%u,%u,"
-                   "%d,%d,%.2f,%d,%.3f\n",
-                   t, orchestrator_state_name(), -tr.pos_ned_m[2],
-                   tr.euler_deg[0], st.roll_deg / 65536.0,
-                   tr.euler_deg[1], st.pitch_deg / 65536.0,
-                   (t > 6.0 && t < 7.0 && !alt_scenario && st.armed) ? 10.0 : 0.0,
-                   st.applied_us[0], st.applied_us[1],
-                   st.applied_us[2], st.applied_us[3],
-                   st.altitude_cm, st.alt_target_cm,
-                   st.vertical_speed_cm_s / 65536.0,
-                   st.alt_hold ? 1 : 0,
-                   st.alt_hold_throttle / 65536.0);
-        }
+        if (step % 10 == 0)
+            csv_row(t, (t > 6.0 && t < 7.0 && !alt_scenario &&
+                        orchestrator_is_armed()) ? 10.0 : 0.0);
     }
     drain_console();
     return 0;
