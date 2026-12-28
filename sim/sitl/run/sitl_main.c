@@ -29,6 +29,7 @@
  *         flight code console messages on stderr.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -194,6 +195,8 @@ void sim_start(double alt_m)
     sim_plant_config_t cfg;
     sim_plant_default_config(&cfg);
     cfg.initial_alt_m = alt_m;
+    const char *seed = getenv("SITL_SEED");     /* another sensor-noise pattern */
+    if (seed) cfg.seed = (uint32_t)strtoul(seed, NULL, 0) * 2654435761U;
     sim_plant_init(&cfg);
     sitl_set_time_us(0);
     orchestrator_init();
