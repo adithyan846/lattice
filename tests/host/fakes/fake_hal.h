@@ -29,6 +29,9 @@ void     fake_uart_tx_clear(hal_uart_t u);
 uint32_t fake_uart_baud(hal_uart_t u);            /* last hal_uart_init, 0 = never */
 uint32_t fake_uart_init_count(hal_uart_t u);
 void     fake_uart_set_nb_space(hal_uart_t u, uint32_t space);  /* write_nb limit */
+/* Behave like the real transmit queue: write_nb refuses a frame that does not
+ * fit in `size` bytes, and the queue empties at bytes_per_ms.  size 0 = off. */
+void     fake_uart_set_queue(hal_uart_t u, uint32_t size, uint32_t bytes_per_ms);
 
 /* ---- flash: a 2 MB chip in RAM, erased (0xFF) at reset ---- */
 #define FAKE_FLASH_SIZE 0x200000UL

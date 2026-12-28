@@ -11,7 +11,8 @@ CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function \
 INC     := -I. -Ifakes -I$(ROOT)/app/src -I$(ROOT)/control -I$(ROOT)/hal/include \
            -I$(ROOT)/platform/thejas32/board -I$(ROOT)/devices/ibus -I$(ROOT)/devices/esc \
            -I$(ROOT)/interfaces/gps -I$(ROOT)/interfaces/imu -I$(ROOT)/interfaces/barometer \
-           -I$(ROOT)/interfaces/compass -I$(ROOT)/devices/m10q -I$(ROOT)/devices/bmp280
+           -I$(ROOT)/interfaces/compass -I$(ROOT)/devices/m10q -I$(ROOT)/devices/bmp280 \
+           -isystem $(ROOT)/third_party/mavlink
 
 FAKE_HAL  := fakes/fake_hal.c
 FAKE_ORCH := fakes/fake_orchestrator.c
@@ -24,17 +25,18 @@ SRC_test_param_store := $(ROOT)/app/src/param_store.c $(ROOT)/app/src/params.c \
                         $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
 SRC_test_tune_link   := $(ROOT)/app/src/tune_link.c $(ROOT)/app/src/params.c \
                         $(ROOT)/app/src/param_store.c $(ROOT)/app/src/events.c \
-                        $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
+                        $(ROOT)/app/src/mavlink_out.c $(ROOT)/interfaces/gps/gps.c \
+                        $(ROOT)/devices/m10q/m10q.c $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
+SRC_test_mavlink     := $(SRC_test_tune_link)
 SRC_test_tune_link_not_safe := $(SRC_test_tune_link)
-SRC_test_preflight_uart2 := $(ROOT)/app/src/preflight.c $(ROOT)/interfaces/gps/gps.c \
-                        $(ROOT)/devices/m10q/m10q.c $(ROOT)/devices/ibus/ibus.c \
+SRC_test_preflight_uart2 := $(ROOT)/app/src/preflight.c $(ROOT)/devices/ibus/ibus.c \
                         $(ROOT)/devices/esc/esc.c $(SRC_test_tune_link)
 SRC_test_pid         := $(ROOT)/control/pid.c $(CONTROL)
 SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
-         test_preflight_uart2 \
+         test_preflight_uart2 test_mavlink \
          test_pid test_ibus test_esc
 
 .PHONY: all run clean

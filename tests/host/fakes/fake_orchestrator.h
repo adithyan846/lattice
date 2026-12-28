@@ -18,6 +18,10 @@ typedef struct
     fix16_t      trim_roll, trim_pitch;
     uint32_t     tick_count;
     uint32_t     level_starts;
+    bool         imu_bad;
+    fix16_t      roll_deg, pitch_deg, gyro[3];
+    bool         compass_ok, compass_valid;
+    int32_t      heading_cdeg;
 } fake_orch_t;
 
 extern fake_orch_t g_fake_orch;

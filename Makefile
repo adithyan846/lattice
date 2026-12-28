@@ -120,6 +120,7 @@ LATTICE_SRCS := \
 	app/src/param_store.c \
 	app/src/events.c \
 	app/src/tune_link.c \
+	app/src/mavlink_out.c \
 	$(wildcard core/*.c) \
 	$(wildcard devices/*.c) \
 	$(wildcard interfaces/*.c) \
@@ -170,7 +171,8 @@ LATTICE_INCLUDES := \
 	-I$(ROOT)/hal/include \
 	-I$(ROOT)/utils/include \
 	-I$(ROOT)/platform/thejas32 \
-	-I$(ROOT)/platform/thejas32/board
+	-I$(ROOT)/platform/thejas32/board \
+	-isystem $(ROOT)/third_party/mavlink
 
 # OLD: Unused rwildcard and LATTICE_DIRS approach (commented out)
 # define rwildcard
@@ -521,6 +523,7 @@ info:
 # (tests/host), plus the Python ground-station tests.  No board needed.
 test-host:
 	@$(MAKE) --no-print-directory -C tests/host run
+	@LATTICE_MAVLINK_GEN=$(ROOT)/build/host-tests/test_mavlink python3 -m pytest -q tests/host
 	@cd tools/tuner && python3 -m pytest -q tests
 
 # ESP32 logger firmware: compile check (needs arduino-cli with esp32:esp32

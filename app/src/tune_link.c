@@ -25,6 +25,7 @@
 #include "params.h"
 #include "param_store.h"
 #include "events.h"
+#include "mavlink_out.h"
 #include "orchestrator.h"
 
 #include "hal_timer.h"
@@ -67,12 +68,23 @@
 #define TL_USB_QUEUE_REPLY      160U
 #define TL_USB_QUEUE_STREAM     16U
 
+/* MAVLink comes last on UART2: it is queued only behind at most this many
+ * waiting bytes, so log and tuning data always find room for themselves. */
+#define TL_MAVLINK_QUEUE        16U
+
+/* The parameter list and events are sent again next pass when they do not
+ * fit; samples and heartbeats are lost.  So on UART2 the first two wait above
+ * this level: of the 1024 byte queue, 256 stay free for a sample, a heartbeat,
+ * a reply and one MAVLink packet already waiting. */
+#define TL_RETRY_QUEUE          768U
+
 enum
 {
     TL_HEARTBEAT    = 0x01,
     TL_SAMPLE       = 0x02,
     TL_EVENT        = 0x03,
     TL_TEXT         = 0x04,
+    TL_MAVLINK      = 0x05,
     TL_PARAM        = 0x10,
     TL_ACK          = 0x11,
     TL_FLASH_INFO_R = 0x20,
@@ -91,6 +103,7 @@ enum
     TL_PARAM_ERASE  = 0x8A,
     TL_STORE_GET    = 0x8B,
     TL_EVENTS_GET   = 0x8C,
+    TL_MAVLINK_ON   = 0x8D,
     TL_FLASH_INFO   = 0x90,
     TL_FLASH_READ   = 0x91,
 };
@@ -156,6 +169,10 @@ static struct
     uint32_t last_drop_event_ms;
 
     uint32_t last_hb_ms;
+    uint16_t tick_us_max;           /* as in the last heartbeat (reading it resets it) */
+
+    bool     mavlink_on;            /* the ESP32 asked for MAVLink in the last 3 s */
+    uint32_t mavlink_ms;
 
     uint32_t level_seq;             /* last calibration result reported */
     uint8_t  level_pending;         /* 0 none, 1 ACK, 2 roll trim, 3 pitch trim */
@@ -245,6 +262,12 @@ static uint16_t q16_u16(fix16_t v, int32_t scale)
     return (uint16_t)x;
 }
 
+/* Room for a frame that can wait for the next pass (see TL_RETRY_QUEUE). */
+static bool retry_room(uint8_t p)
+{
+    return p != P_ESP || hal_uart_tx_pending(TL_UART_ESP) <= TL_RETRY_QUEUE;
+}
+
 /* Heartbeats and events: always to the ESP32 logger, to USB while the app is
  * there. */
 static bool port_listening(uint8_t p)
@@ -309,6 +332,7 @@ static void send_heartbeat(uint32_t now_ms)
         orchestrator_get_status(&st);
         orchestrator_take_loop_stats(&tick_max, &late_max);
     }
+    g.tick_us_max = tick_max > 65535U ? 65535U : (uint16_t)tick_max;
 
     uint8_t flags = (uint8_t)((st.armed   ? 0x01U : 0U) |
                               (st.imu_ok  ? 0x02U : 0U) |
@@ -328,7 +352,7 @@ static void send_heartbeat(uint32_t now_ms)
     uint8_t rate_at = g.tx_len;             /* per port: its own sample rate */
     put_u16(0);
     put_u16(g.starting ? 0U : params_count());
-    put_u16(tick_max > 65535U ? 65535U : (uint16_t)tick_max);
+    put_u16(g.tick_us_max);
     put_u16(late_max > 65535U ? 65535U : (uint16_t)late_max);
     put_u16(g.tx_dropped);
     put_u16(g.rx_bad);
@@ -414,6 +438,8 @@ static void send_events(void)
                 pt->ev_sent = next;         /* overwritten: skip it */
                 continue;
             }
+            if (!retry_room(p))
+                break;                      /* same one next pass */
             tx_begin(TL_EVENT);
             put_u32(e.time_ms);
             put_u16(e.seq);
@@ -427,6 +453,39 @@ static void send_events(void)
             pt->ev_sent = next;
         }
     }
+}
+
+/* One MAVLink packet per pass at most, and only when nothing else needs the
+ * ESP32 port.  Nothing is stored for later: when there is no room the message
+ * is not built, and the next one carries newer values. */
+static void send_mavlink(uint32_t now_ms)
+{
+    if (g.mavlink_on && (uint32_t)(now_ms - g.mavlink_ms) > TL_PC_TIMEOUT_MS)
+        g.mavlink_on = false;
+    if (!g.mavlink_on)
+        return;
+
+    const port_t *pt = &g.port[P_ESP];
+    if (pt->list_next >= 0 || pt->ev_sent != events_latest() ||
+        hal_uart_tx_pending(TL_UART_ESP) > TL_MAVLINK_QUEUE)
+        return;
+
+    const mavlink_out_board_t board =
+    {
+        .starting = g.starting,
+        .not_safe = g.not_safe,
+        .fail_mask = g.fail_mask,
+        .tick_us_max = g.tick_us_max,
+    };
+    uint8_t packet[MAVLINK_OUT_MAX];
+    uint32_t n = mavlink_out_next(now_ms, &board, packet);
+    if (n == 0U)
+        return;
+    tx_begin(TL_MAVLINK);
+    for (uint32_t i = 0; i < n; i++)
+        put_u8(packet[i]);
+    tx_finish();
+    (void)tx_write(P_ESP, false);
 }
 
 /* ============================================================================
@@ -504,6 +563,22 @@ static void handle_frame(uint8_t type, const uint8_t *p, uint8_t len)
         if (from < oldest) from = oldest;
         if (from > latest) from = (uint16_t)(latest + 1U);
         g.port[g.reply].ev_sent = (uint16_t)(from - 1U);    /* send_events() replays */
+        return;
+    }
+
+    /* The ESP32 wants MAVLink too.  Read-only, so allowed in every state; no
+     * ACK, because it comes every second. */
+    if (type == TL_MAVLINK_ON)
+    {
+        if (g.reply == P_ESP)
+        {
+            if (!g.mavlink_on)
+                mavlink_out_start();
+            g.mavlink_on = true;
+            /* the pass's own time, not a new clock read: that could lie after
+             * now_ms in send_mavlink() and look like 2^32 ms of silence */
+            g.mavlink_ms = g.port[P_ESP].last_rx_ms;
+        }
         return;
     }
 
@@ -916,7 +991,7 @@ void tune_link_service(void)
             continue;
         if ((uint32_t)pt->list_next >= params_count())
             pt->list_next = -1;
-        else if (send_param_to(p, (uint16_t)pt->list_next, false))
+        else if (retry_room(p) && send_param_to(p, (uint16_t)pt->list_next, false))
             pt->list_next++;
     }
 
@@ -940,4 +1015,5 @@ void tune_link_service(void)
     }
 
     send_samples();
+    send_mavlink(now_ms);                   /* last: only what room is left */
 }

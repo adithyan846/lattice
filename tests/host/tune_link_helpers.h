@@ -20,6 +20,7 @@
 #define T_SAMPLE    0x02
 #define T_EVENT     0x03
 #define T_TEXT      0x04
+#define T_MAVLINK   0x05
 #define T_PARAM     0x10
 #define T_ACK       0x11
 #define T_STORE     0x22
@@ -30,6 +31,7 @@
 #define C_SAVE      0x88
 #define C_STORE_GET 0x8B
 #define C_EVENTS    0x8C
+#define C_MAVLINK   0x8D
 
 #define UART_USB    HAL_UART_0
 #define UART_ESP    HAL_UART_2
