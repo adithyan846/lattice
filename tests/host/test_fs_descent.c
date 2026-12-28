@@ -105,7 +105,10 @@ static void test_baro_range_while_flying(void)
     in.vs_cm_s = F16(2000.0);
     in.accel_g[2] = F16(-0.7);                          /* slowing down: flying */
     run(5000);
-    CHECK(fs_descent_throttle(&fd) >= F16(0.279));
+    CHECK(fs_descent_throttle(&fd) >= F16(0.279) && fs_descent_throttle(&fd) < F16(0.285));
+    in.vs_cm_s = 0;                                     /* no longer climbing: gentler */
+    run(5000);
+    CHECK(fs_descent_throttle(&fd) >= F16(0.351) && fs_descent_throttle(&fd) < F16(0.357));
     in.vs_cm_s = F16(-2000.0);
     run(5000);
     CHECK(fs_descent_throttle(&fd) <= F16(0.501));
@@ -124,7 +127,7 @@ static void test_extreme_gains(void)
         CHECK(fs_descent_throttle(&fd) >= F16(0.279));
         CHECK(fs_descent_throttle(&fd) <= F16(0.501));
     }
-    CHECK(fd.i_q32 <= ((int64_t)F16(0.25) << 16) && fd.i_q32 >= -((int64_t)F16(0.25) << 16));
+    CHECK(fd.i_q32 <= ((int64_t)F16(0.10) << 16) && fd.i_q32 >= -((int64_t)F16(0.10) << 16));
 }
 
 static void test_blind_ramp_rate(void)

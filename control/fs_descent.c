@@ -9,20 +9,25 @@
 
 /* Descent */
 #define DESCENT_VS_CM_S         F16(-50.0)
+#define DESCENT_EASE            F16(25.0)       /* cm/s per s: reach it in 2 s */
 #define SLEW_PER_S              F16(0.5)        /* fastest throttle change     */
 #define BLIND_RAMP_PER_S        F16(0.01)
-#define FLY_MIN                 F16(0.70)       /* x hover, while flying       */
+#define FLY_MIN                 F16(0.88)       /* x hover, while flying: a noisy
+                                                 * barometer cannot make it drop */
+#define FLY_MIN_CLIMBING        F16(0.70)       /* x hover, to stop a climb    */
+#define CLIMBING_VS_CM_S        F16(250.0)      /* the estimate lags: when it says
+                                                 * 250 the climb is nearly over */
 #define FLY_MAX                 F16(1.25)       /* x hover                     */
 #define BLIND_START_MIN         F16(0.90)       /* x hover, BARO -> BLIND      */
 #define FLOOR                   F16(0.50)       /* x hover, while testing      */
 #define FLOOR_ABS               F16(0.08)       /* attitude control stops at 0.05 */
-#define I_LIMIT_Q32             ((int64_t)F16(0.25) << 16)
+#define I_LIMIT_Q32             ((int64_t)F16(0.10) << 16)
 #define VS_RATE                 F16(2.0)        /* 1 / 0.5 s climb-rate filter */
 
 /* Is it on the ground? */
 #define STILL_VS_CM_S           F16(-20.0)      /* above this = not descending */
 #define SINK_VS_CM_S            F16(-30.0)      /* below this = still flying   */
-#define STILL_MS                1000U
+#define STILL_MS                2000U           /* 1 s mistook the start for ground */
 #define TEST_RAMP_PER_S         F16(0.15)
 #define GROUND_THROTTLE         F16(0.60)       /* x hover                     */
 #define GROUND_ACC_MIN_SQ       F16(0.7225)     /* 0.85 g squared              */
@@ -140,6 +145,7 @@ void fs_descent_start(fs_descent_t *fd, uint32_t now_ms, fix16_t throttle,
     fd->blind_q32 = fd->hover_q32;
     fd->i_q32 = 0;
     fd->vs_lpf = vs_cm_s;
+    fd->vs_target = vs_cm_s > 0 ? 0 : vs_cm_s < DESCENT_VS_CM_S ? DESCENT_VS_CM_S : vs_cm_s;
     fd->testing = false;
     fd->still_timing = false;
     fd->ground_timing = false;
@@ -181,15 +187,21 @@ static void update_baro(fs_descent_t *fd, const fs_descent_input_t *in, fix16_t 
         return;
     }
 
-    fix16_t err = fix16_sub(DESCENT_VS_CM_S, in->vs_cm_s);
+    fd->vs_target = fix16_sub(fd->vs_target, fix16_mul(DESCENT_EASE, dt));
+    if (fd->vs_target < DESCENT_VS_CM_S)
+        fd->vs_target = DESCENT_VS_CM_S;
+
+    fix16_t err = fix16_sub(fd->vs_target, in->vs_cm_s);
     int64_t p = q32(fix16_mul(in->vel_p, err));
     int64_t i = fd->i_q32 + (int64_t)fix16_mul(in->vel_i, err) * dt;
     i = clamp64(i, -I_LIMIT_Q32, I_LIMIT_Q32);
 
     int64_t want = fd->hover_q32 + p + i;
-    int64_t lo = of_hover(fd, FLY_MIN), hi = of_hover(fd, FLY_MAX);
-    if ((want > lo || err > 0) && (want < hi || err < 0))
-        fd->i_q32 = i;                      /* no wind-up at a limit */
+    int64_t lo = of_hover(fd, in->vs_cm_s > CLIMBING_VS_CM_S ? FLY_MIN_CLIMBING : FLY_MIN);
+    int64_t hi = of_hover(fd, FLY_MAX);
+    if ((want > lo || err > 0) && (want < hi || err < 0) &&
+        in->vs_cm_s <= CLIMBING_VS_CM_S)
+        fd->i_q32 = i;                      /* no wind-up at a limit or in a climb */
 
     fd->out_q32 = slew(fd->out_q32, clamp64(want, lo, hi), SLEW_PER_S, dt);
 }

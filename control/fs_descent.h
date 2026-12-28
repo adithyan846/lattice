@@ -70,6 +70,7 @@ typedef struct
     int64_t  blind_q32;         /* BLIND: where the ramp is               */
     int64_t  i_q32;             /* BARO: integral part                    */
     fix16_t  vs_lpf;
+    fix16_t  vs_target;         /* BARO: eases in to -50 cm/s             */
     bool     testing;           /* lowering the throttle to feel for the ground */
     bool     still_timing;      /* asked to descend, but not descending   */
     uint32_t still_ms;
