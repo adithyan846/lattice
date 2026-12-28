@@ -9,7 +9,7 @@ CC      := gcc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function \
            -fsanitize=address,undefined -fno-omit-frame-pointer
 INC     := -I. -Ifakes -I$(ROOT)/app/src -I$(ROOT)/control -I$(ROOT)/hal/include \
-           -I$(ROOT)/platform/thejas32/board -I$(ROOT)/devices/ibus -I$(ROOT)/devices/esc
+           -I$(ROOT)/platform/thejas32/board -I$(ROOT)/devices/ibus -I$(ROOT)/devices/esc -I$(ROOT)/interfaces/gps
 
 FAKE_HAL  := fakes/fake_hal.c
 FAKE_ORCH := fakes/fake_orchestrator.c
@@ -27,9 +27,10 @@ SRC_test_tune_link_not_safe := $(SRC_test_tune_link)
 SRC_test_pid         := $(ROOT)/control/pid.c $(CONTROL)
 SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
+SRC_test_pos_est     := $(ROOT)/control/pos_est.c $(ROOT)/control/attitude.c $(CONTROL)
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
-         test_pid test_ibus test_esc
+         test_pid test_ibus test_esc test_pos_est
 
 .PHONY: all run clean
 all: run
@@ -37,6 +38,9 @@ all: run
 $(OUT)/%: %.c $(wildcard fakes/*) test.h tune_link_helpers.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INC) -o $@ $< $(SRC_$*) -lm
+
+# rebuild when the module itself changes
+$(OUT)/test_pos_est: $(SRC_test_pos_est) $(ROOT)/control/pos_est.h
 
 run: $(addprefix $(OUT)/,$(TESTS))
 	@fail=0; for t in $(TESTS); do echo "== $$t"; $(OUT)/$$t || fail=1; done; \
