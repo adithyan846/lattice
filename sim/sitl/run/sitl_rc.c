@@ -5,13 +5,15 @@
  * the iBUS driver run as on the board: arm by switch, climb to 5 m, hover.
  * At RC_LOSS_S the frames stop (or become receiver failsafe frames).
  *
- * takeoff:HOVER:SECONDS[:gentle|:sit][:blind][:curve]
+ * takeoff:HOVER:SECONDS[:gentle|:sit|:ground][:blind][:curve|:acchigh|:acclow]
  *   A drone that hovers at throttle HOVER loses the link SECONDS after it
  *   leaves the ground.  Default: the pilot pulls up fast (1.5 x hover).
  *   gentle  1.1 x hover instead
  *   sit     first 10 s on the ground at 30% (or 0.9 x hover if that is less)
+ *   ground  the link is lost SECONDS into that sit: it must not take off
  *   blind   the barometer stops together with the link
  *   curve   thrust grows with throttle squared, as many real motors do
+ *   acchigh, acclow   the accelerometer reads 3% too much or too little
  * All of them: sh sim/sitl/run/run_takeoff.sh
  */
 #include <math.h>
@@ -41,7 +43,7 @@ typedef struct {
     bool   alt_hold;        /* altitude hold engaged before the loss        */
     double imu_fault_s;     /* the IMU dies this long after the loss        */
     double takeoff_s;       /* loss this long after leaving the ground      */
-    bool   gentle, sit;     /* how the pilot takes off, see the top         */
+    bool   gentle, sit, ground;     /* how the pilot takes off, see the top         */
 } rc_case_t;
 
 static const rc_case_t RC[] = {
@@ -69,7 +71,8 @@ typedef struct {
     double t_ground, impact, t_disarm, disarm_alt;  /* times: s after loss, -1 = never */
     double max_down, max_tilt, max_step, back_roll;
     double up_detected;     /* climb speed when the loss is noticed (+0.5 s) */
-    double last_up;         /* last moment it still went up                  */
+    double t_peak;          /* when it was highest                           */
+    double low, regained;   /* lowest so far; most height won back from there */
 } result_t;
 
 /* ---------------- transmitter ---------------- */
@@ -127,7 +130,7 @@ static void pilot(const rc_case_t *c, double t, double back,
 
     if (c->takeoff_s > 0) {
         double h = sim_hover_throttle();
-        if (c->sit && t < 11.5) {
+        if (c->ground || (c->sit && t < 11.5)) {
             *thr = fmin(0.30, 0.9 * h);
             return;
         }
@@ -192,7 +195,7 @@ static void fly(const rc_case_t *c, result_t *r)
         double want, roll;
 
         sim_plant_truth(&tr);
-        if (loss == NEVER && t > 1.5 && !tr.on_ground) {
+        if (loss == NEVER && t > 1.5 && (c->ground || !tr.on_ground)) {
             loss = t + c->takeoff_s;
             end = loss + 65.0;
         }
@@ -235,8 +238,11 @@ static void fly(const rc_case_t *c, result_t *r)
         r->end_alt = alt;
         if (since >= 0) {
             if (since < 0.5)  r->up_detected = -down;
-            if (down < -0.1)  r->last_up = since;
+            if (alt > r->max_alt) { r->t_peak = since; r->low = alt; }
+            r->low = fmin(r->low, alt);
+            r->regained = fmax(r->regained, alt - r->low);
             if (r->t_ground < 0 && tr.on_ground) { r->t_ground = since; r->impact = prev_down; }
+            if (c->ground) r->max_alt = fmax(r->max_alt, alt);
             if (r->t_ground < 0) {
                 r->max_down = fmax(r->max_down, down);
                 r->max_alt  = fmax(r->max_alt, alt);
@@ -286,7 +292,8 @@ static void check_comes_down(const result_t *r)
     double coast = 0.5 + 1.0 + fmax(r->up_detected, 0.0) / (0.15 * 9.81);
 
     snprintf(limit, sizeof(limit), "< %.1f", coast);
-    check(r->last_up < coast, "last moment it still went up, s", r->last_up, limit);
+    check(r->t_peak < coast, "highest point after, s", r->t_peak, limit);
+    check(r->regained < 0.3, "height won back on the way down, m", r->regained, "< 0.3");
     double down_by = coast + r->max_alt / 0.25 + 3.0;
     snprintf(limit, sizeof(limit), "0 .. %.1f", down_by);
     check(r->t_ground > 0 && r->t_ground < down_by, "on the ground in time, s",
@@ -303,6 +310,11 @@ static void check_case(const rc_case_t *c, const result_t *r)
 
     if (c->on_ground) {
         check(r->t_disarm >= 0 && r->t_disarm < 0.6, "disarmed after, s", r->t_disarm, "0 .. 0.6");
+        return;
+    }
+    if (c->ground) {
+        check(r->max_alt < 0.05, "highest, m", r->max_alt, "< 0.05");
+        check(r->t_disarm > 0 && r->t_disarm < 20.0, "disarmed after, s", r->t_disarm, "0 .. 20");
         return;
     }
     if (c->takeoff_s > 0) {
@@ -346,8 +358,11 @@ static bool run_takeoff(const char *name, int *exit_code)
 
     const char *options = name + used;
     c.gentle  = strstr(options, ":gentle") != NULL;
+    c.ground  = strstr(options, ":ground") != NULL;
     c.sit     = strstr(options, ":sit") != NULL;
     c.baro    = strstr(options, ":blind") ? BARO_FREEZE : BARO_OK;
+    if (strstr(options, ":acchigh")) sim_acc_gain = 1.03;
+    if (strstr(options, ":acclow"))  sim_acc_gain = 0.97;
     sim_curve = strstr(options, ":curve") != NULL;
 
     result_t r;

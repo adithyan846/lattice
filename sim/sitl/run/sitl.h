@@ -16,6 +16,7 @@ extern bool baro_stuck;     /* new samples, always the same value */
 
 /* Another drone: set before sim_start().  0 = the standard one (0.327). */
 extern double sim_hover;    /* throttle at which it hovers                      */
+extern double sim_acc_gain; /* accelerometer scale error, 1 = perfect           */
 extern bool   sim_curve;    /* thrust grows with throttle squared, not linearly */
 
 double   sim_hover_throttle(void);

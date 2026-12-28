@@ -57,11 +57,13 @@ bool baro_freeze;                        /* see sitl.h */
 bool baro_stuck;
 static uint32_t baro_last_poll_ms;
 /* Default script (kept identical to the original SITL run). */
+double sim_acc_gain = 1.0;               /* see sitl.h */
 int lsm6dso_init(hal_spi_bus_t bus)   { (void)bus; imu_ready = true; return 0; }
 int lsm6dso_update(void)
 {
     imu_data_t d;
     if (!imu_ready || !sim_plant_read_imu(&d)) return -1;
+    for (int i = 0; i < 3; i++) d.accel_mg[i] = (int32_t)lround(d.accel_mg[i] * sim_acc_gain);
     d.timestamp_ms = (uint32_t)(sim_now_us / 1000U);
     d.valid = true;
     imu_publish(&d);
