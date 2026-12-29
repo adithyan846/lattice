@@ -17,6 +17,7 @@ Results print as `[PASS]` / `[FAIL] ... -> what to check`, then a summary.
 | Test | Part | Notes |
 |---|---|---|
 | `flash_params` | boot flash (AT25SF161) on SPI3 | chip ID, write window, erase/program/verify in the last 8 KB; the saved parameters are backed up and written back |
+| `flash_log` | flight log in the same boot flash, 0x080000-0x1FDFFF | **run `tools/flog_tool.py check` first**; time per 500 Hz tick, IMU and barometer with and without logging, erase, power cut; writes and erases logs only |
 | `esp32_link` | UART2 to the ESP32 (250000 baud) | frames both ways, CRC errors, ESP32 silences > 1.5 s; needs the ESP32 logger running |
 | `esc_hang_guard` | 4 ESC outputs | **props off**: 250 Hz writes, each motor alone (corner + direction), hang guard stops the motors; type `y` to start |
 | `ibus_rc` | FlySky receiver on UART1 | guided: live link, transmitter off -> failsafe detected, back on |
