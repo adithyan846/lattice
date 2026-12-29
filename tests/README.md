@@ -19,6 +19,7 @@ Results print as `[PASS]` / `[FAIL] ... -> what to check`, then a summary.
 | `flash_params` | boot flash (AT25SF161) on SPI3 | chip ID, write window, erase/program/verify in the last 8 KB; the saved parameters are backed up and written back |
 | `esp32_link` | UART2 to the ESP32 (250000 baud) | frames both ways, CRC errors, ESP32 silences > 1.5 s; needs the ESP32 logger running |
 | `esc_hang_guard` | 4 ESC outputs | **props off**: 250 Hz writes, each motor alone (corner + direction), hang guard stops the motors; type `y` to start |
+| `battery_adc` | on-board ADC (ADS1015, I2C2) + battery module | **max 3.3 V on an ADC pin**; steps in `notes/agents/NOTE_battery.md`; no motors |
 | `ibus_rc` | FlySky receiver on UART1 | guided: live link, transmitter off -> failsafe detected, back on |
 | `baro`, `baro_imu`, `imu_gyro_diag`, `mpu6050*`, `motors_*`, `rc_*_diag` | earlier bring-up tests | |
 
