@@ -29,6 +29,7 @@
 #include "m10q.h"
 #include "events.h"
 #include "tune_link.h"
+#include "orchestrator.h"
 
 /* ============================================================================
  * SETTINGS
@@ -356,7 +357,9 @@ static preflight_status_t check_baro(void)
         else
             pr(" -> chip found, but reset / calibration / setup failed\r\n");
         pr_result("Barometer", PREFLIGHT_FAIL,
-                  "BMP280 not working (altitude hold unavailable; manual flight still possible)");
+                  ORCH_ARM_NEEDS_BARO
+                  ? "BMP280 not working: ARMING WILL BE REFUSED until it answers"
+                  : "BMP280 not working (no altitude hold; hard landing if the radio is lost)");
         return PREFLIGHT_FAIL;
     }
 
@@ -965,6 +968,8 @@ void preflight_print_summary(const preflight_result_t *r)
     pr_result("Motor test ", r->motors, "");
     pr(r->ok_to_fly ? ">>> READY: starting flight control (motors stay off until armed)\r\n"
                     : ">>> NOT SAFE TO FLY: fix the FAIL items. Motors held at 1000 us.\r\n");
+    if (r->ok_to_fly && r->baro == PREFLIGHT_FAIL && ORCH_ARM_NEEDS_BARO)
+        pr(">>> BUT: no arming while the barometer sends no data.\r\n");
     pr("========================================\r\n");
 }
 
@@ -1017,7 +1022,7 @@ void preflight_run(preflight_result_t *r)
     r->baro = check_baro();
     r->gps  = check_gps();
     r->compass = check_compass();
-    report(3U, r->baro, EV_INFO);   /* does not block flight: WARN/FAIL -> warning */
+    report(3U, r->baro, EV_INFO);   /* flight control starts anyway; no data: no arming */
 
     step(4U, r);
     bool rc_running = false;

@@ -11,6 +11,7 @@
  *   armon     arm switch left ON at power-up, turned off at t=8 s
  *   norc      transmitter off
  *   noimu     IMU not answering
+ *   nobaro    barometer not answering: starts, but says that arming is refused
  *   zup       IMU reports Z up (+1 g flat) like a raw chip: must FAIL
  */
 #include <stdio.h>
@@ -163,6 +164,7 @@ static uint32_t sim_baro_last_poll_ms;
 int bmp280_init(hal_spi_bus_t b)
 {
     (void)b;
+    if (!strcmp(scenario, "nobaro")) return -3;
     sim_baro_ready = true;
     sim_baro_continuous = false;
     sim_baro_last_poll_ms = 0;

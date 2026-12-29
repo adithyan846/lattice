@@ -58,6 +58,13 @@ def test_althold_event_text():
     assert "aborted" in aborted.text() and "barometer" in aborted.text().lower()
 
 
+def test_arm_refused_event_text():
+    def text(aux):
+        return tp.decode(tp.EVENT, ls.event(1000, 1, 2, 4, aux, 0)[4:-2]).text()
+    assert text(7).startswith("Arming refused") and "barometer" in text(7)
+    assert all(tp.ARM_REASON[i] in text(i) for i in range(1, 8))    # every reason has words
+
+
 def test_signal_loss_event_text():
     def text(code, aux, value=0):
         return tp.decode(tp.EVENT, ls.event(1000, 1, 2, code, aux, value)[4:-2]).text()

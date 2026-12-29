@@ -87,6 +87,7 @@ typedef enum
     EV_ARM_NO_IMU,
     EV_ARM_ESC,
     EV_ARM_OTHER,
+    EV_ARM_NO_BARO,         /* see ORCH_ARM_NEEDS_BARO */
 } ev_arm_reason_t;
 
 typedef struct

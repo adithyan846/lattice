@@ -26,6 +26,8 @@
  *   beat=G, beatf=F  slow swing of G g at F Hz (aliased vibration)
  * All of them: sh sim/sitl/run/run_takeoff.sh and run_blind.sh
  *
+ * arm_nobaro   no arming without a barometer.
+ *
  * The other scenarios fly any drone too:  SITL_HOVER=0.57 ./sitl linklost
  * SITL_NOBARO=1: the barometer dies right after arming.
  */
@@ -394,6 +396,40 @@ static double option(const char *options, const char *key, double other)
     return at ? atof(at + strlen(key)) : other;
 }
 
+/* The barometer is dead at start-up: no arming.  It answers from 8 s on; the
+ * switch, still ON, must not arm by itself; OFF and ON again must. */
+static int run_arm_nobaro(void)
+{
+    bool armed_early = false, motors_early = false, told = false;
+    baro_dead = true;
+    sim_start(0.0);
+    csv_header();
+    for (int step = 0; sim_time_s() < 22.0; step++) {
+        double t = sim_time_s() + 0.001;
+        baro_dead = t < 8.0;
+        if (step % 7 == 0) push_frame(0, 0, t > 3.0 && (t < 18.0 || t > 19.0), false);
+        sim_ms();
+        if (t < 19.0) {
+            armed_early  = armed_early || orchestrator_is_armed();
+            motors_early = motors_early || motor_mean() > 0;
+        }
+        event_t e;
+        for (uint16_t i = 1; i <= events_latest(); i++)
+            if (events_get(i, &e) && e.code == EV_ARM_REFUSED && e.aux == EV_ARM_NO_BARO)
+                told = true;
+        if (step % 10 == 0) csv_row(t, 0);
+    }
+    fprintf(stderr, "[CHECK] arm_nobaro (ORCH_ARM_NEEDS_BARO=%d)\n", ORCH_ARM_NEEDS_BARO);
+    check(armed_early == !ORCH_ARM_NEEDS_BARO, "armed before OFF -> ON with a barometer",
+          armed_early, ORCH_ARM_NEEDS_BARO ? "0" : "1");
+    check(motors_early == !ORCH_ARM_NEEDS_BARO, "motors moved before that", motors_early,
+          ORCH_ARM_NEEDS_BARO ? "0" : "1");
+    check(told == ORCH_ARM_NEEDS_BARO, "event: refused, no barometer", told,
+          ORCH_ARM_NEEDS_BARO ? "1" : "0");
+    check(orchestrator_is_armed(), "armed after OFF -> ON", orchestrator_is_armed(), "1");
+    return check_result();
+}
+
 static bool run_takeoff(const char *name, int *exit_code)
 {
     rc_case_t c = { .name = name };
@@ -432,6 +468,10 @@ bool sitl_rc_run(const char *name, int *exit_code)
 {
     if (run_takeoff(name, exit_code))
         return true;
+    if (strcmp(name, "arm_nobaro") == 0) {
+        *exit_code = run_arm_nobaro();
+        return true;
+    }
 
     for (unsigned i = 0; i < sizeof(RC) / sizeof(RC[0]); i++) {
         if (strcmp(name, RC[i].name) != 0)
