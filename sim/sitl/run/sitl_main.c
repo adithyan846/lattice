@@ -41,6 +41,7 @@
 #include "barometer.h"
 #include "m10q.h"
 #include "fix16.h"
+#include "fs_descent.h"
 #include "hal_i2c.h"
 #include "hal_spi.h"
 #include "hal_timer.h"
@@ -61,6 +62,42 @@ static uint32_t baro_last_poll_ms;
 double sim_acc_gain = 1.0;               /* see sitl.h */
 double sim_acc_shift;
 static bool motors_turn;
+static double motor_level;               /* mean throttle now, 0..1 */
+double sim_vib, sim_gyro_vib, sim_acc_dc, sim_beat, sim_beat_hz = 1.0;
+double sim_learn = 1.0;
+
+/* Vibration as the IMU sees it at its 500 Hz sampling, unfiltered: four motors
+ * at slightly different speeds (85 Hz at hover), their blades at twice that,
+ * and the harmonic above, which 500 Hz sampling folds down to other
+ * frequencies.  The amplitudes are a guess, not measured on our drone. */
+static void add_vibration(imu_data_t *d)
+{
+    static double phase[4];
+    static const double detune[4] = { 1.00, 1.013, 0.988, 1.027 };
+    static uint32_t last_us;
+    double dt = (sim_now_us - last_us) / 1e6;
+    double k = motor_level / sim_hover_throttle();      /* 1 at hover */
+    double wave[2] = { 0, 0 };
+
+    last_us = sim_now_us;
+    for (int i = 0; i < 4; i++) {
+        phase[i] += 6.283185307 * 85.0 * detune[i] * sqrt(k) * dt;
+        double a = phase[i] + i * 1.7;
+        wave[0] += (sin(a) + 0.5 * sin(2 * a + 1) + 0.25 * sin(6 * a + 2)) / 4;
+        wave[1] += (cos(a) + 0.5 * cos(2 * a + 1) + 0.25 * cos(6 * a + 2)) / 4;
+    }
+    d->accel_mg[2] += (int32_t)lround(1000 * sim_vib * k * wave[0]);
+    d->accel_mg[0] += (int32_t)lround(500 * sim_vib * k * wave[1]);
+    d->accel_mg[1] += (int32_t)lround(500 * sim_vib * k * wave[0]);
+    d->gyro_mdps[0] += (int32_t)lround(1000 * sim_gyro_vib * k * wave[1]);
+    d->gyro_mdps[1] += (int32_t)lround(1000 * sim_gyro_vib * k * wave[0]);
+
+    const char *seed = getenv("SITL_SEED");
+    double slow = sin(6.283185307 * sim_beat_hz * sim_now_us / 1e6 +
+                      (seed ? atof(seed) * 0.7 : 0.0));
+    d->accel_mg[2] -= (int32_t)lround(1000 * k * (sim_acc_dc + sim_beat * slow));
+}
+
 int lsm6dso_init(hal_spi_bus_t bus)   { (void)bus; imu_ready = true; return 0; }
 int lsm6dso_update(void)
 {
@@ -68,6 +105,7 @@ int lsm6dso_update(void)
     if (!imu_ready || !sim_plant_read_imu(&d)) return -1;
     for (int i = 0; i < 3; i++) d.accel_mg[i] = (int32_t)lround(d.accel_mg[i] * sim_acc_gain);
     if (motors_turn) d.accel_mg[2] -= (int32_t)lround(1000.0 * sim_acc_shift);
+    if (motors_turn) add_vibration(&d);
     d.timestamp_ms = (uint32_t)(sim_now_us / 1000U);
     d.valid = true;
     imu_publish(&d);
@@ -103,6 +141,7 @@ int bmp280_start_continuous(void)
 int bmp280_poll(void)
 {
     if (!baro_ready || !baro_continuous) return -1;
+    if (baro_dead) return -3;
     if (baro_freeze) return 1;              /* no new sample (stale timeout test) */
     uint32_t now_ms = (uint32_t)hal_time_ms();
     if ((uint32_t)(now_ms - baro_last_poll_ms) < 45U) return 1;
@@ -145,6 +184,19 @@ static void drain_console(void) { }   /* console already goes to stderr */
 
 #define F(x) ((fix16_t)((x) * 65536.0))
 #define ROLLHOLD_MAX_ERR_DEG 5.0      /* 4.2 with alpha 0.9995, 42 with 0.98 */
+
+/* The linker sends the flight code's fs_descent_start() here (build.sh, --wrap),
+ * so a wrong learned hover can be tried without test code in the firmware. */
+void __real_fs_descent_start(fs_descent_t *fd, uint32_t now_ms, fix16_t throttle,
+                             fix16_t vs_cm_s, bool baro_fresh);
+void __wrap_fs_descent_start(fs_descent_t *fd, uint32_t now_ms, fix16_t throttle,
+                             fix16_t vs_cm_s, bool baro_fresh);
+void __wrap_fs_descent_start(fs_descent_t *fd, uint32_t now_ms, fix16_t throttle,
+                             fix16_t vs_cm_s, bool baro_fresh)
+{
+    fd->hover_q32 = (int64_t)((double)fd->hover_q32 * sim_learn);
+    __real_fs_descent_start(fd, now_ms, throttle, vs_cm_s, baro_fresh);
+}
 
 /* ============================================================================
  * CHECKS
@@ -193,6 +245,7 @@ void sim_ms(void)
     sitl_set_time_us(sim_now_us);
     sitl_get_motors(motors);
     motors_turn = motors[0] + motors[1] + motors[2] + motors[3] > 4 * 1100;
+    motor_level = (motors[0] + motors[1] + motors[2] + motors[3] - 4000) / 4000.0;
     for (int i = 0; sim_curve && i < 4; i++) {
         double u = (motors[i] - 1000) / 1000.0;
         motors[i] = (uint16_t)lround(1000.0 + 1000.0 * u * u);

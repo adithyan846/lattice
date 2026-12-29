@@ -7,7 +7,7 @@
 n=${1:-50}
 jobs=$(( ($(nproc) + 1) / 2 ))
 for s in linklost linklost_baro linkback_on linkback_off linklost_fsframes \
-         linklost_stuckbaro linklost_tilted linklost_climb linklost_climb_baro \
+         linklost_stuckbaro linklost_tilted linklost_tilt30 linklost_climb linklost_climb_baro \
          linklost_althold linklost_twice linklost_imu; do
     seq "$n" | xargs -P "$jobs" -I{} sh -c \
         "out=\$(SITL_SEED={} ./sim/sitl/run/sitl $s 2>&1 >/dev/null); rc=\$?

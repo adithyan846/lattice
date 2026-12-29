@@ -13,15 +13,21 @@
  *   up=V    instead: climb steadily at V m/s until the link is lost
  *   ground  the link is lost SECONDS into that sit: it must not take off
  *   blind   the barometer stops together with the link
- *   nobaro  the barometer never worked, as in the flight of 2026-12-19
+ *   nobaro  the barometer dies right after arming, before the takeoff
+ *   alt=M   hover at M metres (default 5)
+ *   learn=K the learned hover is K times the true one when the link is lost
+ *   steady  the link is lost in a steady hover: it must not climb at all
  *   curve   thrust grows with throttle squared, as many real motors do
  *   acchigh, acclow   the accelerometer reads 3% too much or too little
  *   shift=G  the accelerometer reads G more (in g, may be negative) only while
  *           the motors turn, so it cannot be measured before takeoff
- * All of them: sh sim/sitl/run/run_takeoff.sh
+ *   vib=G, gvib=D  propeller vibration at hover: G g and D deg/s, before filters
+ *   dc=G    average accelerometer error that grows with the throttle, G at hover
+ *   beat=G, beatf=F  slow swing of G g at F Hz (aliased vibration)
+ * All of them: sh sim/sitl/run/run_takeoff.sh and run_blind.sh
  *
  * The other scenarios fly any drone too:  SITL_HOVER=0.57 ./sitl linklost
- * SITL_NOBARO=1: the barometer never worked.
+ * SITL_NOBARO=1: the barometer dies right after arming.
  */
 #include <math.h>
 #include <stdio.h>
@@ -36,7 +42,7 @@
 #define RC_LOSS_S   14.0
 #define NEVER       1e9
 
-/* from the moment of loss, except BARO_DEAD: from start-up */
+/* from the moment of loss, except BARO_DEAD: from arming */
 enum { BARO_OK, BARO_FREEZE, BARO_STUCK, BARO_DEAD };
 
 typedef struct {
@@ -48,12 +54,15 @@ typedef struct {
     bool   back_switch;     /* arm switch position when it returns          */
     double lost_again_s;    /* second loss, counted from the first          */
     double tilt_deg;        /* roll stick at the moment of loss             */
+    double tilt_s;          /* held this long before it, 0 = 0.7 s          */
     bool   climb;           /* 50% throttle in the last second              */
     bool   alt_hold;        /* altitude hold engaged before the loss        */
     double imu_fault_s;     /* the IMU dies this long after the loss        */
     double climb_mps;       /* steady climb until the loss, 0 = none          */
     double takeoff_s;       /* loss this long after leaving the ground      */
     bool   gentle, sit, ground;     /* how the pilot takes off, see the top         */
+    double alt_m;           /* hover height, 0 = 5 m                        */
+    bool   steady;          /* lost in a steady hover: no climb allowed     */
 } rc_case_t;
 
 static const rc_case_t RC[] = {
@@ -67,6 +76,7 @@ static const rc_case_t RC[] = {
     /* extra */
     { .name = "linklost_stuckbaro", .baro = BARO_STUCK },
     { .name = "linklost_tilted", .tilt_deg = 20.0 },
+    { .name = "linklost_tilt30", .tilt_deg = 30.0, .tilt_s = 1.5 },
     { .name = "linklost_climb", .climb = true },
     { .name = "linklost_climb_baro", .climb = true, .baro = BARO_FREEZE },
     { .name = "linklost_althold", .alt_hold = true },
@@ -149,7 +159,9 @@ static void pilot(const rc_case_t *c, double t, double back,
             *thr = fmax(0.8 * h, fmin(1.5 * h, h + h / 0.327 * 0.25 * (c->climb_mps - up)));
             return;
         }
-        *thr = h + h / 0.327 * (0.06 * (5.0 - alt) - 0.08 * up);
+        double gap = fmax(-2.0, fmin(2.0, (c->alt_m > 0 ? c->alt_m : 5.0) - alt));
+        if (c->alt_m <= 0) gap = 5.0 - alt;
+        *thr = h + h / 0.327 * (0.06 * gap - 0.08 * up);
         *thr = fmax(0.8 * h, fmin((c->gentle ? 1.1 : 1.5) * h, *thr));
         return;
     }
@@ -160,7 +172,7 @@ static void pilot(const rc_case_t *c, double t, double back,
     *thr = fmax(k * 0.26, fmin(k * 0.45, *thr));
     if (t > RC_LOSS_S - 1.0 && t < back && c->climb)
         *thr = k * 0.50;
-    if (t > RC_LOSS_S - 0.7 && t < back)
+    if (t > RC_LOSS_S - (c->tilt_s > 0 ? c->tilt_s : 0.7) && t < back)
         *roll = c->tilt_deg;
 
     /* Link back: the stick was pulled down.  Raise it slowly from the bottom
@@ -203,7 +215,6 @@ static void fly(const rc_case_t *c, result_t *r)
     double stick = 0, prev_mean = 0, prev_down = 0;
 
     *r = (result_t){ .t_ground = -1, .t_disarm = -1 };
-    baro_dead = c->baro == BARO_DEAD;
     sim_start(0.0);
     csv_header();
 
@@ -232,6 +243,7 @@ static void fly(const rc_case_t *c, result_t *r)
         }
 
         /* faults */
+        baro_dead = baro_dead || (c->baro == BARO_DEAD && orchestrator_is_armed());
         if (t >= loss) {
             baro_freeze = c->baro == BARO_FREEZE;
             baro_stuck  = c->baro == BARO_STUCK;
@@ -341,6 +353,9 @@ static void check_case(const rc_case_t *c, const result_t *r)
         check(r->alt_at_loss > 0.002, "height at the loss, m", r->alt_at_loss, "> 0.002");
         check_landing(c, r);
         check_comes_down(r);
+        if (c->steady)
+            check(r->max_alt - r->alt_at_loss < 0.10, "climbed after the loss, m",
+                  r->max_alt - r->alt_at_loss, "< 0.10");
         return;
     }
     check(r->alt_at_loss > 4.0, "height at the loss, m", r->alt_at_loss, "> 4");
@@ -369,6 +384,13 @@ static void check_case(const rc_case_t *c, const result_t *r)
     }
 }
 
+/* The number after ":key=" in the options, or the default. */
+static double option(const char *options, const char *key, double other)
+{
+    const char *at = strstr(options, key);
+    return at ? atof(at + strlen(key)) : other;
+}
+
 static bool run_takeoff(const char *name, int *exit_code)
 {
     rc_case_t c = { .name = name };
@@ -385,10 +407,16 @@ static bool run_takeoff(const char *name, int *exit_code)
     if (strstr(options, ":acchigh")) sim_acc_gain = 1.03;
     if (strstr(options, ":acclow"))  sim_acc_gain = 0.97;
     sim_curve = strstr(options, ":curve") != NULL;
-    const char *up = strstr(options, ":up=");
-    if (up) c.climb_mps = atof(up + 4);
-    const char *shift = strstr(options, ":shift=");
-    if (shift) sim_acc_shift = atof(shift + 7);
+    c.steady = strstr(options, ":steady") != NULL;
+    c.climb_mps   = option(options, ":up=", 0);
+    c.alt_m       = option(options, ":alt=", 0);
+    sim_acc_shift = option(options, ":shift=", 0);
+    sim_learn     = option(options, ":learn=", 1);
+    sim_vib       = option(options, ":vib=", 0);
+    sim_gyro_vib  = option(options, ":gvib=", 0);
+    sim_acc_dc    = option(options, ":dc=", 0);
+    sim_beat      = option(options, ":beat=", 0);
+    sim_beat_hz   = option(options, ":beatf=", 1);
 
     result_t r;
     fly(&c, &r);
