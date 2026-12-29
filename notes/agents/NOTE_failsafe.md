@@ -1,7 +1,8 @@
 # Note: controlled descent when the radio link is lost
 
-**Branch / last code commit:** `agent/rc-failsafe`, `182a09d`
-**Status:** waiting for a board test. Simulator only, never flown. Do not merge yet.
+**Branch / last code commit:** `agent/rc-failsafe`, `c55420b`
+**Status:** partly tested on the bench (6h): start-up, arming, altitude hold switching on. The
+link-loss steps are still open. Never flown. Do not merge yet.
 **Blind descent no longer climbs (6e), but lands harder: 6 m/s from 5 m.** The drone now
 refuses to arm without a working barometer. `agent/nav` needs four small changes (6g).
 
@@ -288,8 +289,37 @@ scenarios pass, 1 unit test fails** (point 2).
    `refused[]`.
 4. `nav`'s and `attfix`'s `orchestrator.c` must keep the line `.accel_is_body = true`.
 
+## 6h. On the board, 2026-12-29 (props off, no flight battery, firmware `9db184c`)
+**Tested:**
+- Self test: ESC, IMU, barometer and receiver pass. 24 saved settings load. The stick test
+  gave WARN (nobody moved the sticks). The barometer failed in the 19 December log and now works.
+- Loop: about 0.4 ms per tick. While disarmed it stops for 1.28 s every 15 s (search for the
+  missing GPS) and 4 ms every 3 s (missing compass). Neither happened while armed (60 s,
+  75 s). The first tick after arming takes 2 to 4 ms.
+- That GPS search also breaks the ESP32 link on this branch: both use UART2.
+  `flight/hover-1` and `comp/base` have the fix.
+- Altitude hold switches on with AUX2 and stayed on for 275 s.
+
+**A real link dropout, cause unknown.** After 49 s armed at 61% throttle the board reported
+the link lost and had it back 10 ms later. The descent started and gave the throttle back
+at once; altitude hold stayed off, as designed. The loop did not stall. `flight/hover-1` stops
+the motors in the same case. `c55420b` makes the next one explain itself: event 5 value
++500 = silence, negative = the receiver sent a "no signal" frame. One such frame is enough.
+Not seen again in the next 289 s armed.
+
+**Not shown yet: that altitude hold reacts correctly.** First test: motors 16 us lower after
+the drone was moved, but with +-20 us of barometer noise and no height recorded. Second test:
+height recorded, three moves of about 80 cm, but a motor was at its limit almost all the time
+(78% throttle, and on the bench the roll/pitch I-terms grow because the drone cannot level
+itself). Repeat at about 45% throttle and within 60 s.
+
+**Transmitter:** AUX2 only reached 1500, and "on" needs more than 1500. The end point of
+channel 6 was changed by the user: now 1120 / 2000.
+
+`c55420b` itself: host tests and 16 of 16 scenarios pass, RAM 160,032 bytes. NOT tested on the board.
+
 ## 7. NOT tested, or uncertain
-**Nothing here was tested on the board.** The simulator has no vibration, prop
+**Only what 6h lists was tested on the board.** The simulator has no vibration, prop
 wash or wind.
 - **Vibration** may keep the accelerometer or gyro check from passing. Then the props turn
   on the ground until the time limit: 60 s, blind 15 s. In the air see the table in 6e.
