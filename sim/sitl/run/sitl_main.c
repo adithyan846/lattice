@@ -22,8 +22,10 @@
  *              check that the stale-sample timeout aborts the hold.
  *   rollhold   hold 10 deg of roll for 3 s and compare the true roll with the
  *              estimate (attitude filter check, sticks through the API).
+ *   yawhold_right, yawhold_left   the same roll while yawing at 60 deg/s: a
+ *              tilt must move between roll and pitch as the nose turns.
  *   linklost*, linkback*   radio-link scenarios, see sitl_rc.c.
- * rollhold and the radio-link scenarios print PASS/FAIL lines on stderr and
+ * rollhold, yawhold_* and the radio-link scenarios print PASS/FAIL lines on stderr and
  * exit non-zero on a failure.  All of them: sh sim/sitl/run/run_checks.sh
  * Output: CSV on stdout (truth vs what the flight code estimated),
  *         flight code console messages on stderr.
@@ -139,6 +141,7 @@ int board_init(void)                  { return 0; }
 static void drain_console(void) { }   /* console already goes to stderr */
 
 #define F(x) ((fix16_t)((x) * 65536.0))
+#define YAWHOLD_RATE_DPS     60.0
 #define ROLLHOLD_MAX_ERR_DEG 5.0      /* 4.2 with alpha 0.9995, 42 with 0.98 */
 
 /* ============================================================================
@@ -223,17 +226,21 @@ void sim_start(double alt_m)
 }
 
 /* ============================================================================
- * ROLL HOLD: does the estimate stay true during a long tilt?
+ * ROLL HOLD: does the estimate stay true during a long tilt, also in a turn?
+ * yaw_dps: 0, or the yaw rate held from 1 s before the tilt to its end.
  * ========================================================================== */
-static int run_rollhold(void)
+static int run_rollhold(const char *name, double yaw_dps)
 {
     double worst_err = 0, worst_roll = 0;
+    double worst_pitch_err = 0, worst_pitch = 0, yaw_sum = 0;
+    int samples = 0;
     const double hover = sim_plant_hover_throttle();
     bool armed = false;
     csv_header();
     for (int step = 0; step < 8000; step++) {
         double t = (sim_now_us + 1000) / 1e6;
         double sp = (t > 3.0 && t <= 6.0) ? 10.0 : 0.0;
+        double yaw_sp = (t > 2.0 && t <= 6.0) ? yaw_dps : 0.0;
         if (!armed && orchestrator_state() == ORCH_STATE_DISARMED) {
             orchestrator_set_throttle(0);
             orchestrator_request_arm(true);
@@ -241,7 +248,7 @@ static int run_rollhold(void)
         }
         if (orchestrator_is_armed()) {
             orchestrator_set_throttle(F(hover + 0.05));
-            orchestrator_set_attitude_setpoint(F(sp), 0, 0);
+            orchestrator_set_attitude_setpoint(F(sp), 0, F(yaw_sp));
         }
         sim_ms();
         sim_truth_t tr;
@@ -250,15 +257,28 @@ static int run_rollhold(void)
         orchestrator_get_status(&st);
         if (sp > 0) {
             double err = fabs(tr.euler_deg[0] - st.roll_deg / 65536.0);
-            if (err > worst_err) worst_err = err;
-            if (fabs(tr.euler_deg[0]) > worst_roll) worst_roll = fabs(tr.euler_deg[0]);
+            double pitch_err = fabs(tr.euler_deg[1] - st.pitch_deg / 65536.0);
+            worst_err = fmax(worst_err, err);
+            worst_pitch_err = fmax(worst_pitch_err, pitch_err);
+            worst_roll = fmax(worst_roll, fabs(tr.euler_deg[0]));
+            worst_pitch = fmax(worst_pitch, fabs(tr.euler_deg[1]));
+            yaw_sum += tr.omega_dps[2];
+            samples++;
         }
         if (step % 10 == 0) csv_row(t, sp);
     }
-    fprintf(stderr, "[CHECK] rollhold: 10 deg for 3 s\n");
+    fprintf(stderr, "[CHECK] %s: 10 deg for 3 s\n", name);
     check(orchestrator_is_armed(), "still armed", orchestrator_is_armed(), "1");
     check(worst_err < ROLLHOLD_MAX_ERR_DEG, "largest true - estimated roll, deg", worst_err, "< 5");
     check(worst_roll < 10.0 + ROLLHOLD_MAX_ERR_DEG, "largest true roll, deg", worst_roll, "< 15");
+    if (yaw_dps != 0) {
+        double yaw = yaw_sum / samples;
+        check(fabs(yaw - yaw_dps) < 6.0, "average yaw rate, deg/s", yaw,
+              yaw_dps > 0 ? "60 +- 6" : "-60 +- 6");
+        check(worst_pitch_err < ROLLHOLD_MAX_ERR_DEG,
+              "largest true - estimated pitch, deg", worst_pitch_err, "< 5");
+        check(worst_pitch < ROLLHOLD_MAX_ERR_DEG, "largest true pitch, deg", worst_pitch, "< 5");
+    }
     return check_result();
 }
 
@@ -266,7 +286,12 @@ int main(int argc, char **argv)
 {
     const char *scenario = (argc > 1) ? argv[1] : "default";
     int exit_code;
-    if (strcmp(scenario, "rollhold") == 0) { sim_start(1.0); return run_rollhold(); }
+    double hold_yaw = strcmp(scenario, "yawhold_right") == 0 ?  YAWHOLD_RATE_DPS :
+                      strcmp(scenario, "yawhold_left") == 0  ? -YAWHOLD_RATE_DPS : 0.0;
+    if (hold_yaw != 0 || strcmp(scenario, "rollhold") == 0) {
+        sim_start(1.0);
+        return run_rollhold(scenario, hold_yaw);
+    }
     if (sitl_rc_run(scenario, &exit_code)) return exit_code;
     bool alt_scenario = (strcmp(scenario, "althold") == 0 ||
                          strcmp(scenario, "barofault") == 0);
