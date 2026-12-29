@@ -11,7 +11,7 @@ jobs=$(( ($(nproc) + 1) / 2 ))
 for curve in "" :curve :acchigh :acclow; do
 for baro in "" :blind :nobaro; do
 for style in "" :gentle :sit :ground; do
-for hover in ${HOVERS:-0.20 0.33 0.50}; do
+for hover in ${HOVERS:-0.20 0.33 0.50 0.57}; do
 for after in ${TIMES:-0.5 1 2 5}; do
     seq "$n" | sed "s/.*/takeoff:$hover:$after$style$baro$curve &/"
 done; done; done; done; done |

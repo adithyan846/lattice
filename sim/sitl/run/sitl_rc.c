@@ -10,6 +10,7 @@
  *   leaves the ground.  Default: the pilot pulls up fast (1.5 x hover).
  *   gentle  1.1 x hover instead
  *   sit     first 10 s on the ground at 30% (or 0.9 x hover if that is less)
+ *   up=V    instead: climb steadily at V m/s until the link is lost
  *   ground  the link is lost SECONDS into that sit: it must not take off
  *   blind   the barometer stops together with the link
  *   nobaro  the barometer never worked, as in the flight of 2026-12-19
@@ -50,6 +51,7 @@ typedef struct {
     bool   climb;           /* 50% throttle in the last second              */
     bool   alt_hold;        /* altitude hold engaged before the loss        */
     double imu_fault_s;     /* the IMU dies this long after the loss        */
+    double climb_mps;       /* steady climb until the loss, 0 = none          */
     double takeoff_s;       /* loss this long after leaving the ground      */
     bool   gentle, sit, ground;     /* how the pilot takes off, see the top         */
 } rc_case_t;
@@ -79,6 +81,7 @@ typedef struct {
     double t_ground, impact, t_disarm, disarm_alt;  /* times: s after loss, -1 = never */
     double max_down, max_tilt, max_step, back_roll;
     double up_detected;     /* climb speed when the loss is noticed (+0.5 s) */
+    double last_up;         /* last moment it still went up                  */
     double t_peak;          /* when it was highest                           */
     double low, regained;   /* lowest so far; most height won back from there */
 } result_t;
@@ -140,6 +143,10 @@ static void pilot(const rc_case_t *c, double t, double back,
         double h = sim_hover_throttle();
         if (c->ground || (c->sit && t < 11.5)) {
             *thr = fmin(0.30, 0.9 * h);
+            return;
+        }
+        if (c->climb_mps > 0) {
+            *thr = fmax(0.8 * h, fmin(1.5 * h, h + h / 0.327 * 0.25 * (c->climb_mps - up)));
             return;
         }
         *thr = h + h / 0.327 * (0.06 * (5.0 - alt) - 0.08 * up);
@@ -249,6 +256,7 @@ static void fly(const rc_case_t *c, result_t *r)
         r->end_alt = alt;
         if (since >= 0) {
             if (since < 0.5)  r->up_detected = -down;
+            if (down < -0.1)  r->last_up = since;
             if (alt > r->max_alt) { r->t_peak = since; r->low = alt; }
             r->low = fmin(r->low, alt);
             r->regained = fmax(r->regained, alt - r->low);
@@ -303,6 +311,7 @@ static void check_comes_down(const result_t *r)
     double coast = 0.5 + 1.0 + fmax(r->up_detected, 0.0) / (0.15 * 9.81);
 
     snprintf(limit, sizeof(limit), "< %.1f", coast);
+    check(r->last_up < coast, "last moment it still went up, s", r->last_up, limit);
     check(r->t_peak < coast, "highest point after, s", r->t_peak, limit);
     check(r->regained < 0.3, "height won back on the way down, m", r->regained, "< 0.3");
     double down_by = coast + r->max_alt / 0.25 + 3.0;
@@ -376,6 +385,8 @@ static bool run_takeoff(const char *name, int *exit_code)
     if (strstr(options, ":acchigh")) sim_acc_gain = 1.03;
     if (strstr(options, ":acclow"))  sim_acc_gain = 0.97;
     sim_curve = strstr(options, ":curve") != NULL;
+    const char *up = strstr(options, ":up=");
+    if (up) c.climb_mps = atof(up + 4);
     const char *shift = strstr(options, ":shift=");
     if (shift) sim_acc_shift = atof(shift + 7);
 
