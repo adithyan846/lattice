@@ -35,12 +35,15 @@ TESTS := test_events test_params test_param_store test_tune_link test_tune_link_
 .PHONY: all run clean
 all: run
 
-$(OUT)/%: %.c $(wildcard fakes/*) test.h tune_link_helpers.h
+# A test rebuilds when any of its .c files or headers changes: gcc -MM lists
+# them all in <test>.d, read back below.  The Makefile is a prerequisite too,
+# so a change of flags or of a source list also rebuilds.
+$(OUT)/%: %.c Makefile
 	@mkdir -p $(OUT)
+	@$(CC) $(CFLAGS) $(INC) -MM -MP -MT $@ $< $(SRC_$*) > $@.d
 	$(CC) $(CFLAGS) $(INC) -o $@ $< $(SRC_$*) -lm
 
-# rebuild when the module itself changes
-$(OUT)/test_pos_est: $(SRC_test_pos_est) $(ROOT)/control/pos_est.h
+-include $(addprefix $(OUT)/,$(addsuffix .d,$(TESTS)))
 
 run: $(addprefix $(OUT)/,$(TESTS))
 	@fail=0; for t in $(TESTS); do echo "== $$t"; $(OUT)/$$t || fail=1; done; \
