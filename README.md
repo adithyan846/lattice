@@ -37,10 +37,11 @@ Lattice flies an F450 quadcopter from an ARIES v3 board: a fixed-rate 500 Hz con
 - Event log (arming, failsafes, overruns, saturation, self-test results) streamed live and kept for replay
 
 **Ground station**
-- ESP32 bridge on UART2: joins your Wi-Fi (or makes its own), logs every flight to its flash, serves logs over HTTP
+- ESP32 bridge on UART2 (`make LINK=esp32`, bench only: not allowed in the competition): joins your Wi-Fi (or makes its own), logs every flight to its flash, serves logs over HTTP
 - **Lattice PID Tuner** (PyQt6): live graphs, parameter editing, save to board, event console with the start-up checks from power-on, flight-log viewer and an automatic flight-health report
 - Works over Wi-Fi (ESP32) or directly over the ARIES USB cable
-- **Mission Planner** (view only, MAVLink v2 over UDP 14550): attitude, sensor status and event messages; not yet tested on the board
+- **Mission Planner over a telemetry radio** (default build; MAVLink v2, UART2, 57600 baud): telemetry, mission upload and download, start / RTL / land / abort. It can never arm or spin a motor. Navigation is not connected yet, so flight commands are answered "unsupported". Not yet tested on the board
+- **Mission Planner over the ESP32** (`make LINK=esp32`; view only, UDP 14550): attitude, sensor status and event messages; not yet tested on the board
 
 ## Hardware
 
@@ -51,7 +52,8 @@ Lattice flies an F450 quadcopter from an ARIES v3 board: a fixed-rate 500 Hz con
 | Barometer | BMP280 | SPI2 (J4) |
 | Receiver | FlySky FS-iA6B, iBUS | UART1 RX |
 | ESCs | 4 × PWM ESC (BLHeli / AM32) | PWM0–PWM3 |
-| Telemetry bridge | ESP32 DevKit (WROOM) | UART2 (TX2/RX2) ↔ GPIO16/17, 250000 baud |
+| Telemetry radio | plain UART radio, 3.3 V | UART2 (RX J5-1, TX J5-2), 57600 baud |
+| Telemetry bridge (bench, `LINK=esp32`) | ESP32 DevKit (WROOM) | UART2 (TX2/RX2) ↔ GPIO16/17, 250000 baud |
 | Frame | F450, 3S, 10" props, 3110 900 KV motors | — |
 
 **Motor order (Betaflight Quad-X):**
@@ -109,7 +111,8 @@ make monitor    # serial console, 115200 (Ctrl-A Ctrl-Q quits)
 | `SERIAL_PORT` | auto-detected ARIES, else `/dev/ttyUSB0` | board serial port |
 | `FLASH_TOOL` | `~/vega-flasher/flasher.bat` | flasher script |
 | `OPT` | `-Og -g` | optimisation flags |
-| `GPS_ON_UART2` | `0` | `1` = UART2 for the GPS, no ESP32 link (they cannot share the port) |
+| `LINK` | `radio` | who gets UART2: `radio` = telemetry radio, `esp32` = ESP32 link for the bench (use this for the PID tuner over Wi-Fi). Output in `build/` or `build/link-esp32/` |
+| `GPS_ON_UART2` | `0` | `1` = UART2 for the GPS, no radio and no ESP32 link (they cannot share the port) |
 | `TEST` | — | build a hardware test instead of the firmware (see [Testing](#testing)) |
 
 ### First power-up
@@ -130,7 +133,7 @@ make monitor    # serial console, 115200 (Ctrl-A Ctrl-Q quits)
 sh tools/tuner/install.sh       # adds "Lattice PID Tuner" to the app menu
 ```
 
-The ESP32 firmware is in `tools/tuner/lattice_esp32`. Copy `wifi_secrets.example.h` to `wifi_secrets.h` (git-ignored) with your 2.4 GHz network, then build and upload with the Arduino IDE or arduino-cli (board *ESP32 Dev Module*, partition scheme *No OTA (2MB APP/2MB SPIFFS)*). `make esp32-build` runs a compile check.
+The board only talks to the ESP32 when its firmware was built with `make LINK=esp32`. The ESP32 firmware is in `tools/tuner/lattice_esp32`. Copy `wifi_secrets.example.h` to `wifi_secrets.h` (git-ignored) with your 2.4 GHz network, then build and upload with the Arduino IDE or arduino-cli (board *ESP32 Dev Module*, partition scheme *No OTA (2MB APP/2MB SPIFFS)*). `make esp32-build` runs a compile check.
 
 The ESP32 is reachable as `lattice-drone.local`; if it cannot join your network within 15 s it creates **Lattice-Drone** at `192.168.4.1`.
 
@@ -160,7 +163,7 @@ platform/thejas32/  HAL implementation, board pin map, linker script
 tests/              hardware test programs (one part each) and tests/host unit tests
 tools/tuner/        PID Tuner app, protocol library, flight-health report, ESP32 firmware
 tools/gcs_app/      earlier serial GCS app
-third_party/        official MAVLink v2 headers (only the messages we send)
+third_party/        official MAVLink v2 headers (only the messages we use)
 sim/                laptop SITL experiments
 notes/              design notes and wiki
 freertos-thejas32/  VEGA BSP and FreeRTOS port (git submodule)

@@ -29,6 +29,7 @@
 #include "m10q.h"
 #include "events.h"
 #include "tune_link.h"
+#include "mav_link.h"
 
 /* ============================================================================
  * SETTINGS
@@ -160,10 +161,13 @@ static void pr_result(const char *name, preflight_status_t s, const char *why)
  * ========================================================================== */
 
 /* Every wait loop of the self-test reads the clock through here, so this is
- * also where the tuner link gets serviced while the checks run. */
+ * also where the tuner and radio links get serviced while the checks run. */
 static uint32_t now_ms(void)
 {
     tune_link_startup_poll();
+#if BOARD_UART2_RADIO
+    mav_link_service();
+#endif
     return (uint32_t)hal_time_ms();
 }
 
@@ -436,7 +440,8 @@ static preflight_status_t check_gps(void)
     if (!gps_enabled())
     {
         pr("\r\n[3b] GPS\r\n");
-        pr_result("GPS off (UART2 used by ESP32)", PREFLIGHT_SKIP, "");
+        pr_result(BOARD_UART2_RADIO ? "GPS off (UART2 used by radio)"
+                                    : "GPS off (UART2 used by ESP32)", PREFLIGHT_SKIP, "");
         return PREFLIGHT_SKIP;
     }
 
@@ -1006,6 +1011,9 @@ void preflight_run(preflight_result_t *r)
                               .stop_bits = 1, .parity = false };
     hal_uart_init(HAL_UART_0, &cfg);
     tune_link_begin_startup();      /* app / ESP32 see the checks from here on */
+#if BOARD_UART2_RADIO
+    mav_link_init();                /* the ground station sees "starting" */
+#endif
     g_text_to_link = true;
 
     pr("\r\n========================================\r\n");
