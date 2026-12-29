@@ -64,6 +64,10 @@ def test_signal_loss_event_text():
     assert "motors stopped" in text(5, 1)
     assert "descending" in text(5, 2) and "stopped" not in text(5, 2)
     assert "touchdown" in text(27, 5, 12) and "12 cm" in text(27, 5, 12)
+    assert "no data for 501 ms" in text(5, 2, 501)
+    assert "receiver reported no signal, 7 ms" in text(5, 2, -7)
+    assert text(5, 2).endswith("descending") and text(6, 0).endswith("back")    # older logs
+    assert "after 14 ms, 1 " in text(6, 1, 14)
     assert all("aux" not in text(27, aux) for aux in range(9))    # every code has words
 
 

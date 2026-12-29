@@ -230,6 +230,8 @@ typedef struct
     bool baro_valid;
     bool rc_ok;          /* iBUS driver initialised on its UART   */
     bool rc_link;        /* a valid frame seen within the timeout */
+    uint32_t rc_good_ms;        /* last good frame, kept during a dropout  */
+    uint32_t rc_good_fs_frames; /* "signal lost" frames counted until then */
     bool gps_ok;         /* receiver found and configured          */
     bool compass_ok;     /* magnetometer found and configured      */
     bool compass_valid;  /* at least one sample received           */
@@ -1693,6 +1695,15 @@ static void rc_init(void)
     console_print("\r\n");
 }
 
+/* Why the link was lost, for the event log only (see EV_RC_LOST). */
+static int32_t rc_lost_cause(uint32_t now_ms)
+{
+    int32_t ms = (int32_t)(now_ms - g_orch.rc_good_ms);
+    if (ms < 1)
+        ms = 1;                             /* 0 means "not measured" */
+    return ibus_in_failsafe() ? -ms : ms;
+}
+
 static void rc_service(uint32_t now)
 {
     if (!g_orch.rc_ok)
@@ -1777,7 +1788,7 @@ static void rc_service(uint32_t now)
         {
             /* Flying: level and descend instead of dropping.  A second loss
              * during a descent continues it with its own time limit. */
-            events_post(EV_CRITICAL, EV_RC_LOST, 2U, 0);
+            events_post(EV_CRITICAL, EV_RC_LOST, 2U, rc_lost_cause(now_ms));
             orchestrator_set_attitude_setpoint(0, 0, 0);
             if (!fs_descent_active(&g_orch.fs))
                 fs_start(now);
@@ -1788,7 +1799,8 @@ static void rc_service(uint32_t now)
              * ARMED -> DISARMED on this tick from the cleared arm request. */
             console_print("[ORCH] RC link lost, disarming\r\n");
             events_post(g_orch.state == ORCH_STATE_ARMED ? EV_CRITICAL : EV_WARNING,
-                        EV_RC_LOST, g_orch.state == ORCH_STATE_ARMED ? 1U : 0U, 0);
+                        EV_RC_LOST, g_orch.state == ORCH_STATE_ARMED ? 1U : 0U,
+                        rc_lost_cause(now_ms));
             orchestrator_set_throttle(0);
             orchestrator_set_attitude_setpoint(0, 0, 0);
             orchestrator_request_arm(false);
@@ -1802,9 +1814,18 @@ static void rc_service(uint32_t now)
         g_orch.rc_alt_switch_prev = true;   /* alt hold needs a fresh flip */
     }
     else if (!g_orch.rc_link && g_orch.rc_seen)
-        events_post(EV_NOTICE, EV_RC_RESTORED, 0, 0);
+    {
+        uint32_t frames = ibus_failsafe_frame_count() - g_orch.rc_good_fs_frames;
+        events_post(EV_NOTICE, EV_RC_RESTORED,
+                    (uint16_t)(frames > 0xFFFFU ? 0xFFFFU : frames),
+                    (int32_t)(now_ms - g_orch.rc_good_ms));
+    }
     if (link)
+    {
         g_orch.rc_seen = true;
+        g_orch.rc_good_ms = ibus_last_frame_ms();
+        g_orch.rc_good_fs_frames = ibus_failsafe_frame_count();
+    }
 
     g_orch.rc_link = link;
 }
