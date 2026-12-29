@@ -199,10 +199,25 @@ static void measure_hover(fs_descent_t *fd, const fs_descent_input_t *in,
     fd->hover_q32 += (q32(hover) - fd->hover_q32) / 65536 * fix16_div(in->dt_s, tau);
 }
 
+/* The part of the thrust that points straight up, in g.  Leaning 30 deg takes
+ * 13% more thrust just to stay level: taken as body z alone, that looks like a
+ * climb of 1.3 m/s more every second, and the descent then cut the throttle. */
+static fix16_t vertical_g(const fs_descent_t *fd, const fs_descent_input_t *in)
+{
+    if (!in->accel_is_body)
+        return lift_g(fd, in);
+    const fix16_t *a = in->accel_g;
+    fix16_t side = fix16_add(fix16_mul(a[1], fix16_sin(in->roll_deg)),
+                             fix16_mul(a[2], fix16_cos(in->roll_deg)));
+    fix16_t down = fix16_sub(fix16_mul(side, fix16_cos(in->pitch_deg)),
+                             fix16_mul(a[0], fix16_sin(in->pitch_deg)));
+    return fix16_sub(-down, fix16_div(fd->acc_err, G_CM_S2));
+}
+
 /* Climb rate: the accelerometer at once, the barometer in the long run. */
 static void track_climb(fs_descent_t *fd, const fs_descent_input_t *in)
 {
-    fix16_t acc = fix16_mul(fix16_sub(lift_g(fd, in), FIX16_ONE), G_CM_S2);
+    fix16_t acc = fix16_mul(fix16_sub(vertical_g(fd, in), FIX16_ONE), G_CM_S2);
     fd->up_cm_s = fix16_add(fd->up_cm_s, fix16_mul(acc, in->dt_s));
     if (in->baro_fresh && in->baro_new)
     {

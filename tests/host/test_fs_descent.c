@@ -208,6 +208,37 @@ static void test_no_false_climb_without_baro(void)
     }
 }
 
+/* Leaning at a constant height: no climb, although body z reads more than 1 g.
+ * With accel_is_body = false the caller has already done this (agent/nav). */
+static void test_lean_is_not_a_climb(void)
+{
+    const fix16_t lean[][2] = { { F16(30.0), 0 }, { F16(-30.0), 0 },
+                                { 0, F16(30.0) }, { F16(20.0), F16(-20.0) } };
+    for (int body = 0; body < 2; body++)
+        for (int k = 0; k < 4; k++)
+        {
+            prepare();
+            fly(HOVER, F16(0.44), 300);
+            fly(HOVER, F16(0.36), 300);
+            fd.up_cm_s = 0;
+            in.baro_fresh = false;
+            in.roll_deg = lean[k][0];
+            in.pitch_deg = lean[k][1];
+            in.accel_is_body = body;
+            fix16_t up = fix16_mul(fix16_cos(in.roll_deg), fix16_cos(in.pitch_deg));
+            fix16_t lift = body ? fix16_div(FIX16_ONE, up) : FIX16_ONE;
+            for (int i = 0; i < 1000; i++)              /* 2 s */
+            {
+                feel(lift, 0);
+                /* no sideways force: thrust alone, along body z */
+                in.throttle = fix16_mul(HOVER, lift);
+                fs_descent_learn(&fd, &in);
+            }
+            CHECK(fd.up_cm_s > F16(-3.0) && fd.up_cm_s < F16(3.0));
+            CHECK(near(fd.hover_q32, HOVER, F16(0.01)));
+        }
+}
+
 static void test_baro_direction(void)
 {
     start(true, HOVER);
@@ -449,6 +480,7 @@ int main(void)
     RUN(test_a_knock_is_not_a_takeoff);
     RUN(test_accelerometer_error);
     RUN(test_no_false_climb_without_baro);
+    RUN(test_lean_is_not_a_climb);
     RUN(test_baro_direction);
     RUN(test_baro_range_while_flying);
     RUN(test_extreme_gains);

@@ -52,7 +52,9 @@ typedef struct
     fix16_t  vs_cm_s;           /* estimated climb rate, up = positive    */
     fix16_t  vel_p;             /* throttle per (cm/s): ALT_VEL_P         */
     fix16_t  vel_i;             /* throttle per (cm/s)*s: ALT_VEL_I       */
-    fix16_t  accel_g[3];        /* low-pass filtered, body frame          */
+    fix16_t  accel_g[3];        /* low-pass filtered, see accel_is_body   */
+    bool     accel_is_body;     /* true: body axes, a lean is corrected here.
+                                 * false: [2] is already the vertical part */
     fix16_t  gyro_dps[3];
     fix16_t  roll_deg;
     fix16_t  pitch_deg;

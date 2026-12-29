@@ -1447,6 +1447,7 @@ static void fs_service(uint32_t now)
         .vel_i = g_orch.alt_hold_cfg.vel_i,
         .roll_deg = level_roll(),
         .pitch_deg = level_pitch(),
+        .accel_is_body = true,
         .throttle = g_orch.state == ORCH_STATE_ARMED ? throttle_in_use() : 0,
         .altitude_cm = alt_hold_altitude_cm(&g_orch.alt_hold),
     };
