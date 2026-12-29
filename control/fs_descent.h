@@ -14,18 +14,27 @@
  * and owns arming.  No hardware access, integers only.
  *
  *   BARO  : climb-rate PI control to -50 cm/s
- *   BLIND : barometer stale: slow throttle ramp down (never back to BARO)
+ *   BLIND : barometer stale: nothing measures height, so it must never climb.
+ *           Starts at 70% of the learned hover (91% if that was 30% too high)
+ *           and ramps down: a hard landing.  Never back to BARO.
  *
- * TOUCHDOWN needs all of these for 1 s without a break, so that no single
- * sensor can cut the motors in the air:
+ * TOUCHDOWN in BARO needs all of these for 1 s without a break, so that no
+ * single sensor can cut the motors in the air:
  *   - throttle at or below 60% of the hover reference (cannot stay up on that)
  *   - accelerometer near 1 g (a drone falling at 60% thrust reads about 0.6 g;
  *     on the ground the ground makes up the rest)
  *   - all gyro axes quiet
- *   - BARO only: climb rate near zero
+ *   - climb rate near zero
  * In BARO the throttle gets that low only through a test: asked to descend but
  * not descending, lower the throttle; if the drone starts to fall it was still
  * flying, and the throttle comes back.
+ *
+ * TOUCHDOWN in BLIND: 1 g proves nothing, a fast fall reads that too (air drag).
+ * Instead: does the accelerometer follow the throttle?  Move the throttle by 20%
+ * of hover for 0.5 s and back.  In the air the reading moves by 0.14 g or more,
+ * on the ground it does not.  Compared with the average of before and after,
+ * so that drag which grows while it falls cancels out.  Twice in a row.
+ * If this never answers, the motors stop after 15 s.
  * ========================================================================== */
 
 typedef enum
@@ -80,15 +89,20 @@ typedef struct
     uint32_t start_ms;
     int64_t  out_q32;           /* commanded throttle                     */
     int64_t  blind_q32;         /* BLIND: where the ramp is               */
-    bool     braking;           /* BLIND: stopping a climb first          */
-    uint32_t brake_ms;
+    uint32_t blind_ms;          /* BLIND: since when                      */
+    uint8_t  probe;             /* BLIND: 0 waiting, 1 throttle moved, 2 back */
+    uint32_t probe_ms;
+    fix16_t  probe_lpf;         /* thrust reading, g                      */
+    fix16_t  probe_before;
+    fix16_t  probe_during;
     int64_t  i_q32;             /* BARO: integral part                    */
     fix16_t  vs_lpf;
     fix16_t  vs_target;         /* BARO: eases in to -50 cm/s             */
-    bool     testing;           /* lowering the throttle to feel for the ground */
+    bool     testing;           /* BARO: lowering the throttle to feel for the ground
+                                 * BLIND: the first of two probes said ground */
     bool     still_timing;      /* asked to descend, but not descending   */
     uint32_t still_ms;
-    bool     ground_timing;     /* every touchdown condition holds        */
+    bool     ground_timing;     /* BARO: every touchdown condition holds  */
     uint32_t ground_ms;
 
     bool     stick_seen;

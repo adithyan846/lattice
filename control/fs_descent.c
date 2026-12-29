@@ -16,7 +16,6 @@
 #define LEARN_ACC_MIN           F16(0.3)        /* less thrust tells nothing   */
 #define G_CM_S2                 F16(980.7)
 #define UP_GAIN                 F16(0.0225)     /* per sample of 45 ms: 2 s    */
-#define UP_FORGET_S             F16(8.0)        /* no barometer: see fs_descent_learn */
 #define ACC_ERR_GAIN            F16(0.0028)     /* slow: found on the ground first */
 #define ACC_ERR_GROUND_S        F16(1.0)        /* average of the last second  */
 #define ACC_ERR_MAX             F16(60.0)       /* cm/s^2, 6%                  */
@@ -25,17 +24,14 @@
 #define DESCENT_VS_CM_S         F16(-50.0)
 #define DESCENT_EASE            F16(25.0)       /* cm/s per s: reach it in 2 s */
 #define SLEW_PER_S              F16(0.5)        /* fastest throttle change     */
-#define BLIND_START             F16(0.97)       /* x hover: must not go up again */
-#define BLIND_RAMP_PER_S        F16(0.01)
+#define BLIND_START             F16(0.70)       /* x hover: 0.91 if hover was learned
+                                                 * 30% too high, so it still sinks */
+#define BLIND_RAMP_PER_S        F16(0.03)
 #define FLY_MIN                 F16(0.88)       /* x hover, while flying: a noisy
                                                  * barometer cannot make it drop */
 #define FLY_MIN_CLIMBING        F16(0.70)       /* x hover, to stop a climb    */
 #define CLIMBING_VS_CM_S        F16(50.0)
 #define FLY_MAX                 F16(1.25)       /* x hover                     */
-#define BLIND_START_MIN         F16(0.90)       /* x hover, BARO -> BLIND      */
-#define BRAKE                   F16(0.70)       /* x hover, blind and climbing */
-#define BRAKE_VS_CM_S           F16(-20.0)      /* until it clearly goes down  */
-#define BRAKE_MAX_MS            4000U           /* accelerometer drift adds up */
 #define FLOOR                   F16(0.50)       /* x hover, while testing      */
 #define FLOOR_ABS               F16(0.08)       /* attitude control stops at 0.05 */
 #define I_LIMIT_Q32             ((int64_t)F16(0.10) << 16)
@@ -61,8 +57,17 @@
 #define GROUND_VS_CM_S          F16(25.0)
 #define GROUND_MS               1000U
 
+/* The same question without a barometer: does thrust move the reading? */
+#define PROBE_BELOW             F16(0.72)       /* x hover                     */
+#define PROBE_STEP              F16(0.20)       /* x hover                     */
+#define PROBE_WAIT_MS           700U            /* quiet this long first       */
+#define PROBE_MS                500U            /* moved, and back again       */
+#define PROBE_LPF_RATE          F16(10.0)       /* 1 / 0.1 s                   */
+#define PROBE_GROUND_G          F16(0.07)       /* half of the least seen flying */
+
 /* Limits */
 #define MAX_TIME_MS             60000U
+#define BLIND_MAX_MS            15000U          /* 30 m take at most 7 s       */
 #define MAX_TILT_DEG            F16(60.0)
 #define STICK_MATCH             F16(0.03)
 #define DT_MAX_S                F16(0.02)
@@ -239,11 +244,6 @@ void fs_descent_learn(fs_descent_t *fd, const fs_descent_input_t *in)
     }
 
     track_climb(fd, in);
-    /* Nothing corrects it without a barometer: a small accelerometer error would
-     * add up to a false climb of many m/s.  Trust only the last seconds. */
-    if (!in->baro_fresh)
-        fd->up_cm_s = fix16_sub(fd->up_cm_s,
-                                fix16_mul(fd->up_cm_s, fix16_div(in->dt_s, UP_FORGET_S)));
     notice_takeoff(fd, in);
     if (!fd->flying)
     {
@@ -260,13 +260,16 @@ void fs_descent_learn(fs_descent_t *fd, const fs_descent_input_t *in)
                   fd->learn_s > LEARN_MIN_S ? fd->learn_s : LEARN_MIN_S);
 }
 
-static void go_blind(fs_descent_t *fd, uint32_t now_ms, int64_t from_q32)
+static void go_blind(fs_descent_t *fd, uint32_t now_ms)
 {
     fd->mode = FS_DESCENT_BLIND;
-    fd->blind_q32 = from_q32;
-    fd->braking = fd->flying;
-    fd->brake_ms = now_ms;
+    fd->blind_q32 = of_hover(fd, BLIND_START);
+    fd->blind_ms = now_ms;
+    fd->probe = 0;
+    fd->probe_lpf = 0;
     fd->testing = false;
+    fd->still_timing = false;
+    fd->ground_timing = false;
 }
 
 void fs_descent_start(fs_descent_t *fd, uint32_t now_ms, fix16_t throttle,
@@ -275,10 +278,7 @@ void fs_descent_start(fs_descent_t *fd, uint32_t now_ms, fix16_t throttle,
     if (fd->hover_q32 == 0)
         fd->hover_q32 = q32(throttle);
 
-    if (baro_fresh)
-        fd->mode = FS_DESCENT_BARO;
-    else
-        go_blind(fd, now_ms, of_hover(fd, BLIND_START));
+    fd->mode = FS_DESCENT_BARO;
     fd->start_ms = now_ms;
     fd->out_q32 = q32(throttle);
     fd->i_q32 = 0;
@@ -288,6 +288,8 @@ void fs_descent_start(fs_descent_t *fd, uint32_t now_ms, fix16_t throttle,
     fd->still_timing = false;
     fd->ground_timing = false;
     fd->stick_seen = false;
+    if (!baro_fresh)
+        go_blind(fd, now_ms);
 }
 
 void fs_descent_stop(fs_descent_t *fd)
@@ -359,6 +361,74 @@ static void update_baro(fs_descent_t *fd, const fs_descent_input_t *in, fix16_t 
     fd->out_q32 = slew(fd->out_q32, clamp64(want, lo, hi), SLEW_PER_S, dt);
 }
 
+static bool gyros_quiet(const fs_descent_input_t *in)
+{
+    for (int i = 0; i < 3; i++)
+        if (abs_fix(in->gyro_dps[i]) >= GROUND_GYRO_DPS)
+            return false;
+    return true;
+}
+
+/* Feel for the ground without a barometer, see fs_descent.h.  True: landed. */
+static bool probe_ground(fs_descent_t *fd, const fs_descent_input_t *in, fix16_t dt)
+{
+    fix16_t lift = lift_g(fd, in);
+    if (fd->probe_lpf == 0)
+        fd->probe_lpf = lift;
+    fd->probe_lpf = fix16_add(fd->probe_lpf, fix16_mul(fix16_mul(PROBE_LPF_RATE, dt),
+                                                       fix16_sub(lift, fd->probe_lpf)));
+    bool quiet = gyros_quiet(in);
+
+    if (fd->probe == 0)
+    {
+        bool ready = quiet && fd->out_q32 <= of_hover(fd, PROBE_BELOW);
+        if (held_for(ready, &fd->still_timing, &fd->still_ms, in->now_ms, PROBE_WAIT_MS))
+        {
+            fd->probe = 1;
+            fd->probe_ms = in->now_ms;
+            fd->probe_before = fd->probe_lpf;
+        }
+        return false;
+    }
+    if (!quiet)                                 /* disturbed: that tells nothing */
+    {
+        fd->probe = 0;
+        fd->still_timing = false;
+        fd->testing = false;
+        return false;
+    }
+    if ((uint32_t)(in->now_ms - fd->probe_ms) < PROBE_MS)
+        return false;
+    fd->probe_ms = in->now_ms;
+    if (fd->probe == 1)
+    {
+        fd->probe = 2;
+        fd->probe_during = fd->probe_lpf;
+        return false;
+    }
+
+    fix16_t around = fix16_add(fd->probe_before, fd->probe_lpf) / 2;
+    bool ground = abs_fix(fix16_sub(around, fd->probe_during)) < PROBE_GROUND_G;
+    bool again = ground && fd->testing;
+    fd->testing = ground;
+    fd->probe = 0;
+    fd->still_timing = false;
+    return again;
+}
+
+static bool update_blind(fs_descent_t *fd, const fs_descent_input_t *in, fix16_t dt)
+{
+    if (fd->probe == 0)
+        fd->blind_q32 = slew(fd->blind_q32, floor_q32(fd), BLIND_RAMP_PER_S, dt);
+
+    int64_t goal = fd->blind_q32;
+    int64_t step = of_hover(fd, PROBE_STEP);
+    if (fd->probe == 1)                         /* up only if there is no room below */
+        goal += goal - step < q32(FLOOR_ABS) ? step : -step;
+    fd->out_q32 = slew(fd->out_q32, goal, SLEW_PER_S, dt);
+    return probe_ground(fd, in, dt);
+}
+
 fs_descent_result_t fs_descent_update(fs_descent_t *fd, const fs_descent_input_t *in)
 {
     if (fd->mode == FS_DESCENT_OFF)
@@ -376,39 +446,25 @@ fs_descent_result_t fs_descent_update(fs_descent_t *fd, const fs_descent_input_t
     bool near_1g = accel_between(in->accel_g, GROUND_ACC_MIN_SQ, GROUND_ACC_MAX_SQ);
 
     if (fd->mode == FS_DESCENT_BARO && !in->baro_fresh)
-    {
-        /* Carry on from the throttle that was working, if it is plausible. */
-        go_blind(fd, in->now_ms,
-                 clamp64(fd->out_q32, of_hover(fd, BLIND_START_MIN), of_hover(fd, BLIND_START)));
-    }
+        go_blind(fd, in->now_ms);
 
     track_climb(fd, in);
     notice_takeoff(fd, in);
 
-    if (fd->mode == FS_DESCENT_BARO)
+    if (fd->mode == FS_DESCENT_BLIND)
     {
-        update_baro(fd, in, dt, near_1g);
+        if ((uint32_t)(in->now_ms - fd->blind_ms) >= BLIND_MAX_MS)
+            return FS_DESCENT_TIME_LIMIT;
+        bool landed = update_blind(fd, in, dt);
+        fd->out_q32 = clamp64(fd->out_q32, q32(FLOOR_ABS), q32(FIX16_ONE));
+        return landed ? FS_DESCENT_TOUCHDOWN : FS_DESCENT_RUNNING;
     }
-    else if (fd->braking)
-    {
-        /* Nothing else would stop a climb at hover throttle for many seconds. */
-        fd->braking = fd->up_cm_s > BRAKE_VS_CM_S &&
-                      (uint32_t)(in->now_ms - fd->brake_ms) < BRAKE_MAX_MS;
-        fd->out_q32 = slew(fd->out_q32, of_hover(fd, BRAKE), SLEW_PER_S, dt);
-    }
-    else
-    {
-        fd->blind_q32 = slew(fd->blind_q32, floor_q32(fd), BLIND_RAMP_PER_S, dt);
-        fd->out_q32 = slew(fd->out_q32, fd->blind_q32, SLEW_PER_S, dt);
-    }
+
+    update_baro(fd, in, dt, near_1g);
     fd->out_q32 = clamp64(fd->out_q32, q32(FLOOR_ABS), q32(FIX16_ONE));
 
-    bool ground = near_1g && fd->out_q32 <= of_hover(fd, GROUND_THROTTLE);
-    for (int i = 0; i < 3; i++)
-        ground = ground && abs_fix(in->gyro_dps[i]) < GROUND_GYRO_DPS;
-    if (fd->mode == FS_DESCENT_BARO)
-        ground = ground && abs_fix(fd->vs_lpf) < GROUND_VS_CM_S;
-
+    bool ground = near_1g && fd->out_q32 <= of_hover(fd, GROUND_THROTTLE) &&
+                  gyros_quiet(in) && abs_fix(fd->vs_lpf) < GROUND_VS_CM_S;
     if (held_for(ground, &fd->ground_timing, &fd->ground_ms, in->now_ms, GROUND_MS))
         return FS_DESCENT_TOUCHDOWN;
 

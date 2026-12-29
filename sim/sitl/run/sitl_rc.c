@@ -356,6 +356,9 @@ static void check_case(const rc_case_t *c, const result_t *r)
         if (c->steady)
             check(r->max_alt - r->alt_at_loss < 0.10, "climbed after the loss, m",
                   r->max_alt - r->alt_at_loss, "< 0.10");
+        if (c->steady)
+            check(r->t_disarm < 15.0, "touchdown found before the 15 s limit, s",
+                  r->t_disarm, "< 15");
         return;
     }
     check(r->alt_at_loss > 4.0, "height at the loss, m", r->alt_at_loss, "> 4");
