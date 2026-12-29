@@ -230,6 +230,35 @@ static void test_bias_is_learned(void)
     CHECK(err_vel(0, 2) < 0.06);
 }
 
+/* Constant bias, learned at yaw 0, then a 90 deg turn with no GPS to help.
+ * A bias kept in the earth frame would now point the wrong way. */
+static void test_bias_after_90deg_yaw(void)
+{
+    double b[3];
+    sim_start(5000);
+    S.accel_bias[0] = 0.30; S.accel_bias[1] = -0.10;
+    sim_run(60);
+    for (int i = 0; i < 3; i++) b[i] = S.est.bias_q32[i] / 4294967296.0;
+    CHECK(fabs(b[0] - 0.30) < 0.02 && fabs(b[1] + 0.10) < 0.02 && fabs(b[2]) < 0.02);
+    double before = err_vel(0, 1);
+    S.yaw = 90;
+    for (int n = 0; n < 500; n++) sim_tick();
+    double after = err_vel(0, 1);
+    printf("       bias true +0.300 -0.100  learned %+.3f %+.3f m/s2; velocity error"
+           " %.3f -> %.3f m/s, 1 s after a 90 deg yaw\n", b[0], b[1], before, after);
+    CHECK(after < 0.03);                /* earth-frame bias: 0.45 m/s */
+}
+
+/* A larger error is not a sensor bias: stop at 0.5 m/s^2 per axis. */
+static void test_bias_is_limited(void)
+{
+    sim_start(5000);
+    S.accel_bias[0] = 1.0; S.accel_bias[1] = -1.0;
+    sim_run(60);
+    CHECK_EQ(S.est.bias_q32[0], (int64_t)1 << 31);
+    CHECK_EQ(S.est.bias_q32[1], -((int64_t)1 << 31));
+}
+
 static void test_longitude_and_clock_wrap(void)
 {
     sim_start(0xFFFFFFFFU - 9999U);     /* ms clock wraps after 10 s */
@@ -694,6 +723,8 @@ int main(void)
     RUN(test_acceleration_direction);
     RUN(test_delay_is_compensated);
     RUN(test_bias_is_learned);
+    RUN(test_bias_after_90deg_yaw);
+    RUN(test_bias_is_limited);
     RUN(test_longitude_and_clock_wrap);
     RUN(test_long_delay_not_corrected_twice);
     RUN(test_starts_only_after_consistent_fixes);
