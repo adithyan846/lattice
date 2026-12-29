@@ -684,6 +684,16 @@ static void test_nobody_at_the_sticks(void)
     I.altitude_ok = false;
     step(DT);
     CHECK_EQ(O.mode, MODE_STABILISE);
+
+    fly();                                          /* the switch counts as well */
+    I.radio_ok = false;
+    step(100);
+    I.radio_ok = true;
+    step(600);
+    set_mode(MODE_ALT_HOLD);
+    I.altitude_ok = false;
+    step(DT);
+    CHECK_EQ(O.mode, MODE_STABILISE);
 }
 
 static void test_ground_contact(void)
