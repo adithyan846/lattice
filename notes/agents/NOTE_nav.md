@@ -1,6 +1,6 @@
 # Note: position hold, mission, return to launch, landing
 
-**Branch / last commit:** `agent/nav`, code and tests at `dda0c92`, later only this note
+**Branch / last commit:** `agent/nav`, last commits: radio-loss RTL and its tests, then this note
 **Status:** module done, tested on the PC and in the simulator. Not connected to the
 flight build. NOT tested on the board. The 3 m target is **not met in every run** (section 6).
 
@@ -24,10 +24,32 @@ place, fly to places and come home, and must stop doing so when a sensor is lost
 |---|---|
 | GPS or heading | level, keep height 5 s, then land. **It drifts with the wind.** If both return: stop and hold there, but still land |
 | Height | stop here, land with `fs_descent` without barometer, lean 5 deg at most |
-| Radio | mission and RTL go on; if the pilot was steering: land |
-| Does not arrive in time | mission -> RTL; RTL -> land |
+| Radio, in hold, mission or altitude hold | level for 1 s, then RTL. If position, heading, height or home is missing: failsafe descent |
+| Radio, in RTL or landing | goes on |
+| Radio, pilot just took over and nav still has the throttle | level 5 s, then land |
+| Waypoint not reached in time | RTL |
 
-**Pilot:** roll or pitch stick over 3 deg, or throttle moved by 10%, takes over at once. The
+**Radio back:** RTL goes on, even if the radio returns within the first second. It ends when
+the pilot turns the mode switch or moves a stick. Turning the switch while the radio was
+away, or a stick that is not centred, counts at the moment the radio returns.
+
+**RTL limits.** At either one the drone stops, holds 5 s and lands where it is:
+
+| Limit | Value | Fault |
+|---|---|---|
+| Time, climb and flight together | 60 s + 1 s per metre + 2 s per metre of climb, at most 300 s | `SLOW` |
+| Distance from home | 500 m, plus 20 m for GPS error and wind | `FAR` |
+
+An RTL command from farther away is refused (`NAV_ERR_FAR`), and so are waypoints beyond
+500 m (it was 2000 m), because RTL could not bring the drone back. Hold and mission are
+refused without a radio. The numbers are my choice: set them for your battery.
+
+**Failsafe descent** here means: level (or over one place if the position is good), 1 m/s
+down, and `fs_descent` for the last 10 m. `fs_descent` alone stops the motors after 60 s,
+from above 30 m still in the air (`NOTE_failsafe.md`).
+
+**Pilot:** roll or pitch stick over 3 deg, throttle moved by 10%, or the mode switch turned
+takes over at once. The
 throttle follows when the stick meets it, so it does not jump. Yaw is always the pilot's.
 Nav never comes back by itself.
 
@@ -35,7 +57,7 @@ Nav never comes back by itself.
 - `control/nav.c/.h`: the module, integers only. `nav_update()` every tick, works every 10 ms.
 - `sim/sitl/sim_plant.c/.h`: wind and gusts. `sim_gps_compass.c/.h`: GPS (5 Hz, 120 ms late,
   about 1 m of slow wander) and compass (47 ms late).
-- `sim/sitl/run/sitl_nav.c`, `run_nav.sh`: the simulator-only hook and 138 scenarios.
+- `sim/sitl/run/sitl_nav.c`, `run_nav.sh`: the simulator-only hook and 220 scenarios.
   `sitl_main.c`, `sitl.h`, `build.sh`: call and build them.
 - `tests/host/test_nav.c` and `Makefile`: unit tests.
 - `orchestrator.c`: **not touched**.
@@ -60,15 +82,17 @@ Nav never comes back by itself.
 ## 6. Tested
 - `make clean && make && make test-host`: all pass, 35 warnings before and after, none in
   nav. RAM 168,544 B before and after, because the linker drops nav. Connected, it adds
-  10.6 KB of code and 664 B of data, plus `pos_est` (992 B of data and its code).
-- `test_nav`: 606,524 checks, 0 failed. 28 deliberate bugs in `nav.c`: all noticed.
-- `run_nav.sh 1`: 138 of 138 pass. `run_nav.sh 20`: **31 of 2760 runs fail**, all on the
-  3 m limit:
+  11.6 KB of code and 680 B of data, plus `pos_est` (992 B of data and its code).
+- `test_nav`: 606,772 checks, 0 failed. 50 deliberate bugs in `nav.c`: all noticed.
+- `run_nav.sh 1`: 218 of 218 pass, plus 2 known failures. `run_nav.sh 20`: **39 of 4360 runs
+  fail**, all on the 3 m limit, plus the known ones (20 of 20 each):
 
 | | Runs over 3 m | Worst |
 |---|---|---|
 | Hold, each wind / heading case | 1 of 20 | 3.40 m |
 | RTL touchdown, each wind / heading case | 1 of 20 | 3.30 m |
+| Radio lost in hold, mission, altitude hold: touchdown at home | 0 of 20 | |
+| Radio lost during RTL: touchdown | up to 1 of 20 | 3.30 m |
 | Mission, each wind / heading case | 0 of 20 | |
 | Mission, GPS away for 0.6 s, 6 m/s and gusts | 1 of 20 | 3.46 m |
 
@@ -76,13 +100,16 @@ Nav never comes back by itself.
   3.6 m between storing the place and the end. Nav stayed about 1.3 m or less from where it
   believed the target was. Better gains cannot fix that. The limit was not changed.
 - Height within 1 m, every waypoint held 5 s, lean <= 15 deg, no throttle jump, motors
-  stopped after landing: no failure in the 2760 runs.
+  stopped after landing: no failure in the 4360 runs.
 - Older simulator tests: output identical to the code before this branch. `run_checks.sh`
   still fails the four cases listed in `NOTE_attfix.md` (`yawhold_*`, `linklost_turn30_*`).
 
 **Test changes to know about.** The lasting GPS jump was 8 m at first and failed: `pos_est`
-accepts it and the drone follows. The scenario now uses 15 m, which is detected. **The 8 m
-case is still unsolved.** A new wind-up unit test first had a wrong 5 deg limit (its drone
+accepts it and the drone follows. `shift` now uses 15 m, which is detected. **The 8 m case
+is still unsolved** and stays in `run_nav.sh` as `shift8`, marked KNOWN: it is counted apart,
+and the script fails if it suddenly passes or if any other check fails in it. After a lost
+radio, the throttle step in altitude hold is counted from nav's first tick: the existing
+altitude hold makes steps of up to 0.06 by itself. A new wind-up unit test first had a wrong 5 deg limit (its drone
 never moves); it now checks the integral itself. Touchdown speed without a barometer is
 printed, not checked (next section).
 
@@ -91,7 +118,9 @@ printed, not checked (next section).
   touching down at about 6 m/s sideways. It will probably tip over. The pilot must take over.
 - **Barometer lost: hard landing, 3 to 4.2 m/s.** That is `fs_descent`'s blind descent. It
   then stands up to 18 s with props turning and up to 5 deg of lean.
-- A lasting GPS shift under about 8 m is not noticed by anything on board.
+- A lasting GPS shift under about 8 m is not noticed by anything on board (`shift8`).
+- Altitude hold without GPS, radio lost, 3 m/s wind: it drifted 69 m and landed at 3.5 m/s
+  sideways. The descent has no position to hold.
 - GPS noise is assumed, not measured. Log the real module standing still for 10 min first.
 - The simulator has no gust torque, no ground effect and no magnetic field from the motors.
 - Time per tick on the board. Nav has a second `fs_descent`, square roots and 64-bit
@@ -111,8 +140,12 @@ printed, not checked (next section).
 4. `use_attitude`: replace roll and pitch, keep the pilot's yaw. `use_throttle`: replace the
    throttle. `stop_motors`: `set_state(ORCH_STATE_DISARMED)`, as `fs_service()` does.
 5. Refuse altitude hold while `mode != NAV_OFF`, and switch it off when a command starts.
-6. Only one landing at a time: link loss with nav off -> today's `fs_start()`. With nav on ->
-   nav goes on. **Your decision:** should link loss during hold start RTL?
+6. Only one of the two may act on a lost radio. `alt_hold` = altitude hold engaged,
+   `mode_switch` = its position. Call `nav_update()` **before** the link-loss branch of
+   `rc_service()` acts: if nav then has `mode != NAV_OFF`, do not call `fs_start()`; just
+   switch altitude hold off. Flying by hand without altitude hold stays with `fs_start()`.
+   When the radio returns, do not turn the present switch position into a command: only a
+   turn of the switch is one.
 7. Copy `mission_item_t` to `nav_item_t` field by field (same fields and units).
 8. Send mode, step, fault and every refused command to the ground station.
 
