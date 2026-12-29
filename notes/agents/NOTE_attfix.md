@@ -5,7 +5,8 @@
 > 38 deg of false pitch in 10 s. With the old 0.98 it was 1 deg.
 
 **Branch / last code commit:** `agent/attfix`, `7f0ab0c`, on top of `agent/rc-failsafe` (`baa012d`)
-**Status:** waiting for a board test, and for one decision (section 7, first point)
+**Status:** estimate fixed, waiting for a board test. `yawhold_right` and `yawhold_left`
+are known failures: see section 7
 
 ## 1. The problem, in two sentences
 The filter added up the roll and pitch gyros as if they were the roll and pitch
@@ -73,7 +74,7 @@ gave 1 deg of error. Only a quaternion filter removes this limit.
 - `make test-host`: all pass. With the sign of `gz` flipped, or `gz` left out of
   `pitch_rate`, 28 checks of the new test fail.
 - `run_checks.sh`: `rollhold` and all 13 radio-link scenarios pass with the same
-  summary lines as before. `yawhold_*` fail the one check above, so **it exits with 1**.
+  summary lines as before. `yawhold_*` fail the one check above (known, section 7), so **it exits with 1**.
 - `run_seeds.sh 50`: 600 of 600 pass. `run_takeoff.sh 5`: 1920 of 1920 pass.
 - `default`, `althold`, `barofault`: same errors as before. Self test: `ok` and `armon`
   end fit to fly; `norc`, `noimu`, `zup` end not fit. `gcs_sim` was only built.
@@ -90,13 +91,51 @@ the log keeps 1 sample in 5, has no accelerometer data, loses 3 s at 158 s, and 
 roll and pitch come from the old filter, so there is no truth to compare with. The
 replay program was a throwaway and is not in the repo.
 
-## 7. NOT tested, or uncertain
-- **Decision needed: `yawhold_*` still fail on true pitch.** Trials in a scratch copy:
-  without the accelerometer the estimate error is 0.08 deg, so the new maths is not the
-  cause. About 3 deg is the accelerometer reading "level" in flight. The other 3 is the
-  angle loop: it only reacts to an error, and holding a roll in a turn needs a steady
-  pitch rate. Adding `yaw_rate * sin(roll)` to the pitch rate setpoint gave 3.1 deg.
-  That is a control change, so I did not make it and did not raise the limit.
+## 7. Known failures, and the control change for later
+| Scenario | Failing check | Value | Limit |
+|---|---|---|---|
+| `yawhold_right` | largest true pitch | 6.02 deg | 5 |
+| `yawhold_left` | largest true pitch | 6.01 deg | 5 |
+
+**Reason:** not the new maths. In a scratch copy without the accelerometer the estimate
+error was 0.08 deg. About 3 deg is the accelerometer reading "level" in flight. The other
+3 is the angle loop: it only acts on an error, but holding a tilt in a turn needs a steady
+rate. The user decided to keep the limit at 5 and leave these failing until the control
+change is made. Until then `run_checks.sh` exits with 1; any *other* FAIL is new.
+
+**How to do it later** (the user writes this code): add the rate that cancels the yaw
+coupling to the rate setpoints, after `angle_update()` and before `pid_update()`.
+With r = yaw rate about the drone's own z axis:
+
+| Axis | Add to its rate setpoint | Needed when | Size at 60 deg/s |
+|---|---|---|---|
+| Pitch | `+ r * tan(roll)` | rolled | +10.6 deg/s at 10 deg of roll |
+| Roll | `- r * tan(pitch) / cos(roll)` | pitched | -10.6 deg/s at 10 deg of pitch |
+
+**Both axes need it.** With gain 3, 10.6 deg/s missing is a 3.5 deg error on either axis.
+`yawhold_*` only roll, so they cannot show the roll half: add a scenario that holds
+pitch while yawing, both ways. The table is exact for holding an angle. While the angles
+also change, solve the two equations in section 4 for `gx` and `gy`.
+An earlier trial used `yaw_rate * sin(roll)`; that is right only for a yaw rate about
+the vertical, and at 45 deg it is 30% too small.
+
+**Use the measured yaw rate** (`gz` after the 40 Hz filter), not the commanded one. The
+tilt moves because the drone really turns, whatever the stick says. In the 19 Dec log,
+161-185 s, the command never passed 25 deg/s but the drone reached 45, up to 34 deg/s
+apart. In the crash: 3 commanded, 474 measured. The command would be smoother and
+about 4 ms earlier, but wrong when yaw lags, saturates or is pushed by wind.
+The price is that gyro noise reaches pitch and roll, scaled by tan(angle): 0.18 at
+10 deg, 1.0 at 45. If motors get rough, compare again.
+
+Watch out for:
+- Use the estimate **without** level trim (`g_orch.attitude`): the gyro has the IMU's axes.
+- Hold tan() near vertical, and limit the summed setpoint to the 90 deg/s of the angle loop.
+  In a spin like the crash the term alone is 84 deg/s at 10 deg of roll.
+- It also acts during a link-loss descent, so rerun every failsafe scenario.
+- Only `sin(roll)` with the *commanded* rate was tried: true pitch 6.0 -> 3.1 deg.
+  The version described here has **not** been simulated.
+
+## 8. NOT tested, or uncertain
 - **The failsafe scenarios never yaw.** They show nothing got worse, not how a link loss
   in a turn behaves.
 - **NOT tested on the board**, including the speed there. Vibration is not simulated.
@@ -110,7 +149,7 @@ replay program was a throwaway and is not in the repo.
    Expect roll near 0 and pitch near -20 (nose down). Repeat nose-left: pitch near +20.
 4. Watch "tick" in the app: well below 2000 us.
 
-## 8. Three questions for you
+## 9. Three questions for you
 1. The drone is pitched 20 deg nose up and yaws 90 deg to the right about its own z
    axis. What are roll and pitch now, and with which sign?
 2. Why did changing alpha from 0.98 to 0.9995 make an old error much bigger?
