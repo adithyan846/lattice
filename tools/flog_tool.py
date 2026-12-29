@@ -327,13 +327,16 @@ def cmd_erase(board, args):
     print("erasing, about 40 s: keep the board powered and disarmed")
     end = time.monotonic() + 180
     while time.monotonic() < end:
-        time.sleep(3)
+        time.sleep(2)
+        # One short read: each waits for the sector being erased.  The first
+        # sector is erased last.
+        if board.read(LOG_START, HEADER) != b"\xff" * HEADER:
+            continue
         logs, free, foreign = board.logs()
-        print(f"\r  {free * 100 // (LOG_END - LOG_START):3d} % free", end="", flush=True)
         if free == LOG_END - LOG_START:
-            print("\ndone")
+            print("done")
             return 0
-    print("\nNOT finished. Was it armed or recording? Try again.")
+    print("NOT finished. Was it armed or recording? Try again.")
     return 1
 
 
