@@ -4,7 +4,8 @@
 # Exits non-zero if one fails.  Details of one:  ./sim/sitl/run/sitl linklost
 sh sim/sitl/run/build.sh >/dev/null || exit 1
 bad=0
-for s in rollhold linklost linklost_baro linklost_ground linkback_on linkback_off \
+for s in rollhold yawhold_right yawhold_left \
+         linklost linklost_baro linklost_ground linkback_on linkback_off \
          linklost_fsframes linklost_stuckbaro linklost_tilted linklost_climb \
          linklost_climb_baro linklost_althold linklost_twice linklost_imu; do
     if out=$(./sim/sitl/run/sitl $s 2>&1 >/dev/null); then
