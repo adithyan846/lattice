@@ -1,0 +1,151 @@
+diff --git a/app/src/main.c b/app/src/main.c
+index 2022138..edb2b8c 100644
+--- a/app/src/main.c
++++ b/app/src/main.c
+@@ -39,6 +39,7 @@
+ #include "param_store.h"
+ #include "tune_link.h"
+ #include "events.h"
++#include "flog.h"
+ 
+ #define APP_LED_PERIOD_MS       500U
+ #define APP_LED_FAULT_MS        100U    /* fast blink = not safe to fly */
+@@ -113,6 +114,7 @@ int main(void)
+     gcs_link_init();
+     params_init();          /* after orchestrator_init: records the defaults */
+     param_store_boot_load();/* then the values saved in the board's flash   */
++    flog_init();            /* finds the end of the earlier flight logs      */
+     {
+         pstore_info_t si;
+         param_store_info(&si);
+@@ -127,6 +129,9 @@ int main(void)
+         orchestrator_step();
+         gcs_link_service();
+         tune_link_service();
++        if (tune_link_take_log_erase())
++            (void)flog_erase_all();
++        flog_service();
+ 
+         uint32_t now_ms = (uint32_t)hal_time_ms();
+ 
+diff --git a/app/src/tune_link.c b/app/src/tune_link.c
+index 7644b85..b686494 100644
+--- a/app/src/tune_link.c
++++ b/app/src/tune_link.c
+@@ -106,6 +106,7 @@ enum
+     TL_MAVLINK_ON   = 0x8D,
+     TL_FLASH_INFO   = 0x90,
+     TL_FLASH_READ   = 0x91,
++    TL_FLOG_ERASE   = 0x92,
+ };
+ 
+ /* ACK status for LEVEL_CAL (id 0 = start reply, id 1 = result) */
+@@ -146,6 +147,7 @@ static struct
+ {
+     bool     initialised;
+     bool     not_safe;              /* self-test failed: no flight control */
++    bool     log_erase;             /* TL_FLOG_ERASE waits for main.c */
+     bool     starting;              /* self-test still running              */
+     uint8_t  startup_step;          /* which check (1 ESC .. 6 motors, 7 done) */
+     uint8_t  fail_mask;             /* TL_FAIL_* of the self-test           */
+@@ -551,7 +553,14 @@ static void send_store_status(void)
+ 
+ static void handle_frame(uint8_t type, const uint8_t *p, uint8_t len)
+ {
+-    /* Flash diagnostics are read-only: allowed in every state. */
++    /* Not while armed: the flight log keeps the chip busy, and a read would
++     * wait for it inside the 500 Hz loop. */
++    if ((type == TL_FLASH_INFO || type == TL_FLASH_READ) && orchestrator_is_armed())
++    {
++        (void)send_ack(type, (uint8_t)PARAM_ERR_ARMED, 0);
++        return;
++    }
++    /* Flash diagnostics are read-only: allowed in every other state. */
+     if (type == TL_FLASH_INFO) { flash_info(); return; }
+     if (type == TL_FLASH_READ) { flash_read(p, len); return; }
+ 
+@@ -696,6 +705,11 @@ static void handle_frame(uint8_t type, const uint8_t *p, uint8_t len)
+         break;
+     }
+ 
++    case TL_FLOG_ERASE:
++        g.log_erase = !orchestrator_is_armed();
++        (void)send_ack(type, g.log_erase ? 0U : (uint8_t)PARAM_ERR_ARMED, 0);
++        break;
++
+     case TL_STORE_GET:
+         send_store_status();
+         break;
+@@ -848,6 +862,13 @@ void tune_link_init(void)
+     g.initialised = true;
+ }
+ 
++bool tune_link_take_log_erase(void)
++{
++    bool wanted = g.log_erase;
++    g.log_erase = false;
++    return wanted;
++}
++
+ void tune_link_set_not_safe(uint8_t fail_mask)
+ {
+     g.starting = false;
+diff --git a/app/src/tune_link.h b/app/src/tune_link.h
+index 34de6dc..2e578fb 100644
+--- a/app/src/tune_link.h
++++ b/app/src/tune_link.h
+@@ -133,6 +133,9 @@ void tune_link_set_running(void);
+  * answer PING, refuse everything else.  Call after tune_link_init(). */
+ void tune_link_set_not_safe(uint8_t fail_mask);
+ 
++/* True once after the USB tool asked to erase the flight logs (0x92). */
++bool tune_link_take_log_erase(void);
++
+ /* Once per main-loop pass.  Never blocks. */
+ void tune_link_service(void);
+ 
+diff --git a/tests/host/test_tune_link.c b/tests/host/test_tune_link.c
+index 66ee13e..d12de72 100644
+--- a/tests/host/test_tune_link.c
++++ b/tests/host/test_tune_link.c
+@@ -332,6 +332,33 @@ static void test_usb_port(void)
+     CHECK(!tune_link_usb_active());
+ }
+ 
++static void test_flight_log_commands(void)
++{
++    frame_t f[16];
++    const uint8_t rd[5] = { 0, 0, 0x08, 0, 16 };
++    int saved = g_fake_orch.state;
++    for (int armed = 0; armed < 2; armed++)
++    {
++        g_fake_orch.state = armed ? ORCH_STATE_ARMED : ORCH_STATE_DISARMED;
++        const uint8_t cmd[3] = { 0x90, 0x91, 0x92 };
++        for (int c = 0; c < 3; c++)
++        {
++            fake_uart_tx_clear(UART_USB);
++            h_send(UART_USB, cmd[c], rd, cmd[c] == 0x91 ? 5 : 0);
++            for (int i = 0; i < 20; i++) { fake_time_advance_ms(2); tune_link_service(); }
++            int n = h_frames(UART_USB, f, 16, NULL);
++            const frame_t *ack = h_find(f, n, T_ACK);
++            const frame_t *data = h_find(f, n, cmd[c] == 0x90 ? 0x20 : 0x21);
++            if (armed)              { CHECK(ack && ack->p[0] == cmd[c] && ack->p[1] == 2); CHECK(!data); }
++            else if (cmd[c] == 0x92) CHECK(ack && ack->p[0] == 0x92 && ack->p[1] == 0);
++            else                     CHECK(data != NULL);
++        }
++        CHECK_EQ(tune_link_take_log_erase(), !armed);
++        CHECK(!tune_link_take_log_erase());
++    }
++    g_fake_orch.state = saved;
++}
++
+ int main(void)
+ {
+     fake_uart_reset();
+@@ -355,5 +382,6 @@ int main(void)
+     RUN(test_althold_heartbeat_and_event);
+     RUN(test_events_replay);
+     RUN(test_usb_port);
++    RUN(test_flight_log_commands);
+     TEST_MAIN_END();
+ }
