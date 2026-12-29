@@ -190,7 +190,8 @@ void heading_update(heading_t *h, const heading_input_t *in,
     }
 
     /* A tick or two without attitude: catch up afterwards.  Longer: lost. */
-    if (dt_us > GAP_MAX_US || h->pending_us + dt_us > GAP_MAX_US)
+    if (dt_us > GAP_MAX_US || h->pending_us + dt_us > GAP_MAX_US ||
+        (h->running && (uint32_t)(now_ms - h->last_tick_ms) > GAP_MAX_MS))
     {
         lose(h);
         dt_us = 0;

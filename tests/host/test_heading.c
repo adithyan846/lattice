@@ -609,6 +609,17 @@ static void test_update_stops(void)
     CHECK(!o.valid);
 }
 
+/* The flight loop restarts after a pause with a normal dt.  The clock tells. */
+static void test_pause_hidden_by_dt(void)
+{
+    heading_output_t o;
+    sim_start();
+    sim_fly();
+    heading_update(&S.h, &S.in, 2000, now_ms() + 3000);
+    heading_get(&S.h, now_ms() + 3000, &o);
+    CHECK(!o.valid);
+}
+
 static void test_first_start_only_on_ground(void)
 {
     sim_start();
@@ -819,6 +830,7 @@ int main(void)
     RUN(test_old_and_repeated_samples);
     RUN(test_attitude_missing);
     RUN(test_update_stops);
+    RUN(test_pause_hidden_by_dt);
     RUN(test_first_start_only_on_ground);
     RUN(test_moved_reference_on_ground);
     RUN(test_clock_wrap);
