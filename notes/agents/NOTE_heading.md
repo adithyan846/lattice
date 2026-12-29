@@ -1,6 +1,7 @@
 # Note: true-north nose heading
 
-**Branch / last commit:** `agent/heading`, code at `63c72b8`, then only this note
+**Branch / last commit:** `agent/heading`, module at `c28c8b8`, then only the
+bench program and this note
 **Status:** module done and host-tested. Not connected. **Blocked by a board
 test:** the compass axis signs in `compass.c` are wrong today (section 7, step 1).
 There was no task file; the task came from the user's message.
@@ -57,9 +58,17 @@ heading_update(&g_orch.heading, &hin, real_dt_us, (uint32_t)hal_time_ms());
    and to the `sim/sitl` build scripts.
 
 If `ORCH_COMPASS_PERIOD_US` changes, change the delay (period minus 3 ms).
-**One failed compass read while armed stops the compass until disarm**
-(`compass_service()` retries only when disarmed), so the heading then ends after
-5 s. Allow a few failures there. MAVLink still sends the old magnetic value.
+MAVLink still sends the old magnetic value.
+
+### To do for the connecting agent
+- [ ] **One failed compass read while armed must not stop the compass until
+  disarm.** Today `compass_service()` clears `compass_ok` at the first error and
+  retries only when disarmed, so the heading ends after 5 s. Keep reading at the
+  next period, and call the compass lost only after several failures in a row.
+  Do not call `compass_init()` while armed: it waits 20 ms or more (2 ms loop).
+  Test it: one failed read, then a run of them, both while armed.
+- [ ] Bench steps 1 and 2 below must have passed; use their values.
+- [ ] Steps 1 to 6 above.
 
 ## 4. The three most important lines of code
 ```c
@@ -108,6 +117,10 @@ These numbers show that the maths is right, not how good the real compass is.
   `compass.c` cannot be right for any mounting. I expect at least
   `COMPASS_FRD_Z_SIGN (-1)`. I did not change it: not my file, and the mounting
   must be measured.
+- **The module cannot catch a wrong Z sign here when level.** In Kottayam the dip
+  is 6.7 deg; with Z reversed it reads -6.7, inside the 15 deg gate. Calculated:
+  level the heading is still right, at 20 deg of tilt up to 5 deg wrong, at 30 deg
+  up to 8 deg, and most tilted samples are rejected. Only bench step 1 proves Z.
 - **Small steady interference** cannot be seen from the inside (table above).
 - While accelerating, roll and pitch from `attitude.c` drift, and the heading
   error is about that error x tan(dip).
@@ -115,21 +128,36 @@ These numbers show that the maths is right, not how good the real compass is.
 - Time per tick on the board: the bench program prints it (`max .. us`).
 
 ### Bench procedure (props OFF, outdoors, away from cars, steel and rebar)
-Before: look up total field, inclination and declination for your place (NOAA
-calculator, WMM). Fill in `PLACE_*` in `tests/heading_bench.c` (nT / 100 = mG).
-Then `make flash TEST=heading_bench`, `make monitor`. Battery and wires as in flight.
+**Kottayam (WMM2025), already in `tests/heading_bench.c`:** declination -1.57 deg,
+dip 6.7 deg down, horizontal 407 mG, vertical 47 mG down, total 410 mG. Elsewhere,
+change `PLACE_*` first. The field is almost flat here, so every step points an
+axis to **magnetic north**; pointing it down shows almost nothing.
+`make flash TEST=heading_bench`, `make monitor`. Battery and wires as in flight.
 
 1. **Axis signs.** Find magnetic north with a hand compass, then put it away.
-   Hold each pose still and type its number: level with the nose 1 north,
-   2 south, 3 east, 4 west; nose straight up with the belly 5 north, 6 south.
-   Type `a`. On FAIL, put the printed lines in `compass.c`, flash and repeat
-   until it says PASS. Do not go on before that.
-2. **Calibrate.** Type `c`. For 60 s turn the drone slowly so each side points
-   down, up and round to all directions. Type `c`, do the same turns again, type
-   `c`. Only two PASS count. Copy the printed lines into `heading_cfg_t`.
+   Hold each pose still and type its number:
+
+   | Key | Pose | Body axis | Expected (offset removed) |
+   |---|---|---|---|
+   | 1 / 2 | level, nose north / south | X | +407 / -407 |
+   | 4 / 3 | level, nose west / east | Y | +407 / -407 |
+   | 5 / 6 | from level facing north: nose straight up / down | Z | +407 / -407 |
+
+   Nose up, the belly (+Z) looks north; nose down, it looks south. One reading
+   alone proves nothing, because a fixed offset can be as large as the field. The
+   **difference** (about 814 mG) cancels it. Type `a`: it prints half of each
+   difference. X shows about -47 in the Z line; that is the vertical field.
+   On FAIL, put the printed lines in `compass.c`, flash and repeat until it says
+   PASS. Do not go on before that.
+2. **Calibrate.** Type `c`. In 60 s point nose, tail, left side, right side, belly
+   and top slowly to magnetic north, and swing about 30 deg around it each time.
+   Type `c`, do the same again, type `c`. Only two PASS count. Copy the printed
+   lines into `heading_cfg_t`.
 3. **Check** (`l` = live). Wait 15 s level. Nose to true north, east, south,
-   west: 0, 90, 180, 270 within 5 deg. Tilt 20 deg each way: it moves less than
-   5 deg. `field` and `dip` stay near your values.
+   west: 0, 90, 180, 270 within 5 deg. (True north is 1.57 deg right of
+   magnetic north.) Tilt 20 deg each way, on all four headings: it moves less than
+   5 deg, `field` stays near 410 and `dip` near 6.7. A dip that swings with the
+   tilt means a wrong Z sign: back to step 1.
 4. **Bad readings.** Bring a screwdriver near: STRENGTH, DIP or DISAGREES appears,
    the heading stays. Unplug nothing while powered.
 5. **Motors,** after connecting and logging `heading`, `valid`, `field_mg`, `dip`:

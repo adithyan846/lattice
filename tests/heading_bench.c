@@ -21,12 +21,15 @@
 #include "gyro_cal.h"
 #include "heading.h"
 
-/* The Earth's field where you are, from the NOAA magnetic field calculator
- * (model WMM): total field in nT / 100, inclination, declination (east +).
- * 0 = not filled in: calibration and heading are refused. */
-#define PLACE_FIELD_MG          0
-#define PLACE_DIP_DEG           F16(0.0)
-#define PLACE_DECLINATION_DEG   F16(0.0)
+/* The Earth's field in KOTTAYAM (WMM2025).  Elsewhere: NOAA magnetic field
+ * calculator, nT / 100 = mG, inclination (down +), declination (east +).
+ * PLACE_FIELD_MG 0 = not filled in: calibration and heading are refused.
+ * The vertical part is only 47 mG down: too small to prove the Z sign with
+ * the drone level, so every check here uses the horizontal part. */
+#define PLACE_FIELD_MG          410
+#define PLACE_HORIZONTAL_MG     407
+#define PLACE_DIP_DEG           F16(6.7)
+#define PLACE_DECLINATION_DEG   F16(-1.57)
 
 /* Paste the calibration result here to use it again after a reset. */
 static heading_cfg_t cfg =
@@ -44,13 +47,14 @@ static heading_cfg_t cfg =
 #define LIVE_PERIOD_MS      200U
 #define POSES               6
 #define POSE_SAMPLES        20
-#define POSE_MIN_MG         100     /* half the difference of two poses */
+#define POSE_MIN_MG         (PLACE_HORIZONTAL_MG / 2)   /* half the difference */
 
 static const char *const pose_text[POSES] =
 {
     "level, nose to magnetic NORTH", "level, nose SOUTH",
     "level, nose EAST",              "level, nose WEST",
-    "nose straight UP, belly NORTH", "nose straight UP, belly SOUTH",
+    "from level facing NORTH: nose straight UP (belly north)",
+    "from level facing NORTH: nose straight DOWN (belly south)",
 };
 
 static const char *const result_text[HEADING_MAG_RESULTS] =
@@ -121,16 +125,20 @@ static void pose_feed(void)
     tc_print("   accel mg: "); print_vec(accel_mg);
     tc_print("\r\n");
 
-    /* level: z about -1000; nose up: x about +1000 */
-    bool held = pose < 4 ? accel_mg[2] < -900 : accel_mg[0] > 900;
+    /* level: z about -1000; nose up: x about +1000; nose down: x about -1000 */
+    bool held = pose < 4  ? accel_mg[2] < -900 :
+                pose == 4 ? accel_mg[0] > 900 : accel_mg[0] < -900;
     tc_result(held, "drone held in this pose", "hold it straighter and repeat");
     if (held) pose_done |= (uint8_t)(1U << pose);
     else      pose_done &= (uint8_t)~(1U << pose);
     pose = -1;
 }
 
-/* Two opposite poses: the hard iron is the same in both and drops out.  What
- * is left is the field along ONE true body axis, whatever the calibration. */
+/* Two opposite poses: the hard iron is the same in both and drops out.  Half
+ * the difference is the horizontal field along ONE true body axis.
+ * Z: nose up, the belly (+z) looks north, +407 mG; nose down it looks south,
+ * -407 mG.  The vertical field then lies along x and shows there as 47 mG;
+ * where the dip is above 25 deg that is too much, and this check says so. */
 static void axis_verdict(void)
 {
     static const int plus[3]  = { 0, 3, 4 };    /* north along +x, +y, +z */
@@ -144,6 +152,8 @@ static void axis_verdict(void)
         tc_print("  record all six poses first\r\n");
         return;
     }
+    tc_print("  half the difference of opposite poses, about ");
+    tc_i32(PLACE_HORIZONTAL_MG); tc_print(" mG expected on the axis itself:\r\n");
     for (int k = 0; k < 3; k++)
     {
         int32_t d[3], size[3];
@@ -194,7 +204,7 @@ static const char *cal_text(heading_cal_result_t r)
     {
     case HEADING_CAL_FEW_SAMPLES: return "too short: turn for at least 10 s per pass";
     case HEADING_CAL_RADIUS:      return "an axis was not turned fully, or iron nearby, or PLACE_FIELD_MG wrong";
-    case HEADING_CAL_SIDES:       return "pass 2: point all six sides along the field";
+    case HEADING_CAL_SIDES:       return "pass 2: point all six sides to magnetic north";
     case HEADING_CAL_UNEVEN:      return "strength changes with direction: pass 1 incomplete or iron nearby";
     default:                      return "";
     }
@@ -212,7 +222,8 @@ static void cal_key(void)
         heading_cal_start(&cal, cfg.field_mg);
         calibrating = true;
         live = false;
-        tc_print("  PASS 1: turn the drone slowly, all six sides down and round (60 s). Then c.\r\n");
+        tc_print("  PASS 1: point nose, tail, left, right, belly and top slowly to\r\n"
+                 "          magnetic NORTH, swing 30 deg around it each time (60 s). Then c.\r\n");
         return;
     }
     if (!cal.checking)
