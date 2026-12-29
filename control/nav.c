@@ -67,6 +67,8 @@
 #define FAULT_WAIT_MS       5000U           /* level, then land                */
 #define TOUCHDOWN_CM        1000            /* above home: fs_descent takes    */
                                             /* over (it has a 60 s limit)      */
+#define BLIND_LEAN_DEG      F16(5.0)        /* no barometer: it may stand on
+                                             * the ground for 30 s unnoticed    */
 #define DOWN_BLOCKED_CM_S   F16(-20.0)
 #define DOWN_BLOCKED_MS     2000U
 
@@ -413,7 +415,8 @@ void nav_release(nav_t *n)
  *   GPS/heading  level, keep height 5 s,      level, go on down
  *                then land
  *   both back    stop and hold that new place, but still land
- *   height       fs_descent without barometer: slow throttle ramp down
+ *   height       stop here; fs_descent without barometer: slow throttle ramp
+ *                down, at most 5 deg of lean
  *
  * "Level" means the drone drifts with the wind.  The last known wind lean is
  * old data too, so it is not kept.
@@ -489,8 +492,11 @@ static void check_faults(nav_t *n)
     {
         n->out.mode = NAV_LAND;
         n->out.fault = NAV_FAULT_ALTITUDE;
-        if (n->out.step != NAV_STEP_TOUCHDOWN)
-            start_touchdown(n);             /* else fs_descent notices itself */
+        if (n->out.step != NAV_STEP_TOUCHDOWN)  /* else fs_descent notices itself */
+        {
+            target_here(n);                 /* not on to home or a waypoint */
+            start_touchdown(n);
+        }
     }
 }
 
@@ -682,6 +688,11 @@ static void run_landing(nav_t *n)
 static void set_lean(nav_t *n, fix16_t roll, fix16_t pitch, fix16_t dt)
 {
     fix16_t step = fix16_mul(LEAN_SLEW, dt), max = n->cfg.max_lean_deg;
+    if (n->fs.mode == FS_DESCENT_BLIND)     /* by slew, so that it does not jump */
+    {
+        roll = clampf(roll, -BLIND_LEAN_DEG, BLIND_LEAN_DEG);
+        pitch = clampf(pitch, -BLIND_LEAN_DEG, BLIND_LEAN_DEG);
+    }
     n->lean[0] = clampf(slewf(n->lean[0], roll, step), -max, max);
     n->lean[1] = clampf(slewf(n->lean[1], pitch, step), -max, max);
 }
@@ -751,7 +762,7 @@ static void control_position(nav_t *n, fix16_t dt, bool was_ok)
         limit_length(n->acc_i, ACC_I_MAX);
     }
 
-    if (fs_descent_active(&n->fs) && n->fs.testing)
+    if (fs_descent_active(&n->fs) && (n->fs.testing || n->fs.ground_timing))
     {
         set_lean(n, 0, 0, dt);              /* probably on the ground */
         return;
