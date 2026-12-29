@@ -41,15 +41,20 @@ SRC_test_preflight_uart2 := $(filter-out $(FAKE_ORCH),$(SRC_test_preflight_uart2
                         $(ROOT)/control/attitude.c $(ROOT)/control/gyro_cal.c \
                         $(ROOT)/control/mixer.c $(ROOT)/control/pid.c \
                         $(ROOT)/control/alt_hold.c $(ROOT)/control/fs_descent.c
+SRC_test_preflight_radio := $(SRC_test_preflight_uart2) $(ROOT)/app/src/mav_link.c \
+                        $(ROOT)/control/mission.c
 SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
+# the radio link: UART2 belongs to the radio in this one, and the GPS is faked
+SRC_test_mav_link    := $(ROOT)/app/src/mav_link.c $(ROOT)/control/mission.c \
+                        $(filter-out $(ROOT)/interfaces/gps/gps.c $(ROOT)/devices/m10q/m10q.c,$(SRC_test_tune_link))
 SRC_test_mission     := $(ROOT)/control/mission.c
 SRC_test_pos_est     := $(ROOT)/control/pos_est.c $(ROOT)/control/attitude.c $(CONTROL)
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
          test_pid test_attitude test_alt_hold test_fs_descent test_ibus test_esc \
          test_preflight_uart2 test_mavlink test_pos_est \
-         test_mission
+         test_mission test_mav_link test_preflight_radio
 
 .PHONY: all run clean
 all: run
@@ -57,6 +62,8 @@ all: run
 # A test rebuilds when any of its .c files or headers changes: gcc -MM lists
 # them all in <test>.d, read back below.  The Makefile is a prerequisite too,
 # so a change of flags or of a source list also rebuilds.
+$(OUT)/test_mav_link $(OUT)/test_preflight_radio: CFLAGS += -DLINK_ESP32=0
+
 $(OUT)/%: %.c Makefile
 	@mkdir -p $(OUT)
 	@$(CC) $(CFLAGS) $(INC) -MM -MP -MT $@ $< $(SRC_$*) > $@.d

@@ -58,6 +58,8 @@ void fake_uart_reset(void)
 
 void fake_uart_push_rx(hal_uart_t u, const uint8_t *data, uint32_t len)
 {
+    if (g_uart[u].rx_head == g_uart[u].rx_tail)     /* all read: start again at 0 */
+        g_uart[u].rx_head = g_uart[u].rx_tail = 0;
     for (uint32_t i = 0; i < len && g_uart[u].rx_tail < FAKE_UART_BUF; i++)
         g_uart[u].rx[g_uart[u].rx_tail++] = data[i];
 }
