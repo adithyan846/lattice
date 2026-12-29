@@ -78,6 +78,8 @@ typedef struct
     uint16_t motor_us[4];        /* mixer output for the next ESC frame */
     uint16_t applied_us[4];      /* last frame actually written         */
 
+    bool    fs_descent;          /* radio lost in flight: descending by itself */
+
     const char *imu_name;
 } orchestrator_status_t;
 

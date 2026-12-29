@@ -81,6 +81,7 @@ void orchestrator_get_status(orchestrator_status_t *s)
     s->imu_ok = !g_fake_orch.imu_bad;
     s->rc_ok = true;
     s->alt_hold = g_fake_orch.alt_hold_active;
+    s->fs_descent = g_fake_orch.fs_descent;
     s->roll_deg = g_fake_orch.roll_deg;
     s->pitch_deg = g_fake_orch.pitch_deg;
     s->compass_ok = g_fake_orch.compass_ok;

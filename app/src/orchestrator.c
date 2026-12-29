@@ -2156,6 +2156,7 @@ void orchestrator_get_status(orchestrator_status_t *status)
     status->yaw_rate_sp_dps = g_orch.setpoint_yaw_dps;
     status->throttle = g_orch.throttle;
 
+    status->fs_descent = fs_descent_active(&g_orch.fs);
     status->alt_hold = orchestrator_alt_hold_active();
     status->altitude_cm = alt_hold_altitude_cm(&g_orch.alt_hold);
     status->alt_target_cm = alt_hold_target_cm(&g_orch.alt_hold);
