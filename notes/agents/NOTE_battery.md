@@ -68,11 +68,80 @@ battery_update(&g_orch.batt, &in, (uint32_t)hal_time_ms());
 ```
 4. Setting: add `BATT_DIVIDER` to `params.c` (3 decimals, 1000..30000, disarmed only) with
    get/set functions that use `battery_set_config()`. `test_params.c` and
-   `test_tune_link.c` expect 30 parameters: that becomes 31.
+   `test_tune_link.c` expect 30 parameters: that becomes 31 (32 with `BATT_ACTION`, part B).
 5. MAVLink: fill the three battery fields in `mavlink_out.c` (now "unknown").
 
-**Decide first:** what LOW and CRITICAL do. Suggestion: event + warning only, and refuse
-arming on LOW or CRITICAL. No automatic landing until the voltage is proven in flight.
+### Agreed behaviour (user, 2026-12-29)
+
+**Part A: connect now. Nothing here changes a flight already in the air.**
+
+| State | Warning | Arming |
+|---|---|---|
+| UNKNOWN | warning, once per change and at each arming | allowed: the sensor is not fitted yet |
+| LOW | warning, once | allowed |
+| CRITICAL | strong warning (`EV_CRITICAL`), repeated every 10 s | **refused** |
+
+1. Add `EV_BATTERY` at the **end** of `ev_code_t` (aux: state, value: pack mV) and
+   `EV_ARM_BATTERY` at the end of `ev_arm_reason_t`. Add the texts to `tune_proto.py`.
+   Events only: a console print blocks, and blocking is forbidden while armed.
+2. Refuse in `orchestrator_request_arm()`, after the tilt check. That function returns early
+   when already ARMED, so a CRITICAL in flight cannot disarm. Keep it that way.
+   Side effect: switched off in the air by mistake, it cannot be armed again on CRITICAL.
+3. No warning in the first 3 s after boot: the state is UNKNOWN until readings arrive.
+4. Tests: every state x (disarmed, armed on the ground, flying). In flight, throttle,
+   setpoints and state must be identical with the battery at OK and at CRITICAL.
+
+**Part B: automatic action. Build later, behind one setting that is OFF by default.**
+
+Setting `BATT_ACTION` in `params.c`: 0 = off (default), 1 = on. Change only while disarmed.
+
+| State, setting on | In the air |
+|---|---|
+| UNKNOWN | warning only, never an action |
+| LOW | warning only |
+| CRITICAL | return to launch if the position is valid, otherwise a controlled landing |
+
+Needs `control/nav.c` (branch `agent/nav`), `pos_est` and the heading connected and flown
+first. See the connection steps in `NOTE_nav.md`. The order each tick, after `nav_update()`:
+```c
+if (action_on && !tried_ok && armed && st.state == BATTERY_CRITICAL && st.voltage_valid
+    && nav_out.mode != NAV_RTL && nav_out.mode != NAV_LAND      /* already coming down */
+    && !fs_descent_active(&g_orch.fs)) {        /* link-loss descent: leave it */
+    nav_result_t r = nav_rtl(&nav);
+    if (r == NAV_ERR_GPS || r == NAV_ERR_HEADING || r == NAV_ERR_ALTITUDE || r == NAV_ERR_HOME)
+        r = nav_land(&nav);                     /* no valid position: land here */
+    tried_ok = (r == NAV_OK);                   /* cleared only when disarmed */
+}
+```
+- **"Position valid" is what `nav_rtl()` accepts:** GPS under 1 s old, heading, height and
+  a home stored at arming. Do not use `pos_est`'s own flag: it stays valid for 2 s.
+- **One action per flight.** If the pilot takes over with the sticks, it never starts again.
+- `NAV_ERR_STICKS`: the pilot is steering. Nothing happens, and it is asked again next tick,
+  so it starts when the roll and pitch sticks are centred. `NAV_ERR_NOT_FLYING`: do nothing.
+- A return or landing that already runs is left alone. A mission or hold is replaced.
+- The arm switch stays the kill switch.
+- If GPS is lost on the way home, nav lands by itself.
+
+**Part B may be turned on only after all of this, on the real drone:**
+
+| Check | Result, date |
+|---|---|
+| Pack voltage in telemetry within 0.1 V of a multimeter **at the pack**: full, half, about 14 V | |
+| The same with motors running, drone tied down (user only) | |
+| Several flights logged with the setting off: no false LOW or CRITICAL | |
+| Sag in hover and in punches fits the 14.0 V and 13.2 V limits | |
+| `nav_rtl()` and `nav_land()` flown on command, with a full pack | |
+
+The code helps to keep this rule: refuse `BATT_ACTION` = 1 while there is no valid voltage,
+and set it back to 0 when `BATT_DIVIDER` changes. Loading saved parameters also writes
+`BATT_DIVIDER`; that must not clear a saved `BATT_ACTION`. Test all three, and the default 0.
+
+**Known risks to solve before turning it on:**
+- The return first **climbs to 15 m** (`rtl_alt_cm`). On an empty pack that costs energy.
+  Test that a return from the usual distance fits into what is left at 13.2 V.
+- Landing without a position drifts with the wind: up to 220 m in 6 m/s wind (`NOTE_nav.md`).
+- CRITICAL needs 3 s under the limit plus the filter. A pack that collapses faster is too
+  quick for it. The pilot should land on LOW.
 
 ## 4. The three most important lines of code
 ```c
