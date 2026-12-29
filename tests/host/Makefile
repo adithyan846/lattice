@@ -43,21 +43,24 @@ SRC_test_preflight_uart2 := $(filter-out $(FAKE_ORCH),$(SRC_test_preflight_uart2
                         $(ROOT)/control/alt_hold.c $(ROOT)/control/fs_descent.c
 SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
+SRC_test_pos_est     := $(ROOT)/control/pos_est.c $(ROOT)/control/attitude.c $(CONTROL)
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
          test_pid test_attitude test_alt_hold test_fs_descent test_ibus test_esc \
-         test_preflight_uart2 test_mavlink
+         test_preflight_uart2 test_mavlink test_pos_est
 
 .PHONY: all run clean
 all: run
 
-# Rebuilt when any firmware file changes: a stale test would pass for nothing.
-FIRMWARE := $(wildcard $(ROOT)/app/src/*.[ch] $(ROOT)/control/*.[ch] \
-                       $(ROOT)/devices/*/*.[ch] $(ROOT)/hal/include/*.h)
-
-$(OUT)/%: %.c $(wildcard fakes/*) test.h tune_link_helpers.h Makefile $(FIRMWARE)
+# A test rebuilds when any of its .c files or headers changes: gcc -MM lists
+# them all in <test>.d, read back below.  The Makefile is a prerequisite too,
+# so a change of flags or of a source list also rebuilds.
+$(OUT)/%: %.c Makefile
 	@mkdir -p $(OUT)
+	@$(CC) $(CFLAGS) $(INC) -MM -MP -MT $@ $< $(SRC_$*) > $@.d
 	$(CC) $(CFLAGS) $(INC) -o $@ $< $(SRC_$*) -lm
+
+-include $(addprefix $(OUT)/,$(addsuffix .d,$(TESTS)))
 
 run: $(addprefix $(OUT)/,$(TESTS))
 	@fail=0; for t in $(TESTS); do echo "== $$t"; $(OUT)/$$t || fail=1; done; \
