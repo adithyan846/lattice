@@ -40,6 +40,13 @@
 #define I_LIMIT_Q32             ((int64_t)F16(0.10) << 16)
 #define VS_RATE                 F16(2.0)        /* 1 / 0.5 s climb-rate filter */
 
+/* vel_p and vel_i are throttle amounts found with a drone that hovers here.
+ * A heavier drone needs more throttle for the same push: scale with hover.
+ * Limited, because the measured hover can be wrong just after takeoff. */
+#define GAIN_HOVER              F16(0.33)
+#define GAIN_SCALE_MIN          F16(0.5)        /* hover 0.165 */
+#define GAIN_SCALE_MAX          F16(2.0)        /* hover 0.66  */
+
 /* Is it on the ground? */
 #define STILL_VS_CM_S           F16(-20.0)      /* above this = not descending */
 #define SINK_UP_CM_S            F16(-30.0)      /* same, by the quicker estimate */
@@ -277,6 +284,14 @@ fix16_t fs_descent_throttle(const fs_descent_t *fd)
     return q16(fd->out_q32);
 }
 
+static fix16_t gain_scale(const fs_descent_t *fd)
+{
+    fix16_t scale = fix16_div(q16(fd->hover_q32), GAIN_HOVER);
+    if (scale < GAIN_SCALE_MIN) return GAIN_SCALE_MIN;
+    if (scale > GAIN_SCALE_MAX) return GAIN_SCALE_MAX;
+    return scale;
+}
+
 static void update_baro(fs_descent_t *fd, const fs_descent_input_t *in, fix16_t dt,
                         bool near_1g)
 {
@@ -308,8 +323,9 @@ static void update_baro(fs_descent_t *fd, const fs_descent_input_t *in, fix16_t 
         fd->vs_target = DESCENT_VS_CM_S;
 
     fix16_t err = fix16_sub(fd->vs_target, fd->up_cm_s);
-    int64_t p = q32(fix16_mul(in->vel_p, err));
-    int64_t i = fd->i_q32 + (int64_t)fix16_mul(in->vel_i, err) * dt;
+    fix16_t push = fix16_mul(err, gain_scale(fd));
+    int64_t p = q32(fix16_mul(in->vel_p, push));
+    int64_t i = fd->i_q32 + (int64_t)fix16_mul(in->vel_i, push) * dt;
     i = clamp64(i, -I_LIMIT_Q32, I_LIMIT_Q32);
 
     int64_t want = fd->hover_q32 + p + i;

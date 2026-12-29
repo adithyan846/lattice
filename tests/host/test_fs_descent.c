@@ -223,6 +223,63 @@ static void test_extreme_gains(void)
     CHECK(fd.i_q32 <= ((int64_t)F16(0.10) << 16) && fd.i_q32 >= -((int64_t)F16(0.10) << 16));
 }
 
+/* Throttle taken off for 40 cm/s too fast upwards, with this learned hover. */
+static fix16_t correction(fix16_t learned)
+{
+    start(true, learned);
+    fd.hover_q32 = (int64_t)learned * 65536;
+    fd.flying = false;                                  /* keep that value */
+    fd.vs_target = F16(-50.0);
+    in.vel_i = 0;
+    for (int i = 0; i < 100; i++)
+    {
+        feel(FIX16_ONE, F16(-10.0));
+        fd.up_cm_s = F16(-10.0);
+        fs_descent_update(&fd, &in);
+    }
+    return learned - fs_descent_throttle(&fd);
+}
+
+/* 40 cm/s x vel_p at hover 0.33, in proportion to hover, at most double. */
+static void test_correction_scales_with_hover(void)
+{
+    const fix16_t t[][2] = { { F16(0.33), F16(1.0) }, { F16(0.57), F16(1.727) },
+                             { F16(0.66), F16(2.0) }, { F16(0.90), F16(2.0) } };
+    for (int k = 0; k < 4; k++)
+    {
+        fix16_t got = correction(t[k][0]);
+        CHECK(near((int64_t)got * 65536, fix16_mul(40 * in.vel_p, t[k][1]), F16(0.0005)));
+    }
+}
+
+/* Closed loop: the learned hover is 30% wrong when the link is lost, climbing
+ * at 1 m/s.  It must come down, and never faster than 1 m/s. */
+static void test_wrong_hover_at_the_loss(void)
+{
+    const fix16_t hover[] = { F16(0.20), F16(0.33), F16(0.57), F16(0.65) };
+    const fix16_t wrong[] = { F16(0.7), F16(1.0), F16(1.3) };
+    for (int k = 0; k < 4; k++)
+        for (int w = 0; w < 3; w++)
+        {
+            prepare();
+            fly(hover[k], fix16_mul(hover[k], F16(1.2)), 510);
+            fly(hover[k], hover[k], 1000);
+            fd.hover_q32 = (int64_t)fix16_mul(hover[k], wrong[w]) * 65536;
+            fs_descent_start(&fd, in.now_ms, hover[k], speed, true);
+            fix16_t lift = FIX16_ONE, lowest = 0;
+            for (int i = 0; i < 5000; i++)              /* 10 s */
+            {
+                lift += (fix16_div(fs_descent_throttle(&fd), hover[k]) - lift) / 25;
+                speed += fix16_mul(fix16_mul(lift - FIX16_ONE, F16(980.7)), DT);
+                feel(lift, speed);
+                CHECK_EQ(fs_descent_update(&fd, &in), FS_DESCENT_RUNNING);
+                if (speed < lowest) lowest = speed;
+            }
+            CHECK(lowest > F16(-100.0));
+            CHECK(speed > F16(-65.0) && speed < F16(-35.0));
+        }
+}
+
 static void test_blind_ramp_rate(void)
 {
     start(false, HOVER);
@@ -374,6 +431,8 @@ int main(void)
     RUN(test_baro_direction);
     RUN(test_baro_range_while_flying);
     RUN(test_extreme_gains);
+    RUN(test_correction_scales_with_hover);
+    RUN(test_wrong_hover_at_the_loss);
     RUN(test_blind_ramp_rate);
     RUN(test_blind_does_not_keep_climbing);
     RUN(test_stale_baro_goes_blind_for_good);
