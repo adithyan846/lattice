@@ -1,6 +1,7 @@
 # Note: GPS + accelerometer position estimator
 
-**Branch / last commit:** `agent/gpsest`, code at `8dd819a` (this note follows it)
+**Branch / last commit:** `agent/gpsest`, code at `8dd819a`, later commits only tests,
+Makefile and this note
 **Status:** module done and host-tested. Not connected to anything. Blocked for
 flight by the attitude and heading inputs (section 7).
 
@@ -17,7 +18,9 @@ its integrated error grows without limit.
   reading to north/east/down, then **add** g to down.
 - **Delayed measurement:** a fix says where we *were*. It is compared with a
   stored past state (ring buffer, 500 ms), not with the present one.
-- **Bias estimation**, in the body frame, so it stays right when the drone turns.
+- **Bias estimation**, in the body frame (`pos_est.c`, `correct()` and
+  `pos_est_predict()`), so it stays right when the drone turns. Limit: 0.5 m/s^2
+  (about 51 mg) per axis.
 - **Gating:** a fix must be good, new, and fit the estimate.
 
 ### Heading source needed
@@ -36,10 +39,10 @@ alone and sets `gps_only`.
 - `control/pos_est.h`: interface. `pos_est_predict()` every tick,
   `pos_est_gps()` with the GPS data, `pos_est_get()` for result and flags.
 - `control/pos_est.c`: the estimator. Integers only.
-- `tests/host/test_pos_est.c`: 20 tests with a simulated drone.
-- `tests/host/Makefile`: registers the test, and rebuilds it when the module
-  changes. The other tests do **not** rebuild when their module changes: delete
-  `build/host-tests` before trusting them.
+- `tests/host/test_pos_est.c`: 22 tests with a simulated drone.
+- `tests/host/Makefile`: registers the test. Every host test now rebuilds when
+  any of its sources or headers changes (gcc lists them). Before, an old binary
+  could pass after a module had changed.
 
 | Fault | What happens |
 |---|---|
@@ -52,7 +55,8 @@ alone and sets `gps_only`.
 | `v_acc` > 8 m | only down is lost, north/east go on |
 
 Change from the approved plan: home is set after **1 s of fixes that agree**,
-not at the first good fix, so one wild fix cannot become home.
+not at the first good fix, so one wild fix cannot become home. The plan also
+did not name the frame of the bias; body frame was chosen while writing it.
 
 ## 4. The three most important lines of code
 ```c
@@ -83,9 +87,15 @@ shows the same error again, and it is corrected twice.
   **and** after: nothing calls the module, so the linker drops it. Once used it
   adds about 7.9 KB of code (`-Og`) and 992 B of state.
 - The object file needs only `memset`: no float, no 64-bit division helpers.
-- `make test-host`: all pass (20 tests here, 19 Python tests).
+- `make test-host`: all pass (22 tests here, 19 Python tests).
 - 12 deliberate bugs (wrong gravity or yaw sign, missing checks, ...): the
   tests catch all 12.
+
+- Bias test: true bias +0.300 / -0.100 m/s^2, learned +0.304 / -0.098. Then a
+  90 deg yaw and 1 s without GPS: velocity error 0.000 m/s. The same test with
+  the bias kept in the earth frame (deliberate bug) fails with 0.452 m/s.
+- Makefile: checked with `make -n -W <file>` for every source and header of all
+  9 tests: 187 of 187 trigger a rebuild.
 
 Errors over 5 noise seeds, 90 s each (worst value for max):
 
