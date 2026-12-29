@@ -5,8 +5,8 @@
 
 ## 1. The problem, in two sentences
 The quad spun hard in yaw and drifted after takeoff. The yaw signs in the code
-are correct, so the cause is most likely physical: contact with something, or a
-motor, prop or ESC on one corner.
+are correct. The user confirmed it **touched the ground, flipped and crashed**, so
+the hard spin was part of the crash. The slow turn and the drift came before it.
 
 **Which flight:** 2026-12-19, confirmed by the user, who saw it turning from
 takeoff. I use the last flight of that day, the only one with a hard spin while
@@ -63,7 +63,7 @@ Only this note.
 
 | # | Cause | For / against | Props-off test |
 |---|---|---|---|
-| 1 | **It hit something** (ground, obstacle); the spin followed | For: the roll kick is about 3x what two motors could give, using the simulator's guessed inertia. No video to confirm | Inspect front-right arm, prop, motor shaft and IMU mount for damage. Compare with any video |
+| 1 | **It touched the ground**; the flip and spin followed. Seen by the user (2026-12-29), not provable from the log, which has no height | For: the roll kick is about 3x what two motors could give, using the simulator's guessed inertia. Why it got that low: see 5c | Inspect front-right arm, prop, motor shaft and IMU mount for crash damage |
 | 2 | **M2 lost thrust** (prop, motor, phase wire, ESC) | For: fell towards M2; losing a CCW prop spins the frame nose left, as seen; M2 is already listed as overheating in `PID Tuning Notes.md`. Against: kick looks too strong; M2 did not need extra throttle earlier | Battery off: turn each motor by hand, tug the 3 phase wires. Then start-up motor test (AUX2), short runs: does M2 start late, stutter or heat? |
 | 3 | **Wrong motor direction, prop or ESC plug**, especially after a repair | Fits a hard spin at takeoff. Unlikely on Dec 19: the quad only turned slowly until the tilt | Start-up motor test: each motor must match the printed corner and direction. Then check each prop type against its motor by eye |
 | 4 | **Weak yaw correction**: tilted motor plus low I gain. Best fit for the *slow* turn from takeoff, not for the crash | A steady twist worth 0.1 gives 0.1 / 0.0016 = 62 deg/s at first; I then needs many seconds. Log shows only 0.02 | Sight along each arm: are all motor shafts vertical? |
@@ -119,6 +119,16 @@ Mean motor commands in us, tilt starts at 186.075 s:
   for 0.2 s, but that proves little: at such speed the filter follows the gyro.
 - Props-off test: slide the level frame sideways quickly without tilting it. If
   logged roll jumps several degrees, the filter trusts the accelerometer too much.
+
+## 5c. Why it reached the ground (added 2026-12-29, a guess)
+- Throttle stayed at 0.597 from 184 to 186 s while the quad leaned. There is no
+  height in the log, and the barometer failed its start-up check.
+- Lift that holds the quad up is cos(roll) x cos(pitch). At 185.502 s the gyro
+  angles leave **64 %** (cos 46.5 x cos 21.5); the logged angles say 89 %.
+- So it probably sank while sliding right and forward, then a front-right part
+  caught the ground and it tipped over that corner. The filter reading too
+  level (5b) would make this worse: the lean was more than the pilot asked for.
+- Which part touched first is not known.
 
 **Drift:** the quad holds tilt angle, not position. Any leftover tilt or speed
 carries on until the pilot corrects it, so some drift is normal.
