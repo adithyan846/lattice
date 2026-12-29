@@ -73,7 +73,7 @@ No erase while armed. Arming during an erase stops it after the current sector.
 ## 6. Tested (laptop only)
 - `make clean`, `make`, `make test-host`: all pass; 35 warnings before and after,
   none in my files. `make TEST=flash_log` builds.
-- `test_flog`: power cut at 400 places in a log, and during an erase; earlier logs
+- `test_flog`: 400 power cuts while writing (at 130 different writes), and cuts during an erase; earlier logs
   unchanged. Stuck chip, bad bit, wrong chip, full flash. Full after 734 s.
 - `test_flash_driver`: the real `flash.c` against a chip model; 300,000 rounds of random
   and edge addresses changed nothing outside the log area.
