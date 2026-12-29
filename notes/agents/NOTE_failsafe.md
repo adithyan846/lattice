@@ -1,8 +1,9 @@
 # Note: controlled descent when the radio link is lost
 
-**Branch / last code commit:** `agent/rc-failsafe`, `5c68510`
-**Status:** waiting for a board test. Simulator only, never flown. Behaviour is frozen on
-this branch. **Read 6d first: a blind descent can climb.**
+**Branch / last code commit:** `agent/rc-failsafe`, `182a09d`
+**Status:** waiting for a board test. Simulator only, never flown. Do not merge yet.
+**Blind descent no longer climbs (6e), but lands harder: 6 m/s from 5 m.** The drone now
+refuses to arm without a working barometer. `agent/nav` needs four small changes (6g).
 
 > **Switching the transmitter off no longer stops the motors in flight.** The arm
 > switch is the kill switch, and it only works while the radio link is up. With
@@ -14,10 +15,12 @@ the simulator. Now it holds level, sinks at about 50 cm/s and disarms on the gro
 
 ## 2. The idea behind the fix
 - **State machine:** barometer descent -> blind descent if the barometer goes stale.
+- **Fail towards the ground:** blind, it starts at 70% of hover. Even if hover was learned
+  30% too high that is 91% of the weight, so it sinks.
 - **Feedback control (PI)** on climb rate, and **rate limiting** so throttle never steps.
 - **Test instead of guess:** if it does not sink when asked, lower the throttle. A
   flying drone starts to fall and the accelerometer drops below 1 g; one on the
-  ground still reads 1 g.
+  ground still reads 1 g. Blind: move the throttle and see if the accelerometer follows.
 - **Bumpless transfer:** the pilot gets the throttle when the stick meets it.
 - **Measure hover, do not assume it:** in the air the accelerometer reads thrust /
   weight, so `hover = throttle / reading` for any drone. There is no fixed minimum.
@@ -37,7 +40,7 @@ the simulator. Now it holds level, sinks at about 50 cm/s and disarms on the gro
   1000, real iBUS frames, self-checking scenarios.
 
 RAM (code + data + stack): 151,088 before the task, 155,264 with the first version,
-157,344 bytes of 248 KB now (+6,256 in all).
+157,344 before the blind descent work, 160,016 bytes of 248 KB now (+8,928 in all).
 
 ## 4. The three most important lines of code
 ```c
@@ -69,23 +72,33 @@ Direct, not through `arm_request`: with the link back and the switch ON,
 
 ## 6. Tested (laptop only)
 - `make`: builds, 35 warnings before and after, none in changed files.
-- `make clean && make && make test-host`: all pass, 21 Python tests pass.
-- `run_checks.sh`: 14 of 14 pass. `default`, `althold`, `barofault` run.
-- `run_seeds.sh 500`: 0 of 6000 runs fail (the first version: 39).
-- `run_takeoff.sh 20`: 0 of 15360 runs fail. Hover at 0.20, 0.33, 0.50 and 0.57; link lost 0.5, 1,
+- `make clean && make && make test-host`: all pass, 22 Python tests pass.
+- `run_checks.sh`: 16 of 16 pass. `default`, `althold`, `barofault` run.
+- `run_blind.sh 6` (new, never climb): 0 of 2160 runs fail. On the old code all
+  288 fail: with hover learned 15% or more too high it climbs 26 to 255 m, the rest break
+  the new 15 s check.
+- `run_seeds.sh 300`: `linklost_tilt30` fails 34 of 300, see below. The other 12: 0 of 3600.
+- `run_takeoff.sh 10`: 0 of 7680 runs fail. Hover at 0.20, 0.33, 0.50 and 0.57; link lost 0.5, 1,
   2 and 5 s after takeoff; fast and gentle takeoff; 10 s sitting at up to 30% first (18%
   for the 0.20 drone, which flies at 30%); lost while still sitting; no barometer;
   curved thrust; accelerometer 3% wrong.
-- All scenarios at the real hover, 0.52 / 0.57 / 0.62: 0 of 3795 runs fail (40 before 6c).
+- Other drones and times (0.15, 0.27, 0.42, 0.65): 0 of 3072 runs fail (46 of 6144 before).
+- All link-loss scenarios at hover 0.52 / 0.57 / 0.62, with and without a barometer: 18 of
+  360 fail, all on tilt, all without a barometer, see below.
 - **Still failing, limits unchanged:**
-  - Other drones and times (0.15, 0.27, 0.42, 0.65): 46 of 6144 runs, in 6 of 768 cases.
-    Hover 0.15, curved thrust, no barometer, lost at 0.3 s: lands, but the motors run
-    until the 60 s limit. Hover 0.65, curved thrust, never a barometer, lost at 3 s:
-    highest point after 1.68 s, limit 1.5 (new, caused by the 8 s forgetting).
-  - Accelerometer 3% off only while the motors turn: sinks at up to 1.3 m/s if it reads
-    high (48 of 72 runs), climbs too long if low (29 of 72; no barometer: 42 of 72).
-  - Steady climb without a barometer, and a learned hover 30% wrong: see 6c.
-- **Broken on purpose, noticed:** hover measurement, takeoff detection, blind brake,
+  - **Tilt limit 5 deg after leaning, by a little.** 30 deg of roll, barometer works: up to
+    5.06 deg in 34 of 300 runs. **New with the blind descent, passed before:** no
+    barometer, after 30 deg up to 5.70 (15 of 15 runs), after 20 deg up to 5.04 (hover
+    0.62 only, 17 of 30). Reason: while leaning, the attitude estimate is 3 to 5 deg wrong.
+    At 70% thrust the accelerometer reads below 0.9 g, `control/attitude.c` then ignores
+    it, and the error stays. Not changed: that file is outside this task. `agent/attfix`
+    has no such failure with a barometer (6f).
+  - Accelerometer 3% off only while the motors turn, barometer works: sinks at up to
+    1.3 m/s if it reads high (62 of 64 runs fail), climbs too long if low (38 of 64).
+  - Barometer works, learned hover wrong at the loss: 30% too low 8 of 80 runs fail, 30%
+    too high 21 of 80, right 0 of 80. Not changed by this work, see 6c.
+- **Broken on purpose, noticed:** blind start at 0.97, one probe instead of two, no 15 s
+  limit, no gyro check, no drag cancelling; earlier hover measurement, takeoff detection,
   accelerometer check, learning on the ground, and earlier the kill switch, throttle
   handover, on-ground rule, accelerometer condition, end of the ground test.
 - **Not noticed:** touchdown event removed. No scenario checks that event.
@@ -99,8 +112,21 @@ Direct, not through `arm_request`: with the link back and the switch ON,
 | `rollhold` error limit (stricter) | 10 deg | 5 deg | Measured 4.2 |
 | Integral limit in the unit test (follows the code) | 0.25 | 0.10 | Code limit lowered |
 | Takeoff check "still goes up" (my own; loosened, now **put back**) | no speed above 0.1 m/s after the time limit | the same, and also: highest point within that time, < 0.3 m won back | It failed on 2-10 cm wobbles of an earlier version. It passes now |
-| Blind ramp unit test (follows the code) | 0.297-0.303 | 0.285-0.291 | Blind now starts at 0.97 x hover |
-| Same reason: wait before the 1 s gap test | 16.0 s | 14.7 s | 60% of hover is reached earlier |
+| `linklost_tilt30`, `run_blind.sh`, `arm_nobaro` | - | new | 6e, 6f |
+| `nobaro` scenarios | dead from start-up | dies right after arming | Arming without one is refused |
+
+**Unit tests rewritten because they described the old blind descent** (approved):
+
+| Test | Old | New |
+|---|---|---|
+| `test_no_false_climb_without_baro` | estimate within 1 m/s after 60 s | removed with the 8 s forgetting |
+| `test_blind_ramp_rate` | 0.285-0.291 after 10 s (0.97 x hover, 0.01/s) | 0.70 x hover, 0.03/s, floor 0.50 |
+| `test_stale_baro_goes_blind_for_good` | goes on at 0.90-0.97 x hover | goes on at 0.70 x hover |
+| `test_touchdown_needs_every_condition` | blind: 1 g, throttle and 1 s gap | these parts now test the barometer descent |
+
+New: never climbs with hover 30% wrong, blind touchdown, fast fall at 1 g, 15 s limit,
+quiet gyros, no level command in the air, a lean is not a climb.
+
 | Range unit test, "not climbing" input | 0 cm/s | 40 cm/s | Same throttle limits; 0 would start the ground test |
 
 No limit from the task was changed. `linklost_tilted` gets 1.5 s to level before
@@ -132,6 +158,9 @@ from the start of the file; board time = + 76.5 s. `thr` is the same 0..1 number
   Every link loss would have been a blind descent.
 
 ## 6c. Two problems at the real hover value, fixed in the simulator
+**History for blind descent:** the 8 s forgetting and the numbers without a barometer below
+no longer apply, see 6e. Point 1 still does.
+
 1. **Sank at up to 1.28 m/s with a working barometer** (`3daa95d`). `vel_p` and `vel_i` are
    fixed throttle amounts and push about 40% less at 0.57 than at 0.33. Now scaled by hover / 0.33,
    limited to 0.5 .. 2.0 (hover 0.165 .. 0.66).
@@ -162,108 +191,119 @@ failed runs of 160, before -> after:
 | fails at the loss | 0 -> 0, lands at 5.6 m/s | 0 -> 0 | **160 -> 160, see 6d** |
 | never worked | 0 -> 0, lands at 5.6 m/s | 0 -> 0 | **160 -> 160, see 6d** |
 
-## 6d. Found, NOT fixed: a blind descent climbs if the learned hover is too high
-Blind descent starts at 0.97 x learned hover and goes down by only 0.01 per second. If the
-learned value is too high, that is more than the drone needs, and nothing measures height.
-Same behaviour before 6c. Hover 0.57, lost at 5 m, barometer fails at the loss:
+## 6d. The problem: a blind descent climbed if the learned hover was too high
+It started at 0.97 x learned hover and went down by only 0.01 per second. Learned 10% too
+high it climbed 7 m, 30% too high over 200 m from a steady hover. Then, falling fast, air drag
+made the accelerometer read 1 g, and it cut the motors as "touchdown" at up to 140 m.
+**It could happen for real:** an accelerometer that reads low while the props turn gives a
+hover that is too high. The barometer was dead in our only analysed flight.
 
-| Learned hover too high by | 8% | 10% | 15% | 20% | 30% |
-|---|---|---|---|---|---|
-| Climbs to | 5 m | 7 m | 20 m | 43 m | 119 m |
+## 6e. The fix (approved): `3ec10fd`, `182a09d`
+1. **Blind descent** starts at 0.70 x learned hover and goes down by 0.03 per second. The
+   brake step and the 8 s forgetting had no use left and are gone.
+2. **Blind touchdown:** at low throttle with quiet gyros, move the throttle by 0.2 x hover for
+   0.5 s, then back. In the air the accelerometer follows by 0.14 g or more, on the ground
+   it does not (limit 0.07 g). "During" is compared with the average of "before" and
+   "after", so growing drag cancels. Two "ground" answers in a row are needed.
+3. **15 s limit** for blind descent only, as a backstop.
+4. **No arming without fresh barometer data.** One setting, `ORCH_ARM_NEEDS_BARO` in
+   `orchestrator.h`, on by default. Off: `make clean && make EXTRA_CFLAGS=-DORCH_ARM_NEEDS_BARO=0`.
+   - The pilot sees: motors stay off; app "Arming refused: barometer not working: fix it,
+     then arm switch OFF and ON"; the console says the same; the start-up check prints
+     "ARMING WILL BE REFUSED". **The transmitter shows nothing.**
+   - Checked only when arming. It never stops a flying drone.
+   - It checks that data arrives, not that the values make sense. The start-up check can
+     say FAIL for values out of range, and the drone still arms.
 
-**False touchdown in the air:** at 30% the motors are then stopped as "touchdown" at up to
-140 m (event 27, aux 5). Falling fast, air drag makes the accelerometer read about 1 g, and
-60% of a too high hover is still a lot of throttle. Without a barometer nothing else refuses.
-- **It can happen for real:** hover = throttle / accelerometer reading, so an accelerometer
-  that reads low while the props turn gives a hover that is too high. Never a barometer,
-  30 s of flight: 8% low climbs 2 m, 10% low 6 m, 15% low 26 m.
-- The barometer was dead in our only analysed flight, so this case applies to our drone.
-- **Before any link-loss test in the air:** a working barometer, and a log that shows body z
-  within a few percent of -1000 mg in a steady hover.
+**Never climbs** (`run_blind.sh 6`): hover 0.52 / 0.57 / 0.62, from 2 / 5 / 10 / 30 m, straight and
+curved thrust, learned hover 0.70 / 0.85 / 1 / 1.15 / 1.30 x the true one, or an accelerometer
+wrong by the same amount, or 4 g of vibration. Highest climb in 2160 runs: 0.01 m.
 
-## 6e. PLAN for 6d: a safe blind descent (NOT approved, NOT in the code)
-Simulated in scratch copies only. No firmware, simulator or test file was changed.
-
-**Proposal**
-1. Blind descent starts at 0.70 x learned hover and goes down by 0.03 per second.
-   No braking step. Descent with a working barometer stays as it is.
-2. A new touchdown test for blind descent (below), instead of "reads 1 g".
-3. A 15 s limit for blind descent only, instead of 60 s, as a backstop.
-4. Remove the 8 s forgetting from 6c.
-5. Refuse to arm without a working barometer.
-
-**Options compared.** Hover 0.57, link lost in a hover, barometer fails at the loss.
-Landing speed in m/s from 2 / 5 / 10 / 30 m, worst of 3 noise patterns:
-
-| Option | Learned hover 30% low | Correct | 30% high | Climbs above the start |
+| Landing at hover 0.57, straight thrust, m/s, from | 2 m | 5 m | 10 m | 30 m |
 |---|---|---|---|---|
-| Now | 3.4 / 5.3 / 7.3 / 12.1 | 1.3 / 2.3 / 3.5 / 6.9 | 32 / 32 / 33 / 36 | **about 103 m** |
-| **(a) 0.70, 0.03/s** | 4.4 / 7.3 / 10.0 / 16.6 | 3.8 / 6.0 / 7.9 / 13.1 | 2.9 / 3.8 / 5.9 / 9.7 | no |
-| (a) 0.75, 0.03/s | 4.3 / 7.1 / 9.7 / 16.1 | 3.3 / 5.8 / 7.5 / 12.4 | 2.7 / 3.5 / 5.4 / 9.6 | no |
-| (a) 0.60, 0.03/s | 4.6 / 7.7 / 10.6 / 17.4 | 4.1 / 6.8 / 8.9 / 14.9 | 3.9 / 5.2 / 7.4 / 12.6 | no |
-| (b) cut after 3 s | 3.4 / 5.3 / 7.3 / 18.6 | 1.3 / 7.0 / 11.5 / 20.6 | 12 / 14 / 17 / 23 | 7 m |
-| (b) cut after 6 s | 3.4 / 5.3 / 7.3 / 12.1 | 1.3 / 2.3 / 4.1 / 18.2 | 21 / 22 / 23 / 28 | 27 m |
-| (c) cut the motors | 6.1 / 9.4 / 13.0 / 21.4 | same | same | no |
+| hover learned 30% too low | 4.4 | 7.3 | 10.0 | 16.6 |
+| right | 3.8 | 6.0 | 7.9 | 13.1 |
+| 30% too high | 2.9 | 3.8 | 5.9 | 9.7 |
 
-- (b) with a time based on the last known height climbed up to 97 m.
-- 0.70, not 0.75: with hover 30% too high they give 91% and 97.5% of the thrust needed.
-- Error beyond 30%, from 5 m, with (a): 50% rises 0.1 m, 60% 0.4 m, 80% about 20 m.
-- Lost during a steady climb, (a) coasts up 0.8 m at 1 m/s and 2.0 m at 2 m/s; 1.0 and
-  2.6 m if the accelerometer reads 23% low.
-- **Cost:** with a correct hover, landing from 5 m goes from 2.3 to 6.0 m/s.
+With curved thrust up to 19.6 m/s from 30 m. Compared options: see `41f98aa`.
+**Lost while climbing** it still coasts up: 0.8 m from 1 m/s, 2.0 m from 2 m/s.
+**Beyond 30%:** 50% too high rises 0.1 m, 60% 0.4 m, 80% about 20 m.
 
-**New touchdown test:** does the accelerometer follow the throttle? At low throttle with
-quiet gyros, move the throttle by 0.2 x hover for 0.5 s, then back. Compare "during" with
-the average of "before" and "after", so growing drag cancels. In the air the reading moves
-0.14-0.28 g, on the ground about 0. Below 0.07 g twice in a row means ground.
-- A single step down was not enough: it gave one false touchdown at 20 m.
-- The final test: 0 motors stopped above ground in 800 runs (hover 0.20-0.65, 2-30 m).
-  Longest descent 6.7 s. Motors ran at most 4.5 s after landing, 14.0 s at hover 0.20.
+**Can vibration fool the touchdown check?** Hover 0.57, 5 / 10 / 30 m, learned hover 30% low,
+right and 30% high. All levels are at hover and grow with thrust.
 
-**8 s forgetting:** results with (a) were identical with and without it. Only the braking
-step used that estimate.
-
-**Barometer dead before takeoff**
-
-| | Refuse to arm (proposed) | Allow (today) |
+| Added to the sensor | Motors cut in the air | On the ground, stopped only by the 15 s limit |
 |---|---|---|
-| Arm switch ON | motors stay off; app and console say why | motors start |
-| Start-up | `[FAIL] Barometer`, arming blocked | `[FAIL] Barometer`, then "READY" |
-| Link loss from 5 m | about 0.5 m/s, unless it fails later | about 6 m/s with (a) |
-| Downside | no flying until repaired; nothing shows on the transmitter | easy to miss |
+| Propeller vibration (85 Hz and up) to 8 g and 80 deg/s | never | never |
+| Gyro vibration 160 deg/s | never | always |
+| Slow swing up to 0.15 g, 0.4 to 1.5 Hz | never | from 0.1 g near 1 Hz |
+| **Slow swing 0.2 g at 1.1 Hz** | **14 of 216, up to 22 m high** | 94 of 216 |
+| Slow swing 0.25 g at 0.7 and 1 Hz | 8 and 2 of 216 | 147 and 191 of 216 |
+| Slow swing 0.4 g at 0.5 Hz | 15 of 216 | 115 of 216 |
+| Error that grows with throttle, 0.3 g | never | 18 of 54 |
+| The same, reading 0.5 g low, lost while still climbing | 3 of 27, 0.3 m high | 18 of 27 |
 
-It checks only at arming and never stops a flying drone. The barometer is retried every
-5 s; once it answers, the switch must go OFF and ON again.
+- **So the danger is a slow swing of 0.2 g or more, at 0.5 to 1.1 Hz**: the probe itself takes
+  1 s. Fast vibration can look slow, because 500 samples per second fold it down (aliasing).
+- **Check in the first hover log:** accelerometer z, filtered to below 2 Hz, must stay within
+  0.1 g. The vibration here is a guess, not measured on our drone.
+- Repeat one: `sitl takeoff:0.57:40:steady:alt=30:nobaro:beat=0.2:beatf=1.1`, `SITL_SEED=1..24`,
+  also with `:learn=0.7` and `:learn=1.3`.
 
-**Files it would change:** `control/fs_descent.c/.h`, `app/src/orchestrator.c`, `events.h`,
-`preflight.c`, `tools/tuner/tune_proto.py` and its test, `tests/host/test_fs_descent.c`,
-`sim/sitl/run/`, `README.md`, this note. Some are outside the task's list.
+## 6f. Link lost at 30 deg of roll with a barometer: cause found, fixed (`26b0413`)
+**Cause:** the climb estimate took the thrust along the drone's own z axis as "up". Leaning
+30 deg takes 13% more thrust just to stay level, and that looked like a climb. At the loss
+it believed +1.06 m/s; the truth was -0.5. So the descent cut the throttle.
+**Fix:** use only the vertical part of the accelerometer, from the roll and pitch angles.
 
-**Existing tests on the scratch version:** all scenarios pass with unchanged limits,
-including hover 0.15 and 0.65, which fail today. Four unit tests fail because they describe
-the old behaviour, and would need rewriting: `test_no_false_climb_without_baro`,
-`test_blind_ramp_rate`, `test_stale_baro_goes_blind_for_good`,
-`test_touchdown_needs_every_condition`.
+| | Before | After |
+|---|---|---|
+| `linklost_tilt30`, fastest descent (limit 1) | 1.46 m/s | 0.62 to 0.86 |
+| `linklost_turn30_right` / `_left` of `agent/attfix`, in a scratch copy | 1.32 / 1.32 | pass, tilt too |
 
-**The simulator cannot settle:** vibration that changes with throttle could look like "in
-the air" on the ground (then the 15 s limit ends it); 0.07 g needs checking in a real log;
-air drag is a guess, so the 30 m speeds are rough; no wind and no landing shock. From much
-higher than 30 m, the 15 s limit would stop the motors in the air.
+Still open: the tilt check, see "Still failing" in 6. `agent/attfix`'s two `yawhold` failures are
+its own and did not change.
+
+## 6g. What this changes for `agent/nav`
+No function was added, removed or changed, and `nav.c` compiles as it is. Tried in a
+scratch copy of `agent/nav` (`9696182`) with the new `fs_descent.c/.h`: **all 216 nav
+scenarios pass, 1 unit test fails** (point 2).
+
+| Changed | Effect on nav |
+|---|---|
+| Input: new `accel_is_body` | Leave it out (false): nav already passes the vertical part. True would correct the lean twice |
+| State: `braking`, `brake_ms` gone; `blind_ms`, `probe*` new | nav does not use them |
+| State: `testing` | Blind: set after the first "ground" answer. Nav's levelling still works |
+| State: `ground_timing` | Now always false in blind descent |
+| Blind descent | Starts at 0.70 x hover: a harder landing. 15 s limit, so from very high the motors stop in the air |
+| `up_cm_s` without a barometer | No longer forgets over 8 s. nav's own copy never did |
+
+**To do when the branches are joined:**
+1. `nav.c` multiplies `vel_p` and `vel_i` by hover, and since `3daa95d` `fs_descent` does too.
+   Pass `fix16_mul(CLIMB_P, F16(0.33))` and `fix16_mul(CLIMB_I, F16(0.33))` instead, or at hover 0.57
+   the correction is 1.7 x too strong. Tried: all nav scenarios pass.
+2. `test_nav.c`, `test_old_data_is_never_used`: it feeds 1 g whatever the throttle does, which now
+   rightly means "on the ground". Feed `-(throttle / HOVER)` there. Tried: passes.
+3. `mavlink_out.c` (`agent/nav`, `mavlink`, `modes`, `comms`): add the text for arm reason 7 to
+   `refused[]`.
+4. `nav`'s and `attfix`'s `orchestrator.c` must keep the line `.accel_is_body = true`.
 
 ## 7. NOT tested, or uncertain
 **Nothing here was tested on the board.** The simulator has no vibration, prop
 wash or wind.
-- **Vibration** may keep the accelerometer or gyro check from passing. Then the
-  props turn on the ground until the 60 s limit.
+- **Vibration** may keep the accelerometer or gyro check from passing. Then the props turn
+  on the ground until the time limit: 60 s, blind 15 s. In the air see the table in 6e.
 - **It still coasts up** after a hard takeoff: up to 5.3 m higher than at the moment of
   loss (0.5 s of it before the loss is noticed). It cannot stop at once.
-- **Blind descent is a hard landing:** 2.7 m/s from 5 m, 7.0 m/s after a climb to 21 m.
+- **Blind descent is a hard landing:** 6 m/s from 5 m, like a free fall from 1.8 m; 12 m/s
+  after a climb to 19 m. Air drag is a guess, and there is no wind or bounce.
   A stuck barometer: 1.6 m/s.
-- **After landing the props turn** for about 5 s, or 10 s without a barometer.
+- **After landing the props turn** for about 3 to 5 s.
+- **Blind from very high** the 15 s limit stops the motors in the air. 30 m take 7 s at most.
 - **The method trusts the accelerometer.** Prop vibration could shift its average, and
   the simulator has none. Check this in a real log before relying on it: in a steady
   hover, body z must average about -1000 mg.
-- Below a hover throttle of about 0.13 the lowest allowed
+- With a barometer, below a hover throttle of about 0.13 the lowest allowed
   throttle (0.08) is above the touchdown line, so only the 60 s limit stops the motors.
 - **Above about 30 m** the 60 s limit can stop the motors in the air.
 - **Throttle below 5% in the air** counts as "not flying": link loss disarms at once.
@@ -277,6 +317,7 @@ wash or wind.
   armed, and each blocks the loop for a few ms.
 
 **Board steps, props OFF:**
+0. Unplug the barometer, arm: must be refused, and the app must say why. Plug it in again.
 1. Flash, let the self test pass, check that the level reading is right.
 2. Arm, throttle at 0, transmitter off: must disarm in about 0.5 s.
 3. Arm, throttle above 25%, transmitter off: motors keep turning, then should stop
