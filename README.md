@@ -40,6 +40,7 @@ Lattice flies an F450 quadcopter from an ARIES v3 board: a fixed-rate 500 Hz con
 - ESP32 bridge on UART2: joins your Wi-Fi (or makes its own), logs every flight to its flash, serves logs over HTTP
 - **Lattice PID Tuner** (PyQt6): live graphs, parameter editing, save to board, event console with the start-up checks from power-on, flight-log viewer and an automatic flight-health report
 - Works over Wi-Fi (ESP32) or directly over the ARIES USB cable
+- **Mission Planner** (view only, MAVLink v2 over UDP 14550): attitude, sensor status and event messages; not yet tested on the board
 
 ## Hardware
 
@@ -108,6 +109,7 @@ make monitor    # serial console, 115200 (Ctrl-A Ctrl-Q quits)
 | `SERIAL_PORT` | auto-detected ARIES, else `/dev/ttyUSB0` | board serial port |
 | `FLASH_TOOL` | `~/vega-flasher/flasher.bat` | flasher script |
 | `OPT` | `-Og -g` | optimisation flags |
+| `GPS_ON_UART2` | `0` | `1` = UART2 for the GPS, no ESP32 link (they cannot share the port) |
 | `TEST` | — | build a hardware test instead of the firmware (see [Testing](#testing)) |
 
 ### First power-up
@@ -158,6 +160,7 @@ platform/thejas32/  HAL implementation, board pin map, linker script
 tests/              hardware test programs (one part each) and tests/host unit tests
 tools/tuner/        PID Tuner app, protocol library, flight-health report, ESP32 firmware
 tools/gcs_app/      earlier serial GCS app
+third_party/        official MAVLink v2 headers (only the messages we send)
 sim/                laptop SITL experiments
 notes/              design notes and wiki
 freertos-thejas32/  VEGA BSP and FreeRTOS port (git submodule)
@@ -196,4 +199,4 @@ This is experimental flight software.
 
 Lattice is released under the [MIT License](LICENSE).
 
-Third-party code keeps its own license: FreeRTOS (MIT, `freertos-thejas32/FreeRTOS_Source/LICENSE.md`) and the CDAC VEGA SDK (its own terms, in the submodule).
+Third-party code keeps its own license: the MAVLink headers (MIT, `third_party/mavlink/COPYING`), FreeRTOS (MIT, `freertos-thejas32/FreeRTOS_Source/LICENSE.md`) and the CDAC VEGA SDK (its own terms, in the submodule).

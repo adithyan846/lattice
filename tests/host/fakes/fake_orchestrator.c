@@ -78,9 +78,14 @@ void orchestrator_get_status(orchestrator_status_t *s)
     memset(s, 0, sizeof(*s));
     s->state = g_fake_orch.state;
     s->armed = orchestrator_is_armed();
-    s->imu_ok = true;
+    s->imu_ok = !g_fake_orch.imu_bad;
     s->rc_ok = true;
     s->alt_hold = g_fake_orch.alt_hold_active;
+    s->roll_deg = g_fake_orch.roll_deg;
+    s->pitch_deg = g_fake_orch.pitch_deg;
+    s->compass_ok = g_fake_orch.compass_ok;
+    s->compass_valid = g_fake_orch.compass_valid;
+    s->compass_heading_cdeg = g_fake_orch.heading_cdeg;
 }
 
 void orchestrator_get_tuning(orchestrator_tuning_t *t)
@@ -90,6 +95,8 @@ void orchestrator_get_tuning(orchestrator_tuning_t *t)
     t->time_us = g_fake_orch.tick_count * 2000U;
     for (int m = 0; m < 4; m++)
         t->motor_us[m] = 1000;
+    for (int a = 0; a < 3; a++)
+        t->gyro[a] = g_fake_orch.gyro[a];
 }
 
 void orchestrator_take_loop_stats(uint32_t *tick_us_max, uint32_t *late_us_max)

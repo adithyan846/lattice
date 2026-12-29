@@ -433,6 +433,13 @@ static preflight_status_t check_baro(void)
 
 static preflight_status_t check_gps(void)
 {
+    if (!gps_enabled())
+    {
+        pr("\r\n[3b] GPS\r\n");
+        pr_result("GPS off (UART2 used by ESP32)", PREFLIGHT_SKIP, "");
+        return PREFLIGHT_SKIP;
+    }
+
     pr("\r\n[3b] GPS (u-blox SAM-M10Q on UART2)\r\n");
 
     int ret = gps_init();

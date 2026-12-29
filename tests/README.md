@@ -30,7 +30,9 @@ The new firmware modules compiled for the laptop against fake hardware
 (`tests/host/fakes`), with the address/undefined-behaviour sanitizers on:
 events, params, param_store (power cuts, corruption, write window),
 tune_link (protocol 3, start-up text, refusal codes, USB port), PID, iBUS
-parser (failsafe frames), ESC driver.
+parser (failsafe frames), ESC driver, self-test (UART2 stays with the ESP32
+link) and MAVLink (timing, priority; packets decoded with `pymavlink`, which
+must be installed or those tests are skipped).
 
 ```sh
 make test-host      # host C tests + the Python tests in tools/tuner/tests

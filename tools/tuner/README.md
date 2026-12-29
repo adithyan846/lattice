@@ -147,6 +147,22 @@ fills up the **oldest** log is deleted.
 
 ---
 
+## Mission Planner (view only)
+
+Needs ESP32 firmware 1.3. Laptop on the same Wi-Fi, choose **UDP**, port
+**14550**, Connect. If nothing is found (some hotspots block broadcast), use
+**UDPCl** with the ESP32's address and port 14550. The Tuner app can run at the
+same time.
+
+- "Getting Params" does not finish, because the drone has no MAVLink
+  parameters: press **Cancel**.
+- Nothing you press there reaches the flight controller.
+- Yaw comes from an uncalibrated compass: do not rely on it.
+
+Not yet tested on the drone. Details: `notes/agents/NOTE_mavlink.md`.
+
+---
+
 ## 4. ESP32 LED
 
 | LED | Meaning |

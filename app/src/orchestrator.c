@@ -1517,7 +1517,7 @@ static void gps_service(uint32_t now)
 
     /* Finding the receiver blocks for up to ~1.3 s: only retry on the
      * ground, never while armed. */
-    if (g_orch.state == ORCH_STATE_ARMED ||
+    if (!gps_enabled() || g_orch.state == ORCH_STATE_ARMED ||
         !time_reached(now, g_orch.last_gps_retry_us + ORCH_GPS_RETRY_US))
         return;
 
