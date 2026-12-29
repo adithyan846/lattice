@@ -49,15 +49,14 @@ down, and `fs_descent` for the last 10 m. `fs_descent` alone stops the motors af
 from above 30 m still in the air (`NOTE_failsafe.md`).
 
 **Pilot:** roll or pitch stick over 3 deg, throttle moved by 10%, or the mode switch turned
-takes over at once. The
-throttle follows when the stick meets it, so it does not jump. Yaw is always the pilot's.
-Nav never comes back by itself.
+takes over at once. The throttle follows when the stick meets it, so it does not jump. Yaw is
+always the pilot's. Nav never comes back by itself.
 
 ## 3. What changed
 - `control/nav.c/.h`: the module, integers only. `nav_update()` every tick, works every 10 ms.
 - `sim/sitl/sim_plant.c/.h`: wind and gusts. `sim_gps_compass.c/.h`: GPS (5 Hz, 120 ms late,
   about 1 m of slow wander) and compass (47 ms late).
-- `sim/sitl/run/sitl_nav.c`, `run_nav.sh`: the simulator-only hook and 220 scenarios.
+- `sim/sitl/run/sitl_nav.c`, `run_nav.sh`: the simulator-only hook and 218 scenarios.
   `sitl_main.c`, `sitl.h`, `build.sh`: call and build them.
 - `tests/host/test_nav.c` and `Makefile`: unit tests.
 - `orchestrator.c`: **not touched**.
@@ -84,8 +83,8 @@ Nav never comes back by itself.
   nav. RAM 168,544 B before and after, because the linker drops nav. Connected, it adds
   11.6 KB of code and 680 B of data, plus `pos_est` (992 B of data and its code).
 - `test_nav`: 606,772 checks, 0 failed. 50 deliberate bugs in `nav.c`: all noticed.
-- `run_nav.sh 1`: 218 of 218 pass, plus 2 known failures. `run_nav.sh 20`: **39 of 4360 runs
-  fail**, all on the 3 m limit, plus the known ones (20 of 20 each):
+- `run_nav.sh 1`: 216 of 218 pass, the other 2 are the known failure. `run_nav.sh 20`: of 4360
+  runs, 40 are the known failure and **39 more fail**, all on the 3 m limit:
 
 | | Runs over 3 m | Worst |
 |---|---|---|
@@ -141,9 +140,10 @@ printed, not checked (next section).
    throttle. `stop_motors`: `set_state(ORCH_STATE_DISARMED)`, as `fs_service()` does.
 5. Refuse altitude hold while `mode != NAV_OFF`, and switch it off when a command starts.
 6. Only one of the two may act on a lost radio. `alt_hold` = altitude hold engaged,
-   `mode_switch` = its position. Call `nav_update()` **before** the link-loss branch of
-   `rc_service()` acts: if nav then has `mode != NAV_OFF`, do not call `fs_start()`; just
-   switch altitude hold off. Flying by hand without altitude hold stays with `fs_start()`.
+   `mode_switch` = its position. In the link-loss branch of `rc_service()` do not call
+   `fs_start()` yet. Call it right after `nav_update()` in the same tick, and only if nav
+   still says `NAV_OFF` (flying by hand without altitude hold). Otherwise nav has taken
+   over: switch altitude hold off.
    When the radio returns, do not turn the present switch position into a command: only a
    turn of the switch is one.
 7. Copy `mission_item_t` to `nav_item_t` field by field (same fields and units).
