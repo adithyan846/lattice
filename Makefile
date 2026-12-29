@@ -133,6 +133,7 @@ LATTICE_SRCS := \
 	platform/thejas32/uart.c \
 	platform/thejas32/flash.c \
 	platform/thejas32/pwm.c \
+	platform/thejas32/adc_bus.c \
 	platform/thejas32/div64.c
 
 # Select I2C HAL based on build mode
@@ -153,6 +154,7 @@ LATTICE_INCLUDES := \
 	-I$(ROOT)/app/include \
 	-I$(ROOT)/app/src \
 	-I$(ROOT)/core/include \
+	-I$(ROOT)/devices/ads1015 \
 	-I$(ROOT)/devices/bmp280 \
 	-I$(ROOT)/devices/esc \
 	-I$(ROOT)/devices/ibus \
@@ -216,6 +218,7 @@ C_SOURCES := \
   $(ROOT)/interfaces/compass/compass.c \
   $(ROOT)/interfaces/imu/imu.c \
   $(ROOT)/interfaces/gps/gps.c \
+  $(ROOT)/devices/ads1015/ads1015.c \
   $(ROOT)/devices/bmp280/bmp280.c \
   $(ROOT)/devices/esc/esc.c \
   $(ROOT)/devices/hmc5883l/hmc5883l.c \

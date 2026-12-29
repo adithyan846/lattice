@@ -12,6 +12,7 @@ INC     := -I. -Ifakes -I$(ROOT)/app/src -I$(ROOT)/control -I$(ROOT)/hal/include
            -I$(ROOT)/platform/thejas32/board -I$(ROOT)/devices/ibus -I$(ROOT)/devices/esc \
            -I$(ROOT)/interfaces/gps -I$(ROOT)/interfaces/imu -I$(ROOT)/interfaces/barometer \
            -I$(ROOT)/interfaces/compass -I$(ROOT)/devices/m10q -I$(ROOT)/devices/bmp280 \
+           -I$(ROOT)/devices/ads1015 -I$(ROOT)/platform/thejas32 \
            -isystem $(ROOT)/third_party/mavlink
 
 FAKE_HAL  := fakes/fake_hal.c
@@ -45,11 +46,13 @@ SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
 SRC_test_pos_est     := $(ROOT)/control/pos_est.c $(ROOT)/control/attitude.c $(CONTROL)
 SRC_test_battery     := $(ROOT)/control/battery.c
+# test_ads1015.c includes adc_bus.c itself, to put a fake controller under it
+SRC_test_ads1015     := $(ROOT)/devices/ads1015/ads1015.c $(ROOT)/control/battery.c
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
          test_pid test_attitude test_alt_hold test_fs_descent test_ibus test_esc \
          test_preflight_uart2 test_mavlink test_pos_est \
-         test_battery
+         test_battery test_ads1015
 
 .PHONY: all run clean
 all: run
