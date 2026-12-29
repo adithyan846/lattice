@@ -103,6 +103,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "mavlink_out.h"
+
 /* Brings up UART2.  Safe to call more than once (later calls do nothing). */
 void tune_link_init(void);
 
@@ -132,6 +134,10 @@ void tune_link_set_running(void);
 /* Self-test failed (main.c fault loop): report NOT_SAFE and the failures,
  * answer PING, refuse everything else.  Call after tune_link_init(). */
 void tune_link_set_not_safe(uint8_t fail_mask);
+
+/* What the MAVLink telemetry shows of the board (self-test running or failed,
+ * longest tick).  `vehicle` is left NULL. */
+void tune_link_board_state(mavlink_out_board_t *board);
 
 /* Once per main-loop pass.  Never blocks. */
 void tune_link_service(void);

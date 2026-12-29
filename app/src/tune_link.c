@@ -39,7 +39,7 @@
 
 #define TL_UART_ESP             HAL_UART_2
 #define TL_UART_USB             HAL_UART_0
-#define TL_ESP_ENABLED          (!GPS_ON_UART2) /* board.h: UART2 is the GPS's */
+#define TL_ESP_ENABLED          BOARD_UART2_ESP32   /* board.h: who owns UART2 */
 #define TL_BAUD                 250000U     /* UART2; UART0 stays at 115200 */
 #define TL_PROTO_VERSION        3U          /* 2: events, two ports; 3: link from power-on, TEXT */
 
@@ -456,6 +456,15 @@ static void send_events(void)
     }
 }
 
+void tune_link_board_state(mavlink_out_board_t *board)
+{
+    board->starting = g.starting;
+    board->not_safe = g.not_safe;
+    board->fail_mask = g.fail_mask;
+    board->tick_us_max = g.tick_us_max;
+    board->vehicle = NULL;                  /* view only, generic autopilot */
+}
+
 /* One MAVLink packet per pass at most, and only when nothing else needs the
  * ESP32 port.  Nothing is stored for later: when there is no room the message
  * is not built, and the next one carries newer values. */
@@ -471,13 +480,8 @@ static void send_mavlink(uint32_t now_ms)
         hal_uart_tx_pending(TL_UART_ESP) > TL_MAVLINK_QUEUE)
         return;
 
-    const mavlink_out_board_t board =
-    {
-        .starting = g.starting,
-        .not_safe = g.not_safe,
-        .fail_mask = g.fail_mask,
-        .tick_us_max = g.tick_us_max,
-    };
+    mavlink_out_board_t board;
+    tune_link_board_state(&board);
     uint8_t packet[MAVLINK_OUT_MAX];
     uint32_t n = mavlink_out_next(now_ms, &board, packet);
     if (n == 0U)

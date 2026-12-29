@@ -13,17 +13,12 @@
 #include <stddef.h>
 #include <string.h>
 
-/* One channel, nothing received: the library keeps only its sequence counter.
- * Left out: its float helper functions, and packet signing (SHA-256), which we
- * do not use. */
-#define MAVLINK_COMM_NUM_BUFFERS        1
-#define MAVLINK_NO_CONVERSION_HELPERS
-#define MAVLINK_NO_SIGN_PACKET
-#define MAVLINK_NO_SIGNATURE_CHECK
-#include "minimal/mavlink.h"
+#include "mavlink_lib.h"
 #include "common/mavlink_msg_sys_status.h"
 #include "common/mavlink_msg_attitude.h"
 #include "common/mavlink_msg_statustext.h"
+#include "common/mavlink_msg_gps_raw_int.h"
+#include "common/mavlink_msg_mission_current.h"
 #include "standard/mavlink_msg_global_position_int.h"
 
 #define MO_SYSTEM_ID            1U
@@ -32,6 +27,9 @@
 #define MO_HEARTBEAT_MS         1000U
 #define MO_SYS_STATUS_MS        1000U
 #define MO_ATTITUDE_MS          100U
+#define MO_ATTITUDE_RADIO_MS    250U    /* half-duplex radio: leave room to listen */
+#define MO_GPS_RAW_MS           1000U
+#define MO_MISSION_MS           1000U
 #define MO_POSITION_MS          500U
 #define MO_TEXT_GAP_MS          200U
 #define MO_TEXT_LEN             50U     /* STATUSTEXT text field */
@@ -60,13 +58,21 @@ typedef struct
 
 static struct
 {
-    period_t heartbeat, sys_status, attitude, position, text;
+    period_t heartbeat, sys_status, attitude, position, text, gps_raw, mission;
     uint16_t event_sent;        /* newest event already sent */
     int32_t  home_alt_mm;       /* GPS altitude where it was armed */
     bool     home_set;
 } g;
 
 static mavlink_message_t g_msg;
+
+/* The one sequence counter and parser state of the link (mavlink_lib.h). */
+mavlink_status_t *mavlink_get_channel_status(uint8_t chan)
+{
+    static mavlink_status_t status;
+    (void)chan;
+    return &status;
+}
 
 /* ============================================================================
  * NUMBERS
@@ -293,6 +299,15 @@ static bool build_heartbeat(const mavlink_out_board_t *b)
         default:                     m.system_status = MAV_STATE_BOOT;        break;
         }
     }
+    if (b->vehicle != NULL)
+    {
+        m.autopilot = MAV_AUTOPILOT_ARDUPILOTMEGA;
+        m.base_mode |= MAV_MODE_FLAG_CUSTOM_MODE_ENABLED;
+        m.custom_mode = (uint32_t)b->vehicle->mode;
+        if (b->vehicle->mode == MAVLINK_MODE_AUTO || b->vehicle->mode == MAVLINK_MODE_RTL ||
+            b->vehicle->mode == MAVLINK_MODE_LAND)
+            m.base_mode |= MAV_MODE_FLAG_GUIDED_ENABLED | MAV_MODE_FLAG_AUTO_ENABLED;
+    }
     (void)mavlink_msg_heartbeat_encode(MO_SYSTEM_ID, MAV_COMP_ID_AUTOPILOT1, &g_msg, &m);
     return true;
 }
@@ -339,9 +354,15 @@ static bool build_sys_status(uint32_t now_ms, const mavlink_out_board_t *b)
     m.onboard_control_sensors_health = health;
     uint32_t load = (uint32_t)b->tick_us_max * 1000U / MO_LOOP_US;      /* 0.1 % */
     m.load = (uint16_t)(load > 1000U ? 1000U : load);
-    m.voltage_battery = MO_VOLTAGE_UNKNOWN; /* no battery sensor */
+    m.voltage_battery = MO_VOLTAGE_UNKNOWN;
     m.current_battery = -1;
     m.battery_remaining = -1;
+    if (b->vehicle != NULL && b->vehicle->battery_ok)
+    {
+        m.voltage_battery = b->vehicle->battery_mv;
+        m.current_battery = b->vehicle->battery_ca;
+        m.battery_remaining = b->vehicle->battery_pct;
+    }
     (void)mavlink_msg_sys_status_encode(MO_SYSTEM_ID, MAV_COMP_ID_AUTOPILOT1, &g_msg, &m);
     return true;
 }
@@ -415,6 +436,47 @@ static bool build_position(uint32_t now_ms, const mavlink_out_board_t *b)
     return true;
 }
 
+static bool build_gps_raw(uint32_t now_ms, const mavlink_out_board_t *b)
+{
+    if (b->starting || !gps_enabled())
+        return false;
+
+    mavlink_gps_raw_int_t m;
+    memset(&m, 0, sizeof(m));
+    m.time_usec = (uint64_t)now_ms * 1000U;
+    m.eph = m.epv = m.vel = m.cog = 0xFFFFU;    /* unknown: the receiver gives PDOP, not HDOP */
+
+    gps_data_t p;
+    if (gps_get_latest(&p) && gps_alive(now_ms))
+    {
+        m.lat = p.lat_e7;
+        m.lon = p.lon_e7;
+        m.alt = p.alt_msl_mm;
+        m.satellites_visible = p.num_sv;
+        m.h_acc = p.h_acc_mm;
+        m.v_acc = p.v_acc_mm;
+        m.fix_type = 1U;                        /* connected, no fix */
+        if (p.fix_ok && (p.fix == GPS_FIX_3D || p.fix == GPS_FIX_GNSS_DR))
+            m.fix_type = 3U;
+        else if (p.fix_ok && p.fix == GPS_FIX_2D)
+            m.fix_type = 2U;
+    }                                           /* else 0: no GPS connected */
+    (void)mavlink_msg_gps_raw_int_encode(MO_SYSTEM_ID, MAV_COMP_ID_AUTOPILOT1, &g_msg, &m);
+    return true;
+}
+
+static bool build_mission(const mavlink_out_board_t *b)
+{
+    mavlink_mission_current_t m;
+    memset(&m, 0, sizeof(m));
+    m.seq = b->vehicle->mission_seq;
+    m.total = b->vehicle->mission_total;
+    m.mission_state = b->vehicle->mission_state;
+    m.mission_mode = (b->vehicle->mode == MAVLINK_MODE_AUTO) ? 1U : 2U;
+    (void)mavlink_msg_mission_current_encode(MO_SYSTEM_ID, MAV_COMP_ID_AUTOPILOT1, &g_msg, &m);
+    return true;
+}
+
 static bool build_text(void)
 {
     static const uint8_t severity[] =       /* ev_severity_t -> MAV_SEVERITY */
@@ -464,12 +526,17 @@ void mavlink_out_start(void)
 {
     g.heartbeat.sent = g.sys_status.sent = g.attitude.sent = false;
     g.position.sent = g.text.sent = false;
+    g.gps_raw.sent = g.mission.sent = false;
 }
+
+void mavlink_out_mission_now(void) { g.mission.sent = false; }
 
 uint32_t mavlink_out_next(uint32_t now_ms, const mavlink_out_board_t *board,
                           uint8_t out[MAVLINK_OUT_MAX])
 {
     bool have = false;
+    const mavlink_out_vehicle_t *radio = board->vehicle;
+    bool quiet = (radio != NULL && radio->heartbeat_only);  /* a transfer runs */
 
     /* A timer restarts even when there was nothing to send, so an unavailable
      * message costs one check per period, not one per pass. */
@@ -478,6 +545,8 @@ uint32_t mavlink_out_next(uint32_t now_ms, const mavlink_out_board_t *board,
         mark(&g.heartbeat, now_ms);
         have = build_heartbeat(board);
     }
+    if (quiet && !have)
+        return 0U;
     if (!have && g.event_sent != events_latest() && due(&g.text, now_ms, MO_TEXT_GAP_MS))
     {
         mark(&g.text, now_ms);
@@ -493,7 +562,17 @@ uint32_t mavlink_out_next(uint32_t now_ms, const mavlink_out_board_t *board,
         mark(&g.position, now_ms);
         have = build_position(now_ms, board);
     }
-    if (!have && due(&g.attitude, now_ms, MO_ATTITUDE_MS))
+    if (!have && radio != NULL && due(&g.mission, now_ms, MO_MISSION_MS))
+    {
+        mark(&g.mission, now_ms);
+        have = build_mission(board);
+    }
+    if (!have && radio != NULL && due(&g.gps_raw, now_ms, MO_GPS_RAW_MS))
+    {
+        mark(&g.gps_raw, now_ms);
+        have = build_gps_raw(now_ms, board);
+    }
+    if (!have && due(&g.attitude, now_ms, (radio != NULL) ? MO_ATTITUDE_RADIO_MS : MO_ATTITUDE_MS))
     {
         mark(&g.attitude, now_ms);
         have = build_attitude(now_ms, board);

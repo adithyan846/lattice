@@ -29,15 +29,25 @@
 /* BMP280 on header J4: SPI2CLK / SPI2MOSI / SPI2MISO / SPI2CSN (CS0) */
 #define BOARD_SPI_BARO_BUS   HAL_SPI_BUS_2
 
-/* UART0 = USB console + GCS link, UART1 = FlySky iBUS receiver,
- * UART2 = ESP32 link OR the GPS, never both: the GPS driver changes the baud
- * rate, and each of the two would read the other's bytes.
- *   default             UART2 is the ESP32's (250000 baud), GPS off
- *   make GPS_ON_UART2=1 UART2 is the GPS's, no ESP32 link
- *                       (GPS TX -> UART2 RX, GPS RX -> UART2 TX) */
+/* UART0 = USB console + GCS link, UART1 = FlySky iBUS receiver.
+ * UART2 has ONE owner, chosen when the firmware is built: each user has its
+ * own baud rate and would read the other's bytes.
+ *   make                 telemetry radio, raw MAVLink, 57600 (mav_link.h)
+ *   make LINK=esp32      ESP32 link, 250000: bench only, the ESP32 is not
+ *                        allowed in the competition
+ *   make GPS_ON_UART2=1  the GPS, no link at all
+ *                        (GPS TX -> UART2 RX, GPS RX -> UART2 TX)
+ * The Makefile always passes both settings.  The defaults here only serve the
+ * simulators and host tests that do not. */
 #ifndef GPS_ON_UART2
 #define GPS_ON_UART2         0
 #endif
+#ifndef LINK_ESP32
+#define LINK_ESP32           1
+#endif
+#define BOARD_UART2_ESP32    (!GPS_ON_UART2 && LINK_ESP32)
+#define BOARD_UART2_RADIO    (!GPS_ON_UART2 && !LINK_ESP32)
+#define BOARD_RADIO_UART     HAL_UART_2
 #define BOARD_GPS_UART       HAL_UART_2
 
 /*
