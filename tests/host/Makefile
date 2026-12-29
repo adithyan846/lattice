@@ -30,6 +30,11 @@ SRC_test_preflight_uart2 := $(ROOT)/app/src/preflight.c $(ROOT)/interfaces/gps/g
                         $(ROOT)/devices/m10q/m10q.c $(ROOT)/devices/ibus/ibus.c \
                         $(ROOT)/devices/esc/esc.c $(SRC_test_tune_link)
 SRC_test_pid         := $(ROOT)/control/pid.c $(CONTROL)
+# the UART2 test also runs the flight loop: the real orchestrator, not the fake
+SRC_test_preflight_uart2 := $(filter-out $(FAKE_ORCH),$(SRC_test_preflight_uart2)) \
+                        $(ROOT)/app/src/orchestrator.c $(ROOT)/control/angle.c \
+                        $(ROOT)/control/attitude.c $(ROOT)/control/gyro_cal.c \
+                        $(ROOT)/control/mixer.c $(ROOT)/control/pid.c
 SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
 
