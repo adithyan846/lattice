@@ -60,6 +60,7 @@ typedef struct
     double euler_deg[3];           /* roll, pitch, yaw */
     double omega_dps[3];           /* body rates */
     double thrust_n[4];
+    double wind_ned_mps[3];        /* mean + gust, now */
     bool on_ground;
 } sim_truth_t;
 
@@ -84,6 +85,13 @@ void sim_plant_truth(sim_truth_t *out);
 /* SITL faults / scenario helpers. */
 void sim_plant_set_imu_dropout(bool dropout);
 void sim_plant_set_baro_dropout(bool dropout);
+
+/* Wind (off by default).  Air moves at mean + gust; drag follows the speed
+ * through the air.  gust_mps is the 1-sigma size of a slowly changing random
+ * part (north and east, 2 s memory, cut at 2.5 sigma).  Own random stream:
+ * without wind every older scenario stays exactly as it was.
+ * On the ground, static friction then also stops the wind from pushing. */
+void sim_plant_set_wind(double north_mps, double east_mps, double gust_mps);
 
 /* Hover throttle for this plant (0..1). */
 double sim_plant_hover_throttle(void);
