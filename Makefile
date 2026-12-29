@@ -119,6 +119,7 @@ LATTICE_SRCS := \
 	app/src/params.c \
 	app/src/param_store.c \
 	app/src/events.c \
+	app/src/flog.c \
 	app/src/tune_link.c \
 	app/src/mavlink_out.c \
 	$(wildcard core/*.c) \

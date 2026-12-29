@@ -20,6 +20,8 @@ CONTROL   := $(ROOT)/control/fix16.c $(ROOT)/control/filter.c
 
 # test name -> sources under test (+ fakes)
 SRC_test_events      := $(ROOT)/app/src/events.c $(FAKE_HAL)
+SRC_test_flog        := $(ROOT)/app/src/flog.c $(ROOT)/app/src/events.c $(FAKE_HAL)
+SRC_test_flash_driver := $(ROOT)/platform/thejas32/flash.c
 SRC_test_params      := $(ROOT)/app/src/params.c $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
 SRC_test_param_store := $(ROOT)/app/src/param_store.c $(ROOT)/app/src/params.c \
                         $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
@@ -47,7 +49,11 @@ SRC_test_pos_est     := $(ROOT)/control/pos_est.c $(ROOT)/control/attitude.c $(C
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
          test_pid test_attitude test_alt_hold test_fs_descent test_ibus test_esc \
-         test_preflight_uart2 test_mavlink test_pos_est
+         test_preflight_uart2 test_mavlink test_pos_est test_flog \
+         test_flash_driver
+
+# the real flash driver, with a stand-in for the vendor's spi.h
+$(OUT)/test_flash_driver: INC += -Ifakes/thejas32 -I$(ROOT)/platform/thejas32
 
 .PHONY: all run clean
 all: run

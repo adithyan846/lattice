@@ -148,12 +148,26 @@ static uint32_t g_erases;
 static int32_t  g_fail_after = -1;
 static bool     g_fail_erase;
 
+static struct
+{
+    uint32_t prog_us, erase_us;
+    uint64_t busy_until;
+    uint32_t cut_in, seed;
+    bool     off, stuck, wrong_chip;
+    int32_t  bad_byte;
+    uint32_t programs, erases, refused, while_busy;
+} g_log;
+
 void fake_flash_reset(void)
 {
     memset(g_flash, 0xFF, sizeof(g_flash));
     /* something recognisable where the bootloader and firmware live */
-    for (uint32_t i = 0; i < BOARD_FLASH_WRITE_START; i++)
+    for (uint32_t i = 0; i < BOARD_FLASH_LOG_START; i++)
         g_flash[i] = (uint8_t)(i * 7U + 3U);
+    memset(&g_log, 0, sizeof(g_log));
+    g_log.prog_us = 700;
+    g_log.erase_us = 60000;
+    g_log.bad_byte = -1;
     g_outside = 0;
     g_erases = 0;
     g_fail_after = -1;
@@ -220,6 +234,126 @@ int hal_flash_program(uint32_t addr, const uint8_t *data, uint32_t len)
         g_flash[addr + i] &= data[i];       /* NOR: program clears bits only */
     }
     return 0;
+}
+
+/* ---- log window ---- */
+void fake_flog_set_times(uint32_t p, uint32_t e) { g_log.prog_us = p; g_log.erase_us = e; }
+void fake_flog_cut_at(uint32_t n, uint32_t seed) { g_log.cut_in = n; g_log.seed = seed; }
+bool fake_flog_power_is_off(void)    { return g_log.off; }
+void fake_flog_power_on(void)        { g_log.off = false; g_log.cut_in = 0; g_log.busy_until = 0; }
+void fake_flog_stuck_busy(bool on)   { g_log.stuck = on; }
+void fake_flog_bad_bit(int32_t off)  { g_log.bad_byte = off; }
+void fake_flog_wrong_chip(bool on)   { g_log.wrong_chip = on; }
+uint32_t fake_flog_programs(void)    { return g_log.programs; }
+uint32_t fake_flog_erases(void)      { return g_log.erases; }
+uint32_t fake_flog_refused(void)     { return g_log.refused; }
+uint32_t fake_flog_while_busy(void)  { return g_log.while_busy; }
+
+static uint32_t log_rand(void)
+{
+    g_log.seed = g_log.seed * 1664525U + 1013904223U;
+    return g_log.seed >> 8;
+}
+
+/* True when the power fails during the command that is starting now. */
+static bool log_cut_now(void)
+{
+    if (g_log.cut_in == 0U || --g_log.cut_in != 0U)
+        return false;
+    g_log.off = true;
+    return true;
+}
+
+int hal_flash_log_open(void)
+{
+    return g_log.off ? -EIO : g_log.wrong_chip ? -ENODEV : 0;
+}
+
+bool hal_flash_log_writable(uint32_t offset, uint32_t len)
+{
+    return len > 0U && offset < BOARD_FLASH_LOG_SIZE &&
+           len <= BOARD_FLASH_LOG_SIZE - offset;
+}
+
+int hal_flash_log_busy(void)
+{
+    if (g_log.off)
+        return -EIO;
+    return (g_log.stuck || g_us < g_log.busy_until) ? 1 : 0;
+}
+
+int hal_flash_log_read(uint32_t offset, uint8_t *buf, uint32_t len)
+{
+    if (buf == NULL || !hal_flash_log_writable(offset, len))
+    {
+        g_log.refused++;
+        return -EINVAL;
+    }
+    int busy = hal_flash_log_busy();
+    if (busy != 0)
+    {
+        g_log.while_busy += busy > 0 ? 1U : 0U;
+        return busy > 0 ? -EBUSY : busy;
+    }
+    memcpy(buf, &g_flash[BOARD_FLASH_LOG_START + offset], len);
+    return 0;
+}
+
+int hal_flash_log_program_start(uint32_t offset, const uint8_t *data, uint32_t len)
+{
+    if (data == NULL || !hal_flash_log_writable(offset, len) || len > HAL_FLASH_PAGE_SIZE ||
+        (offset % HAL_FLASH_PAGE_SIZE) + len > HAL_FLASH_PAGE_SIZE)
+    {
+        g_log.refused++;
+        return -EINVAL;
+    }
+    int busy = hal_flash_log_busy();
+    if (busy != 0)
+    {
+        g_log.while_busy += busy > 0 ? 1U : 0U;
+        return busy > 0 ? -EBUSY : busy;
+    }
+    g_log.programs++;
+    uint8_t *cell = &g_flash[BOARD_FLASH_LOG_START + offset];
+    bool cut = log_cut_now();
+    uint32_t done = log_rand() % 5U;            /* 0 = nothing ... 4 = nearly all */
+    for (uint32_t i = 0; i < len; i++)
+    {
+        uint8_t d = data[i];
+        if (cut)                                /* the bits of a page go together: */
+            for (uint32_t b = 0; b < 8U; b++)   /* any of them may be missing      */
+                if (log_rand() % 4U >= done)
+                    d |= (uint8_t)(1U << b);
+        if ((int32_t)(offset + i) == g_log.bad_byte)
+            d |= 1U;
+        cell[i] &= d;
+    }
+    g_log.busy_until = g_us + g_log.prog_us;
+    return cut ? -EIO : 0;
+}
+
+int hal_flash_log_erase_start(uint32_t offset)
+{
+    if ((offset % HAL_FLASH_SECTOR_SIZE) != 0U ||
+        !hal_flash_log_writable(offset, HAL_FLASH_SECTOR_SIZE))
+    {
+        g_log.refused++;
+        return -EINVAL;
+    }
+    int busy = hal_flash_log_busy();
+    if (busy != 0)
+    {
+        g_log.while_busy += busy > 0 ? 1U : 0U;
+        return busy > 0 ? -EBUSY : busy;
+    }
+    g_log.erases++;
+    uint8_t *cell = &g_flash[BOARD_FLASH_LOG_START + offset];
+    bool cut = log_cut_now();
+    uint32_t done = log_rand() % 5U;
+    for (uint32_t i = 0; i < HAL_FLASH_SECTOR_SIZE; i++)
+        cell[i] = !cut ? 0xFFU : log_rand() % 4U < done ? 0xFFU : (uint8_t)(cell[i] | log_rand());
+    g_log.busy_until = g_us + g_log.erase_us;
+    return cut ? -EIO : 0;
 }
 
 /* ============================================================================

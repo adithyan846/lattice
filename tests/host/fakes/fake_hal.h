@@ -42,6 +42,22 @@ uint32_t fake_flash_erase_count(void);
 void     fake_flash_fail_after_bytes(int32_t bytes);  /* -1: never; simulates power cut */
 void     fake_flash_fail_erase(bool fail);
 
+/* ---- flash, log window (hal_flash_log_*): commands take time, as on the chip ---- */
+void     fake_flog_set_times(uint32_t prog_us, uint32_t erase_us);
+/* Cut the power during the n-th program/erase from now (1 = the next one; 0 =
+ * never).  That command takes effect only partly, then nothing answers until
+ * fake_flog_power_on().  `seed` picks how much of it gets done. */
+void     fake_flog_cut_at(uint32_t n, uint32_t seed);
+bool     fake_flog_power_is_off(void);
+void     fake_flog_power_on(void);
+void     fake_flog_stuck_busy(bool on);          /* the chip never gets ready  */
+void     fake_flog_bad_bit(int32_t offset);      /* this byte keeps a 1 bit; -1 off */
+void     fake_flog_wrong_chip(bool on);
+uint32_t fake_flog_programs(void);
+uint32_t fake_flog_erases(void);
+uint32_t fake_flog_refused(void);                /* outside the window: must stay 0 */
+uint32_t fake_flog_while_busy(void);             /* commands sent to a busy chip: 0 */
+
 /* ---- PWM ---- */
 void     fake_pwm_reset(void);
 uint32_t fake_pwm_pulse(uint32_t ch);
