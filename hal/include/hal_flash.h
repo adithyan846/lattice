@@ -34,3 +34,35 @@ int hal_flash_program(uint32_t addr, const uint8_t *data, uint32_t len);
 
 /* True when [addr, addr + len) lies inside the writable window. */
 bool hal_flash_writable(uint32_t addr, uint32_t len);
+
+/* ============================================================================
+ * FLIGHT LOG WINDOW (BOARD_FLASH_LOG_START .. BOARD_FLASH_LOG_END)
+ *
+ * Addresses here are OFFSETS into the log window, so a caller cannot even name
+ * a firmware or parameter address; offsets outside the window are refused.
+ *
+ * These functions never wait for the chip to finish.  program_start and
+ * erase_start send the command and return; ask hal_flash_log_busy() on later
+ * loop passes.  Each SPI wait inside them gives up after a short fixed number
+ * of polls, so a dead SPI controller cannot stop the 500 Hz loop.
+ * ========================================================================== */
+
+/* At boot only (may wait up to 1 s if the chip is still erasing after a CPU
+ * reset).  -ENODEV if the chip is not the 2 MB AT25SF161 (ID 1F 86 01). */
+int hal_flash_log_open(void);
+
+/* True when [offset, offset + len) lies inside the log window. */
+bool hal_flash_log_writable(uint32_t offset, uint32_t len);
+
+/* 1 = still programming / erasing, 0 = ready, negative = error. */
+int hal_flash_log_busy(void);
+
+/* -EBUSY while the chip is busy. */
+int hal_flash_log_read(uint32_t offset, uint8_t *buf, uint32_t len);
+
+/* Start programming (inside one 256-byte page, erased beforehand).  Not
+ * verified: read back once hal_flash_log_busy() returns 0. */
+int hal_flash_log_program_start(uint32_t offset, const uint8_t *data, uint32_t len);
+
+/* Start erasing one 4 KB sector.  Call only while disarmed. */
+int hal_flash_log_erase_start(uint32_t offset);

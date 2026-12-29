@@ -15,13 +15,29 @@
 #define BOARD_I2C_COMPASS_BUS HAL_I2C_BUS_0
 /* On-board AT25SF161 (2 MB) boot flash: SPI3, mode 3, CS0, as in the VEGA
  * ARIES Arduino core (libraries/EEPROM_SPI).  Was wrongly SPI0 (unused).
- * The firmware image lives at the start (the core reserves 0x00000-0x3FFFF).
- * hal_flash refuses any erase/program outside the writable window below:
- * the last two 4 KB sectors, used for saved parameters. */
+ *
+ * Layout, read back from the chip on 2026-12-18 (notes/wiki/Ground Station.md):
+ *   0x000000-0x001FFF  bootloader
+ *   0x040000           upload header (128 bytes), then the firmware at 0x040080
+ *   0x07E080           highest end a firmware can have: it must fit the 248 KB
+ *                      of RAM it is copied to (platform/thejas32/thejas32.ld)
+ *   0x080000-0x1FDFFF  flight log (app/src/flog.c), 382 sectors
+ *   0x1FE000-0x1FFFFF  saved parameters (app/src/param_store.c)
+ * There are two separate write windows in hal_flash: the parameter functions
+ * cannot write the log and the log functions cannot write anything else. */
 #define BOARD_SPI_FLASH_BUS      HAL_SPI_BUS_3
 #define BOARD_FLASH_SIZE         0x200000UL
-#define BOARD_FLASH_WRITE_START  0x1FE000UL
+#define BOARD_FLASH_WRITE_START  0x1FE000UL     /* parameters */
 #define BOARD_FLASH_WRITE_END    0x200000UL
+#define BOARD_FLASH_FW_END_MAX   0x07E080UL     /* 0x040080 + 248 KB */
+#define BOARD_FLASH_LOG_START    0x080000UL
+#define BOARD_FLASH_LOG_END      0x1FE000UL
+#define BOARD_FLASH_LOG_SIZE     (BOARD_FLASH_LOG_END - BOARD_FLASH_LOG_START)
+
+_Static_assert(BOARD_FLASH_LOG_START >= BOARD_FLASH_FW_END_MAX, "log overlaps the firmware");
+_Static_assert(BOARD_FLASH_LOG_END <= BOARD_FLASH_WRITE_START, "log overlaps the parameters");
+_Static_assert(BOARD_FLASH_LOG_START % 4096U == 0U && BOARD_FLASH_LOG_END % 4096U == 0U,
+               "the log must be whole sectors");
 
 /* LSM6DSO on header J7: SPI1CLK / SPI1MOSI / SPI1MISO / SPI1CSN (CS0) */
 #define BOARD_SPI_IMU_BUS    HAL_SPI_BUS_1
