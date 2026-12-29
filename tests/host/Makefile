@@ -43,11 +43,13 @@ SRC_test_preflight_uart2 := $(filter-out $(FAKE_ORCH),$(SRC_test_preflight_uart2
                         $(ROOT)/control/alt_hold.c $(ROOT)/control/fs_descent.c
 SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
+SRC_test_mission     := $(ROOT)/control/mission.c
 SRC_test_pos_est     := $(ROOT)/control/pos_est.c $(ROOT)/control/attitude.c $(CONTROL)
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
          test_pid test_attitude test_alt_hold test_fs_descent test_ibus test_esc \
-         test_preflight_uart2 test_mavlink test_pos_est
+         test_preflight_uart2 test_mavlink test_pos_est \
+         test_mission
 
 .PHONY: all run clean
 all: run
