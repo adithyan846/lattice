@@ -1,6 +1,6 @@
 # Note: MAVLink v2 telemetry for Mission Planner
 
-**Branch / last code commit:** `agent/mavlink` / `57e62e6`
+**Branch / last code commit:** `agent/mavlink` / `bbb619d`
 **Status:** waiting for a board test. Nothing here has run on the ARIES or the ESP32.
 
 ## 1. The problem, in two sentences
@@ -23,7 +23,8 @@ Also, the GPS search changed the speed of the serial port that the ESP32 uses, s
 | STATUSTEXT | per event, max 5/s | texts in `event_text()` |
 
 ## 3. What changed
-- `board.h`, `gps.c/.h`, `preflight.c`, `Makefile`: UART2 has one owner; the self-test prints "GPS off (UART2 used by ESP32)". Commit `081e33a`, alone, so it can go to `main` first.
+- `board.h`, `gps.c/.h`, `preflight.c`, `Makefile`: UART2 has one owner; the self-test prints "GPS off (UART2 used by ESP32)". Commit `081e33a`.
+- `orchestrator.c`: one line, no GPS retry every 15 s when GPS is off. Commit `bbb619d`. These two commits contain no MAVLink and can go to `main` first (section 9).
 - `third_party/mavlink/`: official headers, `c_library_v2` commit `17d42c3`, unmodified. Only what we use (about 300 KB). `COPYING` is from the matching `mavlink/mavlink` revision.
 - `app/src/mavlink_out.c/.h`: builds the messages, integers only.
 - `app/src/tune_link.c/.h`: carries them. Parameter list and event replay now wait when the queue is 3/4 full.
@@ -46,7 +47,7 @@ Uses the pass's own time. A new clock read could be 1 ms later than `now_ms`; th
 
 ## 5. What I tried that did not work
 - My first version did a new clock read there (the bug above). The old fakes hid it because their clock stood still during a pass.
-- Limiting MAVLink alone was not enough. At 250 Hz samples the queue already overflowed when the ESP32 opened a log, even without MAVLink. That is why the parameter list and events now wait.
+- Limiting MAVLink alone was not enough. At 250 Hz samples the queue already overflowed when the ESP32 opened a log, even without MAVLink (5 samples in 4 s). That is why the parameter list and events now wait. **At 100 Hz, the rate our ESP32 asks for, nothing was lost before either**, so this only helps if the rate is raised.
 - The library's packet signing added 1.8 KB. We do not use it, so it is switched off.
 
 ## 6. Tested (laptop only)
@@ -56,6 +57,7 @@ Uses the pass's own time. A new clock read could be 1 ms later than `now_ms`; th
 | `make test-host` | 10 C programs, 0 failed; 12 pymavlink tests and 19 tuner tests passed |
 | `make esp32-build` | compiles (39 % of flash) |
 
+- **UART2 after 60 s:** the real `orchestrator.c` runs 60 s disarmed in the host test. UART2 stays at 250000 baud, the link talks every second, 0 GPS retries (4 without the fix).
 - **RAM:** 145,808 -> 155,472 bytes (+9,664) of 253,952.
 - **Priority:** 4 s at 250 Hz with two log openings: 1000 samples with and without MAVLink, 0 dropped. On an overloaded link, 0 MAVLink packets were sent.
 - **Loop time:** the board code in an RV32 instruction simulator needs 5,000 to 12,000 instructions in a pass that sends MAVLink, against about 800 to 1,500 in an idle pass. **Estimate:** 0.05 to 0.12 ms of the 2 ms at one instruction per clock. The real chip is slower than that by an unknown factor. About 14 passes per second send something.
@@ -72,11 +74,11 @@ Uses the pass's own time. A new clock read could be 1 ms later than `now_ms`; th
 **Roll and pitch are the flight filter's estimate**, not the truth. `ORCH_ATT_ALPHA` is 0.98, so it follows the accelerometer within about 0.1 s. The yaw investigation (`NOTE_yaw.md` on `agent/yaw`) thinks it can read too level in flight.
 
 **Other limits**
-- The orchestrator still retries the GPS every 15 s while disarmed and prints a line (about 3 ms). It may cause a "Loop overrun" text each time. The fix is one line in `orchestrator.c`, which was not on my file list.
+- The host tests print "left shift of negative value" for `orchestrator.c:425` (`milli_to_fix16`). That line is older than this branch, and the test passes; GCC defines the result, the C standard does not. Not changed.
 - Events sent before Mission Planner connects are not shown there (the Tuner app has them).
 - Some phone hotspots block broadcast. Then use Mission Planner's **UDPCl** with the ESP32's address and port 14550.
 - Anyone on the same Wi-Fi can view the telemetry.
-- `agent/log-gaps` also edits the `.ino`; `agent/rc-failsafe` edits `tune_link.c`, `events.h` and `preflight.c`. Its new events will show as "Event 26: ..." until texts are added.
+- `agent/rc-failsafe` edits `orchestrator.c`, `tune_link.c`, `events.h` and `preflight.c`. Its new events will show as "Event 26: ..." until texts are added.
 - `make test-host` does not rebuild when only firmware files change. Delete `build/host-tests` first (`agent/rc-failsafe` fixes this).
 
 **Safe test steps, props off, you do the flashing**
@@ -91,3 +93,16 @@ Uses the pass's own time. A new clock read could be 1 ms later than `now_ms`; th
 1. Why is a late ATTITUDE message thrown away, but a late event kept for the next pass?
 2. The test clock used to stand still inside a loop pass. Which bug did that hide, and why?
 3. What two things stop Mission Planner's Arm button from starting the motors?
+
+## 9. Merging: what goes where
+**UART2 fix to `main` first.** Tested on `origin/main` (`bae69c1`) in a temporary worktree, without the MAVLink commits: `make` (145,856 bytes of RAM), `make GPS_ON_UART2=1` and `make test-host` all pass. Take `081e33a` **as it is** (same hash), then cherry-pick `bbb619d`. Then `agent/mavlink` merges later without conflicts. If both are cherry-picked, the later merge conflicts.
+
+**Lost samples: `60cd0c5` here and `agent/log-gaps` are two different problems.**
+
+| | `60cd0c5` (this branch) | `agent/log-gaps` (`51860bc`, `fcafc4c`) |
+|---|---|---|
+| Where | send queue on the ARIES, `tune_link.c` | the ESP32 logger and the log checker |
+| Problem | a few samples lost when a log opens, at 250 Hz only | gaps of seconds in real flight logs |
+| State | fixed, laptop test only | measures the cause; no fix yet |
+
+They fit together: its `tx_drop` counter shows whether the ARIES dropped samples. Both branches edit only one common file, `lattice_esp32.ino`. A trial merge outside git had no conflicts and compiled. Nothing was merged.
