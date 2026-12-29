@@ -927,7 +927,7 @@ static void control_update(uint32_t dt_us)
     fix16_t ay = milli_to_fix16(g_orch.imu.accel_mg[1]);
     fix16_t az = milli_to_fix16(g_orch.imu.accel_mg[2]);
 
-    attitude_update(&g_orch.attitude, gx, gy, ax, ay, az, dt);
+    attitude_update(&g_orch.attitude, gx, gy, gz, ax, ay, az, dt);
 
     g_orch.roll_rate_sp =
         angle_update(&g_orch.angle_roll,
