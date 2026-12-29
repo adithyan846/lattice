@@ -19,6 +19,8 @@ extern double sim_hover;    /* throttle at which it hovers                      
 extern double sim_acc_gain; /* accelerometer scale error, 1 = perfect           */
 extern bool   sim_curve;    /* thrust grows with throttle squared, not linearly */
 
+extern double sim_yaw_deg;  /* where the nose points at the start               */
+
 double   sim_hover_throttle(void);
 void     sim_start(double alt_m);
 double   sim_time_s(void);
@@ -32,5 +34,7 @@ int  check_result(void);    /* 0 = every check passed */
 
 /* sitl_rc.c: runs the scenario if the name is one of its own. */
 bool sitl_rc_run(const char *name, int *exit_code);
+/* sitl_nav.c: the same for names that start with "nav:". */
+bool sitl_nav_run(const char *name, int *exit_code);
 
 #endif
