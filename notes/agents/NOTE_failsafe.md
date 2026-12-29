@@ -1,7 +1,8 @@
 # Note: controlled descent when the radio link is lost
 
 **Branch / last code commit:** `agent/rc-failsafe`, `4f22486`
-**Status:** waiting for a board test. Simulator only, never flown.
+**Status:** two problems at our real hover value (6c), fix waiting for approval. Simulator
+only, never flown.
 
 > **Switching the transmitter off no longer stops the motors in flight.** The arm
 > switch is the kill switch, and it only works while the radio link is up. With
@@ -94,13 +95,58 @@ Direct, not through `arm_request`: with the link back and the switch ON,
 | Throttle-step check, `linklost_althold` only (looser) | from loss | from 0.49 s after | Altitude hold makes its own steps until the loss is detected |
 | `rollhold` error limit (stricter) | 10 deg | 5 deg | Measured 4.2 |
 | Integral limit in the unit test (follows the code) | 0.25 | 0.10 | Code limit lowered |
-| Takeoff check "still goes up" (looser, my own new check) | no speed above 0.1 m/s after the time limit | highest point within the same time limit, and < 0.3 m won back | It failed on 2-10 cm wobbles |
+| Takeoff check "still goes up" (looser, my own new check) | no speed above 0.1 m/s after the time limit | highest point within the same time limit, and < 0.3 m won back | It failed on 2-10 cm wobbles. **Rerun with the old rule on today's code:** 0 of 6912 runs fail at hover 0.20-0.50; at 0.65 one case fails (5 of 6 runs). It can be put back |
 | Blind ramp unit test (follows the code) | 0.297-0.303 | 0.285-0.291 | Blind now starts at 0.97 x hover |
 | Same reason: wait before the 1 s gap test | 16.0 s | 14.7 s | 60% of hover is reached earlier |
 | Range unit test, "not climbing" input | 0 cm/s | 40 cm/s | Same throttle limits; 0 would start the ground test |
 
 No limit from the task was changed. `linklost_tilted` gets 1.5 s to level before
 the 5 deg limit counts; 0.5 s of that is the link timeout. It passes narrowly: 4.7.
+
+## 6b. Real hover throttle, from the flight of 2026-12-19 (19:51)
+`~/lattice_tuning/flights/flight_test_20261219_195112/samples.csv`. Times are seconds
+from the start of the file; board time = + 76.5 s. `thr` is the same 0..1 number as
+`throttle` in `fs_descent`.
+- **In the air from about 89.5 to 109.5 s**, then the flip. Before that the drone was
+  on its legs, up to 0.49-0.52 throttle: it did not turn when told to.
+- **Hover = 0.57, likely range 0.56-0.58.** Height is not logged. But a flight that
+  starts on the ground and stays below 12 m is only possible with a hover of
+  0.560-0.575 (below 25 m: 0.547-0.577).
+
+| Steady part | Throttle | Spread (sd) | Mean tilt |
+|---|---|---|---|
+| 92.6-94.3 s | 0.575 | 0.0005 | 3.4 deg |
+| 102.2-104.0 s | 0.549 | 0.0013 | 5.6 deg |
+| 105.4-107.8 s | 0.599 | 0.0009 | 2.3 deg |
+
+  Mean 0.574, sd between the parts 0.025. In each part it may have climbed or sunk
+  slowly, so no single part is the hover value.
+- **Battery drop: cannot be told.** No voltage in the log, and 20 s is too short:
+  anything from -0.004 to +0.005 per second fits.
+- Limits: the logged tilt is probably too small (old filter, see `NOTE_yaw.md` on
+  `agent/yaw`); no accelerometer in the log, so the -1000 mg check is still open.
+- **The barometer did not work on that flight** (start-up check: driver code -3).
+  Every link loss would have been a blind descent.
+
+## 6c. Link loss at the real hover value: two problems, NOT fixed yet
+Hover 0.52, 0.57, 0.62; all scenarios; 5 noise patterns; loss 0.5, 1, 2, 5 and 30 s after
+takeoff; barometer working, failing at the loss, and dead from start-up.
+1. **Sinks faster than 1 m/s, up to 1.28, with a working barometer.** 40 of 3795 runs fail. Cause:
+   `vel_p` and `vel_i` are fixed throttle amounts. At hover 0.57 the same amount pushes
+   about 40% less than at 0.33, so a climb is stopped too slowly. After 2 s the code
+   takes that for the ground and lowers the throttle.
+2. **No barometer from start-up: lands at 5.0 m/s instead of 2.4** (from 5 m, after 60 s of
+   flight) if the accelerometer is only 1% off while the props turn. Cause: `up_cm_s` adds
+   up that error for the whole flight, so the code brakes a climb that is not there.
+   Earlier tests missed it: their accelerometer had the same error on the ground.
+
+**Proposed fix, tried in a scratch copy only:** scale both gains with hover / 0.33, and
+without a barometer forget `up_cm_s` over 8 s before the loss.
+Same runs: 0 of 3795 fail. Problem 2: 2.4 m/s. All 14 checks, 1200 noise runs and unit tests pass, and the old
+"still goes up" rule passes everywhere.
+**Still fails with the fix:** accelerometer 3% off in flight (sinks at up to 1.3 m/s, or
+climbs too long); hover 0.15 blind as before; new: hover 0.65, no barometer, curved thrust,
+lost at 3 s: highest point after 1.67 s, limit 1.5.
 
 ## 7. NOT tested, or uncertain
 **Nothing here was tested on the board.** The simulator has no vibration, prop
@@ -115,7 +161,7 @@ wash or wind.
 - **The method trusts the accelerometer.** Prop vibration could shift its average, and
   the simulator has none. Check this in a real log before relying on it: in a steady
   hover, body z must average about -1000 mg.
-- **Our real hover throttle is still not measured.** Below about 0.13 the lowest allowed
+- Below a hover throttle of about 0.13 the lowest allowed
   throttle (0.08) is above the touchdown line, so only the 60 s limit stops the motors.
 - **Above about 30 m** the 60 s limit can stop the motors in the air.
 - **Throttle below 5% in the air** counts as "not flying": link loss disarms at once.
