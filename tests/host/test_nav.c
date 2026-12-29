@@ -160,7 +160,7 @@ static void test_signs_by_hand(void)
 static void test_lean_limit(void)
 {
     /* it never gets there: the wind-up must stop at 15 deg in total */
-    nav_item_t it = item(900, 900, 1000, 5, 200);
+    nav_item_t it = item(340, 340, 1000, 5, 200);
     start(5000, true);
     S.in.heading_deg = FX(20);
     CHECK_EQ(nav_mission(&S.nav, &it, 1), NAV_OK);
@@ -278,6 +278,233 @@ static void test_link_loss(void)
     CHECK(S.out.use_attitude);
 }
 
+typedef enum { L_HOLD, L_MISSION, L_ALT_HOLD } flown_t;
+
+static void fly_as(flown_t what)            /* 40 m north of home */
+{
+    nav_item_t it = item(60, 0, 1000, 5, 200);
+    start(5000, true);
+    move_to(40, 0);
+    S.in.mode_switch = 2;
+    S.in.alt_hold = what == L_ALT_HOLD;
+    if (what == L_HOLD) CHECK_EQ(nav_hold(&S.nav), NAV_OK);
+    if (what == L_MISSION) CHECK_EQ(nav_mission(&S.nav, &it, 1), NAV_OK);
+    ticks(3000);
+    CHECK_EQ(S.out.mode, what == L_HOLD ? NAV_HOLD : what == L_MISSION ? NAV_MISSION : NAV_OFF);
+}
+
+static void link(bool ok)
+{
+    S.in.stick_valid = ok;
+    if (!ok) S.in.alt_hold = false;         /* the orchestrator may drop it at once */
+}
+
+static void test_link_loss_flies_home(void)
+{
+    for (int k = 0; k < 3; k++)
+    {
+        fly_as((flown_t)k);
+        link(false);
+        ticks(10);
+        CHECK_EQ(S.out.mode, NAV_RTL);
+        CHECK_EQ(S.out.step, NAV_STEP_WAIT);
+        CHECK_EQ(S.out.fault, NAV_FAULT_LINK);
+        CHECK(S.out.use_attitude && S.out.use_throttle);
+        ticks(500);
+        CHECK(S.out.roll_deg == 0 && S.out.pitch_deg == 0);
+        ticks(460);
+        CHECK_EQ(S.out.step, NAV_STEP_WAIT);
+        CHECK(S.out.roll_deg == 0 && S.out.pitch_deg == 0);
+        ticks(60);
+        CHECK_EQ(S.out.mode, NAV_RTL);
+        CHECK_EQ(S.out.step, NAV_STEP_CLIMB);
+        CHECK_EQ(S.out.fault, NAV_FAULT_LINK);
+        S.alt = 15;
+        ticks(100);
+        CHECK_EQ(S.out.step, NAV_STEP_FLY);
+        CHECK(fabs(D(S.out.target_m[0])) < 0.5);
+    }
+}
+
+/* Flying by hand without altitude hold stays with the flight code. */
+static void test_link_loss_by_hand_is_not_navs(void)
+{
+    start(5000, true);
+    link(false);
+    ticks(3000);
+    CHECK_EQ(S.out.mode, NAV_OFF);
+
+    start(5000, false);                     /* altitude hold, on the ground */
+    S.in.alt_hold = true;
+    ticks(100);
+    link(false);
+    ticks(3000);
+    CHECK_EQ(S.out.mode, NAV_OFF);
+
+    start(5000, true);                      /* switched off before the loss */
+    S.in.alt_hold = true;
+    ticks(100);
+    S.in.alt_hold = false;
+    ticks(100);
+    link(false);
+    ticks(100);
+    CHECK_EQ(S.out.mode, NAV_OFF);
+}
+
+static void test_link_loss_without_rtl_goes_down(void)
+{
+    for (int k = 0; k < 3; k++)
+        for (int what = 0; what < 5; what++)
+        {
+            fly_as((flown_t)k);
+            if (what == 4) S.nav.home_pos_ok = false;
+            link(false);
+            ticks(20);
+            if (what == 0) { S.gps = false; S.est.horiz.last_good_ms = S.ms - 990; }
+            if (what == 1) S.in.heading_valid = false;
+            if (what == 2) S.heading = false;
+            if (what == 3) S.in.altitude_valid = false;
+            ticks(950);                     /* level, whatever is missing */
+            CHECK(S.out.roll_deg == 0 && S.out.pitch_deg == 0);
+            ticks(150);
+            CHECK_EQ(S.out.mode, NAV_LAND);
+            CHECK_EQ(S.out.fault, what == 3 ? NAV_FAULT_ALTITUDE : NAV_FAULT_LINK);
+            CHECK(S.out.step == NAV_STEP_DOWN || S.out.step == NAV_STEP_TOUCHDOWN);
+            if (what < 3) CHECK(S.out.roll_deg == 0 && S.out.pitch_deg == 0);
+        }
+}
+
+static void test_link_loss_lets_rtl_and_landing_go_on(void)
+{
+    fly_as(L_HOLD);
+    CHECK_EQ(nav_rtl(&S.nav), NAV_OK);
+    ticks(1000);
+    link(false);
+    ticks(2000);
+    CHECK_EQ(S.out.mode, NAV_RTL);
+    CHECK_EQ(S.out.step, NAV_STEP_CLIMB);
+    CHECK_EQ(S.out.fault, NAV_FAULT_NONE);
+
+    fly_as(L_HOLD);
+    S.alt = 30;
+    ticks(3000);
+    CHECK_EQ(nav_land(&S.nav), NAV_OK);
+    ticks(100);
+    link(false);
+    ticks(500);
+    CHECK_EQ(S.out.mode, NAV_LAND);
+    CHECK_EQ(S.out.step, NAV_STEP_DOWN);
+    CHECK_EQ(S.out.fault, NAV_FAULT_NONE);
+}
+
+static void test_radio_back(void)
+{
+    for (int k = 0; k < 3; k++)
+        for (int act = 0; act < 5; act++)
+        {
+            fly_as((flown_t)k);
+            link(false);
+            ticks(act == 4 ? 400 : 3000);   /* 4: back during the first second */
+            if (act == 3) S.in.mode_switch = 1;     /* turned without radio */
+            link(true);
+            if (act == 3)
+            {
+                ticks(20);
+                CHECK(!S.out.use_attitude);
+                continue;
+            }
+            ticks(3000);
+            CHECK_EQ(S.out.mode, NAV_RTL);
+            CHECK_EQ(S.out.step, NAV_STEP_CLIMB);
+            if (act == 0) S.in.mode_switch = 1;
+            if (act == 1) S.in.stick_pitch_deg = FX(-4);
+            if (act == 2) S.in.stick_throttle += FX(0.11);
+            if (act == 4) continue;
+            ticks(10);
+            CHECK(!S.out.use_attitude);
+        }
+}
+
+/* The switch that commanded RTL does not cancel it; the next turn does. */
+static void test_mode_switch(void)
+{
+    fly_as(L_HOLD);
+    S.in.mode_switch = 1;
+    CHECK_EQ(nav_rtl(&S.nav), NAV_OK);
+    ticks(1000);
+    CHECK_EQ(S.out.mode, NAV_RTL);
+    S.in.mode_switch = 0;
+    ticks(10);
+    CHECK(!S.out.use_attitude);
+}
+
+static void test_no_link_no_hold(void)
+{
+    nav_item_t it = item(60, 0, 1000, 5, 200);
+    fly_as(L_HOLD);
+    link(false);
+    ticks(3000);
+    CHECK_EQ(nav_hold(&S.nav), NAV_ERR_LINK);
+    CHECK_EQ(nav_mission(&S.nav, &it, 1), NAV_ERR_LINK);
+    CHECK_EQ(S.nav.out.mode, NAV_RTL);
+}
+
+/* 40 m and 5 m up: 60 + 40 + 10 s for climb and flight together. */
+static void test_rtl_time_limit(void)
+{
+    fly_as(L_HOLD);
+    link(false);
+    ticks(1100);
+    ticks(50000);
+    S.alt = 15;
+    ticks(57000);
+    CHECK_EQ(S.out.mode, NAV_RTL);
+    ticks(4000);
+    CHECK_EQ(S.out.mode, NAV_LAND);
+    CHECK_EQ(S.out.fault, NAV_FAULT_SLOW);
+    CHECK_EQ(S.out.step, NAV_STEP_WAIT);
+    CHECK(fabs(D(S.out.target_m[0]) - 40) < 0.5);       /* down here */
+    ticks(5100);
+    CHECK_EQ(S.out.step, NAV_STEP_DOWN);
+
+    fly_as(L_HOLD);                         /* the configured limit is shorter */
+    S.nav.cfg.rtl_max_s = 30;
+    CHECK_EQ(nav_rtl(&S.nav), NAV_OK);
+    ticks(29900);
+    CHECK_EQ(S.out.mode, NAV_RTL);
+    ticks(200);
+    CHECK_EQ(S.out.mode, NAV_LAND);
+}
+
+static void test_rtl_distance_limit(void)
+{
+    start(5000, true);
+    move_to(300, 415);                      /* 512 m: still allowed */
+    CHECK_EQ(nav_rtl(&S.nav), NAV_OK);
+    ticks(1000);
+    CHECK_EQ(S.out.mode, NAV_RTL);
+
+    start(5000, true);
+    move_to(320, 420);                      /* 528 m */
+    CHECK_EQ(nav_rtl(&S.nav), NAV_ERR_FAR);
+    CHECK_EQ(S.nav.out.mode, NAV_OFF);
+    CHECK_EQ(nav_hold(&S.nav), NAV_OK);
+    ticks(3000);
+    link(false);
+    ticks(1200);
+    CHECK_EQ(S.out.mode, NAV_LAND);
+    CHECK_EQ(S.out.fault, NAV_FAULT_FAR);
+    CHECK(fabs(D(S.out.target_m[0]) - 320) < 1);        /* down here */
+
+    fly_as(L_HOLD);                         /* carried away during RTL */
+    CHECK_EQ(nav_rtl(&S.nav), NAV_OK);
+    ticks(1000);
+    S.nav.cfg.rtl_max_m = 15;
+    ticks(10);
+    CHECK_EQ(S.out.mode, NAV_LAND);
+    CHECK_EQ(S.out.fault, NAV_FAULT_FAR);
+}
+
 /* ---------------- lost inputs ---------------- */
 
 typedef enum { GPS, HEADING_FLAG, HEADING_FROZEN, BARO_FLAG, BARO_FROZEN, EST_STOPS,
@@ -375,7 +602,7 @@ static void test_sensor_back_does_not_restart_the_mission(void)
 /* 30 s against the lean limit must not fill the integral (its limit is 1.8). */
 static void test_no_wind_up_at_the_limit(void)
 {
-    nav_item_t it = item(900, 0, 1000, 5, 200);
+    nav_item_t it = item(480, 0, 1000, 5, 200);
     start(5000, true);
     CHECK_EQ(nav_mission(&S.nav, &it, 1), NAV_OK);
     ticks(30000);
@@ -470,10 +697,10 @@ static void test_no_home_no_rtl(void)
 static void test_bad_items_change_nothing(void)
 {
     nav_item_t good = item(30, 0, 1000, 5, 200);
-    nav_item_t bad[10];
+    nav_item_t bad[11];
     nav_item_t many[NAV_MAX_ITEMS + 1];
 
-    for (int i = 0; i < 10; i++) bad[i] = good;
+    for (int i = 0; i < 11; i++) bad[i] = good;
     bad[0].alt_cm = 99;
     bad[1].alt_cm = 12001;
     bad[2].accept_radius_cm = 49;
@@ -484,13 +711,14 @@ static void test_bad_items_change_nothing(void)
     bad[7].lat_e7 += E7_N(2100);
     bad[8].lon_e7 = -LON0;
     bad[9].alt_cm = INT32_MIN;
+    bad[10] = item(360, 360, 1000, 5, 200); /* 509 m: RTL could not come back */
     for (unsigned i = 0; i <= NAV_MAX_ITEMS; i++) many[i] = good;
 
     start(5000, true);
     CHECK_EQ(nav_mission(&S.nav, &good, 1), NAV_OK);
     ticks(500);
     fix16_t target = S.out.target_m[0];
-    for (int i = 0; i < 10; i++)
+    for (int i = 0; i < 11; i++)
     {
         nav_item_t two[2] = { item(-50, 0, 1000, 5, 200), bad[i] };
         CHECK_EQ(nav_mission(&S.nav, two, 2), NAV_ERR_ITEMS);
@@ -690,6 +918,15 @@ int main(void)
     RUN(test_throttle_comes_back_without_a_jump);
     RUN(test_low_stick_is_met_from_below);
     RUN(test_link_loss);
+    RUN(test_link_loss_flies_home);
+    RUN(test_link_loss_by_hand_is_not_navs);
+    RUN(test_link_loss_without_rtl_goes_down);
+    RUN(test_link_loss_lets_rtl_and_landing_go_on);
+    RUN(test_radio_back);
+    RUN(test_mode_switch);
+    RUN(test_no_link_no_hold);
+    RUN(test_rtl_time_limit);
+    RUN(test_rtl_distance_limit);
     RUN(test_old_data_is_never_used);
     RUN(test_sensor_back_does_not_restart_the_mission);
     RUN(test_reset_moves_the_hold_target);
