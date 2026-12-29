@@ -307,16 +307,24 @@ the motors in the same case. `c55420b` makes the next one explain itself: event 
 +500 = silence, negative = the receiver sent a "no signal" frame. One such frame is enough.
 Not seen again in the next 289 s armed.
 
-**Not shown yet: that altitude hold reacts correctly.** First test: motors 16 us lower after
-the drone was moved, but with +-20 us of barometer noise and no height recorded. Second test:
-height recorded, three moves of about 80 cm, but a motor was at its limit almost all the time
-(78% throttle, and on the bench the roll/pitch I-terms grow because the drone cannot level
-itself). Repeat at about 45% throttle and within 60 s.
+**Altitude hold reacts correctly** (third test, firmware `c55420b`, 70% throttle, first 50 s
+of hold, before any motor reached its limit). Motor average compared with the formula in
+`alt_hold.c`, fed with the logged height and the saved gains, change in us:
+
+| Height against target | -10 cm | -26 | -24 | +16 | +52 | +42 | +34 | +36 | +49 |
+|---|---|---|---|---|---|---|---|---|---|
+| Measured | +11 | +18 | +24 | +6 | -24 | -25 | -29 | -42 | -57 |
+| Formula | +7 | +19 | +22 | +3 | -26 | -26 | -29 | -42 | -60 |
+
+Typical difference 2 us. This shows direction and size, NOT that the drone holds its height:
+nothing moved when the throttle changed, and there was no prop wash on the barometer.
+On the bench a motor reaches its limit after 50 to 70 s armed, because the drone cannot level
+itself and the roll/pitch I-terms grow. The two earlier tests could not show this.
 
 **Transmitter:** AUX2 only reached 1500, and "on" needs more than 1500. The end point of
 channel 6 was changed by the user: now 1120 / 2000.
 
-`c55420b` itself: host tests and 16 of 16 scenarios pass, RAM 160,032 bytes. NOT tested on the board.
+`c55420b` itself: host tests and 16 of 16 scenarios pass, RAM 160,032 bytes. It runs on the board; no armed dropout seen with it yet.
 
 ## 7. NOT tested, or uncertain
 **Only what 6h lists was tested on the board.** The simulator has no vibration, prop
