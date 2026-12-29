@@ -55,15 +55,19 @@ static bool imu_ready, baro_ready;
 static bool baro_continuous;
 bool baro_freeze;                        /* see sitl.h */
 bool baro_stuck;
+bool baro_dead;
 static uint32_t baro_last_poll_ms;
 /* Default script (kept identical to the original SITL run). */
 double sim_acc_gain = 1.0;               /* see sitl.h */
+double sim_acc_shift;
+static bool motors_turn;
 int lsm6dso_init(hal_spi_bus_t bus)   { (void)bus; imu_ready = true; return 0; }
 int lsm6dso_update(void)
 {
     imu_data_t d;
     if (!imu_ready || !sim_plant_read_imu(&d)) return -1;
     for (int i = 0; i < 3; i++) d.accel_mg[i] = (int32_t)lround(d.accel_mg[i] * sim_acc_gain);
+    if (motors_turn) d.accel_mg[2] -= (int32_t)lround(1000.0 * sim_acc_shift);
     d.timestamp_ms = (uint32_t)(sim_now_us / 1000U);
     d.valid = true;
     imu_publish(&d);
@@ -73,6 +77,7 @@ uint8_t lsm6dso_last_who_am_i(void)   { return 0x6C; }
 int bmp280_init(hal_spi_bus_t bus)
 {
     (void)bus;
+    if (baro_dead) return -3;
     baro_ready = true;
     baro_continuous = false;
     baro_last_poll_ms = 0;
@@ -187,6 +192,7 @@ void sim_ms(void)
     sim_now_us += 1000;
     sitl_set_time_us(sim_now_us);
     sitl_get_motors(motors);
+    motors_turn = motors[0] + motors[1] + motors[2] + motors[3] > 4 * 1100;
     for (int i = 0; sim_curve && i < 4; i++) {
         double u = (motors[i] - 1000) / 1000.0;
         motors[i] = (uint16_t)lround(1000.0 + 1000.0 * u * u);

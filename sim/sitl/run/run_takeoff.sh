@@ -9,7 +9,7 @@ n=${1:-1}
 jobs=$(( ($(nproc) + 1) / 2 ))
 
 for curve in "" :curve :acchigh :acclow; do
-for baro in "" :blind; do
+for baro in "" :blind :nobaro; do
 for style in "" :gentle :sit :ground; do
 for hover in ${HOVERS:-0.20 0.33 0.50}; do
 for after in ${TIMES:-0.5 1 2 5}; do

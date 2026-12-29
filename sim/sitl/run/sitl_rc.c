@@ -5,19 +5,26 @@
  * the iBUS driver run as on the board: arm by switch, climb to 5 m, hover.
  * At RC_LOSS_S the frames stop (or become receiver failsafe frames).
  *
- * takeoff:HOVER:SECONDS[:gentle|:sit|:ground][:blind][:curve|:acchigh|:acclow]
+ * takeoff:HOVER:SECONDS[:gentle|:sit|:ground][:blind|:nobaro][:curve|:acchigh|:acclow]
  *   A drone that hovers at throttle HOVER loses the link SECONDS after it
  *   leaves the ground.  Default: the pilot pulls up fast (1.5 x hover).
  *   gentle  1.1 x hover instead
  *   sit     first 10 s on the ground at 30% (or 0.9 x hover if that is less)
  *   ground  the link is lost SECONDS into that sit: it must not take off
  *   blind   the barometer stops together with the link
+ *   nobaro  the barometer never worked, as in the flight of 2026-12-19
  *   curve   thrust grows with throttle squared, as many real motors do
  *   acchigh, acclow   the accelerometer reads 3% too much or too little
+ *   shift=G  the accelerometer reads G more (in g, may be negative) only while
+ *           the motors turn, so it cannot be measured before takeoff
  * All of them: sh sim/sitl/run/run_takeoff.sh
+ *
+ * The other scenarios fly any drone too:  SITL_HOVER=0.57 ./sitl linklost
+ * SITL_NOBARO=1: the barometer never worked.
  */
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "sitl.h"
@@ -28,7 +35,8 @@
 #define RC_LOSS_S   14.0
 #define NEVER       1e9
 
-enum { BARO_OK, BARO_FREEZE, BARO_STUCK };      /* from the moment of loss */
+/* from the moment of loss, except BARO_DEAD: from start-up */
+enum { BARO_OK, BARO_FREEZE, BARO_STUCK, BARO_DEAD };
 
 typedef struct {
     const char *name;
@@ -139,10 +147,12 @@ static void pilot(const rc_case_t *c, double t, double back,
         return;
     }
 
-    *thr = sim_plant_hover_throttle() + 0.06 * (5.0 - alt) - 0.08 * up;
-    *thr = fmax(0.26, fmin(0.45, *thr));
+    /* numbers for the standard drone, scaled to this one */
+    double k = sim_hover > 0 ? sim_hover / 0.327 : 1.0;
+    *thr = sim_hover_throttle() + k * (0.06 * (5.0 - alt) - 0.08 * up);
+    *thr = fmax(k * 0.26, fmin(k * 0.45, *thr));
     if (t > RC_LOSS_S - 1.0 && t < back && c->climb)
-        *thr = 0.50;
+        *thr = k * 0.50;
     if (t > RC_LOSS_S - 0.7 && t < back)
         *roll = c->tilt_deg;
 
@@ -150,7 +160,7 @@ static void pilot(const rc_case_t *c, double t, double back,
      * until it meets the drone's own throttle, and try the roll stick. */
     if (t >= back) {
         if (t < back + 1.0)      *thr = 0.0;
-        else if (t < back + 4.0) *thr = 0.13 * (t - back - 1.0);
+        else if (t < back + 4.0) *thr = k * 0.13 * (t - back - 1.0);
         if (t > back + 0.1 && t < back + 1.1) *roll = 8.0;
     }
 }
@@ -186,6 +196,7 @@ static void fly(const rc_case_t *c, result_t *r)
     double stick = 0, prev_mean = 0, prev_down = 0;
 
     *r = (result_t){ .t_ground = -1, .t_disarm = -1 };
+    baro_dead = c->baro == BARO_DEAD;
     sim_start(0.0);
     csv_header();
 
@@ -360,10 +371,13 @@ static bool run_takeoff(const char *name, int *exit_code)
     c.gentle  = strstr(options, ":gentle") != NULL;
     c.ground  = strstr(options, ":ground") != NULL;
     c.sit     = strstr(options, ":sit") != NULL;
-    c.baro    = strstr(options, ":blind") ? BARO_FREEZE : BARO_OK;
+    c.baro    = strstr(options, ":blind") ? BARO_FREEZE :
+                strstr(options, ":nobaro") ? BARO_DEAD : BARO_OK;
     if (strstr(options, ":acchigh")) sim_acc_gain = 1.03;
     if (strstr(options, ":acclow"))  sim_acc_gain = 0.97;
     sim_curve = strstr(options, ":curve") != NULL;
+    const char *shift = strstr(options, ":shift=");
+    if (shift) sim_acc_shift = atof(shift + 7);
 
     result_t r;
     fly(&c, &r);
@@ -380,9 +394,12 @@ bool sitl_rc_run(const char *name, int *exit_code)
     for (unsigned i = 0; i < sizeof(RC) / sizeof(RC[0]); i++) {
         if (strcmp(name, RC[i].name) != 0)
             continue;
+        rc_case_t c = RC[i];
         result_t r;
-        fly(&RC[i], &r);
-        check_case(&RC[i], &r);
+        if (getenv("SITL_HOVER")) sim_hover = atof(getenv("SITL_HOVER"));
+        if (getenv("SITL_NOBARO")) c.baro = BARO_DEAD;
+        fly(&c, &r);
+        check_case(&c, &r);
         *exit_code = check_result();
         return true;
     }
