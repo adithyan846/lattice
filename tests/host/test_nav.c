@@ -28,6 +28,8 @@ static struct
     uint32_t     ms, itow;
     double       north, east, alt;
     bool         gps, heading, baro;
+    bool         est_heading;       /* pos_est gets a good heading of its own */
+    bool         att_bad;           /* pos_est has no attitude               */
     pos_est_t    est;
     nav_t        nav;
     nav_input_t  in;
@@ -46,9 +48,10 @@ static void ticks(uint32_t ms)
             S.in.altitude_ms = S.ms;
             S.in.altitude_cm = 92000 + (int32_t)lround(S.alt * 100);
         }
-        pos_est_input_t p = { .accel_mg = { 0, 0, -1000 }, .att_valid = true, .att_ms = S.ms,
+        pos_est_input_t p = { .accel_mg = { 0, 0, -1000 }, .att_valid = !S.att_bad, .att_ms = S.ms,
                               .heading_deg = S.in.heading_deg,
-                              .heading_valid = S.in.heading_valid, .heading_ms = S.in.heading_ms };
+                              .heading_valid = S.in.heading_valid || S.est_heading,
+                              .heading_ms = S.est_heading ? S.ms : S.in.heading_ms };
         pos_est_predict(&S.est, &p, 2000, S.ms);
         S.itow += 2;
         if (S.gps && S.itow % 200 == 0)
@@ -265,8 +268,11 @@ static void test_link_loss(void)
     S.in.stick_roll_deg = FX(10);
     ticks(500);
     CHECK_EQ(S.out.mode, NAV_RELEASE);
+    S.in.roll_deg = FX(8);                  /* go on from the real lean */
     S.in.stick_valid = false;
-    ticks(20);
+    ticks(10);
+    CHECK(abs(S.out.roll_deg - FX(8)) < FX(1));
+    ticks(10);
     CHECK_EQ(S.out.mode, NAV_LAND);
     CHECK_EQ(S.out.fault, NAV_FAULT_LINK);
     CHECK(S.out.use_attitude);
@@ -274,7 +280,8 @@ static void test_link_loss(void)
 
 /* ---------------- lost inputs ---------------- */
 
-typedef enum { GPS, HEADING_FLAG, HEADING_FROZEN, BARO_FLAG, BARO_FROZEN, EST_STOPS } lost_t;
+typedef enum { GPS, HEADING_FLAG, HEADING_FROZEN, BARO_FLAG, BARO_FROZEN, EST_STOPS,
+               HEADING_FROZEN_NAV_ONLY, ATTITUDE } lost_t;
 
 static uint32_t lose(lost_t what)           /* -> ms until a fault is reported */
 {
@@ -282,6 +289,8 @@ static uint32_t lose(lost_t what)           /* -> ms until a fault is reported *
     if (what == GPS) S.gps = false;
     if (what == HEADING_FLAG) S.in.heading_valid = false;
     if (what == HEADING_FROZEN) S.heading = false;      /* the flag stays true! */
+    if (what == HEADING_FROZEN_NAV_ONLY) { S.heading = false; S.est_heading = true; }
+    if (what == ATTITUDE) S.att_bad = true;
     if (what == BARO_FLAG) S.in.altitude_valid = false;
     if (what == BARO_FROZEN) S.baro = false;
     while (S.out.fault == NAV_FAULT_NONE && t < 5000)
@@ -306,6 +315,7 @@ static void test_old_data_is_never_used(void)
         { HEADING_FLAG, NAV_FAULT_HEADING, 220 }, { HEADING_FROZEN, NAV_FAULT_HEADING, 220 },
         { BARO_FLAG, NAV_FAULT_ALTITUDE, 560 }, { BARO_FROZEN, NAV_FAULT_ALTITUDE, 560 },
         { EST_STOPS, NAV_FAULT_GPS, 120 },
+        { HEADING_FROZEN_NAV_ONLY, NAV_FAULT_HEADING, 220 }, { ATTITUDE, NAV_FAULT_HEADING, 270 },
     };
     for (unsigned k = 0; k < sizeof(L) / sizeof(L[0]); k++)
         for (int mode = 0; mode < 4; mode++)
@@ -326,6 +336,13 @@ static void test_old_data_is_never_used(void)
             {
                 CHECK_EQ(S.out.step, NAV_STEP_TOUCHDOWN);
                 CHECK_EQ(S.nav.fs.mode, FS_DESCENT_BLIND);
+                CHECK(fabs(D(S.out.target_m[0])) < 0.5);    /* stops here */
+                ticks(3000);
+                S.nav.target_m[0] += FX(20);    /* pull hard: still at most 5 deg */
+                S.nav.target_m[1] -= FX(20);
+                ticks(3000);
+                CHECK(S.out.pitch_deg < FX(-4) && S.out.pitch_deg >= FX(-5));
+                CHECK(S.out.roll_deg < FX(-4) && S.out.roll_deg >= FX(-5));
                 continue;
             }
             ticks(600);
@@ -352,6 +369,35 @@ static void test_sensor_back_does_not_restart_the_mission(void)
     CHECK_EQ(S.out.mode, NAV_LAND);
     CHECK_EQ(S.out.fault, NAV_FAULT_GPS);
     CHECK(fabs(D(S.out.target_m[0])) < 0.5);        /* here, not the waypoint */
+    CHECK(abs(S.out.pitch_deg) < FX(0.5));          /* nothing kept from before */
+}
+
+/* 30 s against the lean limit must not fill the integral (its limit is 1.8). */
+static void test_no_wind_up_at_the_limit(void)
+{
+    nav_item_t it = item(900, 0, 1000, 5, 200);
+    start(5000, true);
+    CHECK_EQ(nav_mission(&S.nav, &it, 1), NAV_OK);
+    ticks(30000);
+    CHECK(S.out.pitch_deg < FX(-14.5));
+    CHECK(abs(S.nav.acc_i[0]) < FX(0.5));
+}
+
+/* Hovering with 15 deg of lean the accelerometer reads 1 / cos(15) g along the
+ * body axis.  That is not a climb. */
+static void test_a_lean_is_not_a_climb(void)
+{
+    start(5000, true);
+    ticks(20000);                           /* the climb of start() is forgotten */
+    S.in.roll_deg = FX(15);
+    S.in.accel_g[2] = FX(-1 / cos(15 * RAD));
+    double most = 0;
+    for (int i = 0; i < 300; i++)
+    {
+        ticks(10);
+        most = fmax(most, fabs(D(S.nav.fs.up_cm_s)));
+    }
+    CHECK(most < 5);
 }
 
 /* The estimate jumps by 6 m: the hold target must go along. */
@@ -516,6 +562,43 @@ static void test_rtl_steps(void)
     CHECK_EQ(S.out.target_alt_cm, 92000 + 4000);
 }
 
+/* Home is where it was armed, not where pos_est got its first fix. */
+static void test_home_is_the_arming_place(void)
+{
+    start(5000, false);
+    S.in.armed = false;
+    move_to(12, -7);
+    S.in.armed = true;
+    ticks(100);
+    S.in.throttle = S.in.stick_throttle = FX(HOVER);
+    S.in.accel_g[2] = FX(-1.2);
+    ticks(400);
+    S.in.accel_g[2] = -FIX16_ONE;
+    S.alt = 20;
+    move_to(40, 0);
+    CHECK_EQ(nav_rtl(&S.nav), NAV_OK);
+    ticks(100);
+    CHECK_EQ(S.out.step, NAV_STEP_FLY);
+    CHECK(fabs(D(S.out.target_m[0]) - 12) < 0.5);
+    CHECK(fabs(D(S.out.target_m[1]) + 7) < 0.5);
+}
+
+/* Landing on a hill 30 m above home: it stops sinking far above 10 m. */
+static void test_ground_higher_than_home(void)
+{
+    start(5000, true);
+    S.alt = 30;
+    ticks(3000);
+    CHECK_EQ(nav_land(&S.nav), NAV_OK);
+    ticks(1000);
+    CHECK_EQ(S.out.step, NAV_STEP_DOWN);
+    ticks(5000);
+    CHECK(S.out.step == NAV_STEP_TOUCHDOWN || S.out.step == NAV_STEP_LANDED);
+    ticks(15000);
+    CHECK(S.out.stop_motors);
+    CHECK_EQ(S.out.throttle, 0);
+}
+
 static void test_disarm_ends_everything(void)
 {
     start(5000, true);
@@ -610,12 +693,16 @@ int main(void)
     RUN(test_old_data_is_never_used);
     RUN(test_sensor_back_does_not_restart_the_mission);
     RUN(test_reset_moves_the_hold_target);
+    RUN(test_no_wind_up_at_the_limit);
+    RUN(test_a_lean_is_not_a_climb);
     RUN(test_refusals);
     RUN(test_no_home_no_rtl);
     RUN(test_bad_items_change_nothing);
     RUN(test_hold_time_starts_again);
     RUN(test_stuck_does_not_fly_for_ever);
     RUN(test_rtl_steps);
+    RUN(test_home_is_the_arming_place);
+    RUN(test_ground_higher_than_home);
     RUN(test_disarm_ends_everything);
     RUN(test_clock_wraps);
     RUN(test_garbage);

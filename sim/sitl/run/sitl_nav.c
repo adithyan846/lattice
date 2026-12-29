@@ -220,6 +220,7 @@ static struct
     double top_before_leaving; bool left;
     double ground_s, impact, slide, ground_dist, disarm_s, disarm_alt, disarm_dist;
     double lean_after_fault, max_sink;
+    double lean_on_ground;          /* commanded just before the motors stop  */
     double dist_max;
     double roll_after;
     nav_fault_t fault;
@@ -329,6 +330,8 @@ static void measure(double t, const sim_truth_t *tr, const sim_truth_t *before, 
         if (R.off_s < 0 && H.out.mode == NAV_OFF && orchestrator_is_armed()) R.off_s = t;
         if (since_event < 1.5) R.roll_after = fmax(R.roll_after, tr->euler_deg[0]);
     }
+    if (R.ground_s >= 0 && H.out.use_attitude && !H.out.stop_motors)
+        R.lean_on_ground = fmax(fabs(D(H.out.roll_deg)), fabs(D(H.out.pitch_deg)));
     if (R.ground_s < 0 && tr->on_ground)
     {
         R.ground_s = t;
@@ -472,6 +475,7 @@ static void check_landed(bool soft, bool near)
 {
     check(R.disarm_s > 0, "landed and motors stopped after, s", R.disarm_s - R.cmd_s, "> 0");
     check(R.disarm_s > 0 && R.disarm_alt < 0.05, "height when the motors stopped, m", R.disarm_alt, "< 0.05");
+    check(R.lean_on_ground < 0.1, "lean still commanded on the ground, deg", R.lean_on_ground, "0");
     if (soft)
         check(R.impact < MAX_IMPACT_MPS, "vertical speed at touchdown, m/s", R.impact, "< 1");
     if (near)
