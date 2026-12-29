@@ -58,8 +58,10 @@
 #define RADIUS_MAX_CM       5000U
 #define ITEM_ALT_MIN_CM     100
 #define ITEM_ALT_MAX_CM     12000
-#define ITEM_RANGE_M        F16(2000.0)     /* from home, north and east       */
 #define ITEM_ALT_NEAR_CM    100
+#define RANGE_MAX_M         2000
+#define RTL_SPARE_M         20              /* GPS error, blown away a little  */
+#define LINK_WAIT_MS        1000U           /* radio lost: level, then RTL     */
 #define HOME_NEAR_M         F16(2.0)
 #define LEG_EXTRA_MS        60000U          /* time limit of a leg: this, plus */
 #define LEG_MS_PER_M        1000            /* the distance at 1 m/s, plus the */
@@ -169,6 +171,16 @@ static bool steering(const nav_t *n)        /* nav, not the pilot, steers */
 /* ============================================================================
  * STEPS
  * ========================================================================== */
+static bool link_wait(const nav_t *n)       /* radio just lost: level */
+{
+    return n->out.mode == NAV_RTL && n->out.step == NAV_STEP_WAIT;
+}
+
+static bool too_far(const nav_t *n)
+{
+    return distance(n->home_m, n->p.pos_m) > (n->cfg.rtl_max_m + RTL_SPARE_M) * FIX16_ONE;
+}
+
 static void set_step(nav_t *n, nav_step_t step)
 {
     n->out.step = step;
@@ -193,11 +205,11 @@ static void target_place(nav_t *n, const fix16_t pos_m[2])
     n->target_m[1] = pos_m[1];
 }
 
-static void start_leg(nav_t *n, uint32_t extra_ms)
+static void start_leg(nav_t *n, const fix16_t to_m[2], uint32_t extra_ms)
 {
     int32_t dalt = clampi(n->target_alt_cm - n->alt_cm, -100000, 100000);
     if (dalt < 0) dalt = -dalt;
-    int32_t metres = distance(n->target_m, n->p.pos_m) >> 16;
+    int32_t metres = distance(to_m, n->p.pos_m) >> 16;
     n->leg_ms = n->last_ms;
     n->leg_limit_ms = LEG_EXTRA_MS + (uint32_t)(metres * LEG_MS_PER_M) +
                       (uint32_t)(dalt * LEG_MS_PER_CM) + extra_ms;
@@ -214,16 +226,22 @@ static void take_steering(nav_t *n)
     n->thr_to_stick = false;
 }
 
+static void take_all(nav_t *n)
+{
+    take_steering(n);
+    n->climb_target = clampf(n->fs.up_cm_s, CLIMB_DOWN, CLIMB_UP);
+    n->thr = n->thr_now;
+    n->thr_i_q32 = 0;
+    n->stick_seen = false;
+}
+
 static void begin(nav_t *n)
 {
     if (!steering(n))
-    {
-        take_steering(n);
-        n->climb_target = clampf(n->fs.up_cm_s, CLIMB_DOWN, CLIMB_UP);
-        n->thr = n->thr_now;
-        n->thr_i_q32 = 0;
-        n->stick_seen = false;
-    }
+        take_all(n);
+    n->levelling = false;
+    n->switch_seen = false;                 /* it may have been the command */
+    n->pilot_alt_hold = false;
     fs_descent_stop(&n->fs);
     n->out.fault = NAV_FAULT_NONE;
     n->out.mission_done = false;
@@ -245,7 +263,9 @@ static void start_rtl(nav_t *n)
     if (n->target_alt_cm < n->alt_cm)
         n->target_alt_cm = n->alt_cm;       /* already higher: stay up there */
     set_step(n, NAV_STEP_CLIMB);
-    start_leg(n, 0);
+    start_leg(n, n->home_m, 0);             /* one limit for climb and flight */
+    if (n->leg_limit_ms > (uint32_t)n->cfg.rtl_max_s * 1000U)
+        n->leg_limit_ms = (uint32_t)n->cfg.rtl_max_s * 1000U;
 }
 
 static void start_item(nav_t *n, uint8_t i)
@@ -255,7 +275,7 @@ static void start_item(nav_t *n, uint8_t i)
     target_place(n, n->item[i].pos_m);
     n->target_alt_cm = n->home_alt_cm + n->item[i].alt_cm;
     set_step(n, NAV_STEP_FLY);
-    start_leg(n, n->item[i].hold_s * 1000U);
+    start_leg(n, n->target_m, n->item[i].hold_s * 1000U);
 }
 
 /* Something is wrong: get down.  A landing that already runs goes on. */
@@ -279,6 +299,35 @@ static void land_because(nav_t *n, nav_fault_t fault)
         set_step(n, NAV_STEP_TOUCHDOWN);
     else
         set_step(n, NAV_STEP_WAIT);
+}
+
+/* Radio lost in hold, mission or the pilot's altitude hold. */
+static void link_lost(nav_t *n)
+{
+    if (!steering(n))
+        take_all(n);
+    n->out.mode = NAV_RTL;
+    n->out.fault = NAV_FAULT_LINK;
+    n->out.mission_done = false;
+    target_here(n);
+    n->target_alt_cm = n->alt_cm;
+    set_step(n, NAV_STEP_WAIT);
+    n->levelling = true;                    /* even if the height is lost now */
+    n->levelling_ms = n->last_ms;
+}
+
+/* 1 s later.  fs_descent alone would stop the motors after 60 s, so from high
+ * up nav goes down first (level, or over this place if the position is good). */
+static void link_wait_over(nav_t *n)
+{
+    if (horiz_ok(n) && n->out.altitude_ok && n->home_pos_ok && n->home_alt_ok)
+    {
+        start_rtl(n);
+        return;
+    }
+    n->out.mode = NAV_LAND;
+    target_here(n);
+    set_step(n, NAV_STEP_DOWN);
 }
 
 /* ============================================================================
@@ -306,6 +355,8 @@ nav_result_t nav_hold(nav_t *n)
     nav_result_t r = may_navigate(n);
     if (r != NAV_OK)
         return r;
+    if (!n->link_ok)
+        return NAV_ERR_LINK;
     begin(n);
     n->out.mode = NAV_HOLD;
     set_step(n, NAV_STEP_NONE);
@@ -321,6 +372,8 @@ nav_result_t nav_rtl(nav_t *n)
         return r;
     if (!n->home_pos_ok || !n->home_alt_ok)
         return NAV_ERR_HOME;
+    if (too_far(n))
+        return NAV_ERR_FAR;
     begin(n);
     start_rtl(n);
     return NAV_OK;
@@ -352,14 +405,15 @@ static bool item_to_local(const nav_t *n, const nav_item_t *it, fix16_t pos_m[2]
     if (dlon < -1800000000LL) dlon += 3600000000LL;
 
     int64_t m[2] = { (dlat * n->geo_north_scale) >> 16, (dlon * n->geo_east_scale) >> 16 };
+    const int64_t range = (int64_t)RANGE_MAX_M * FIX16_ONE;
     for (int i = 0; i < 2; i++)
     {
         int64_t from_home = m[i] - n->home_m[i];
-        if (from_home > ITEM_RANGE_M || from_home < -ITEM_RANGE_M)
-            return false;
+        if (from_home > range || from_home < -range)
+            return false;                   /* or it does not fit fix16_t */
         pos_m[i] = (fix16_t)m[i];
     }
-    return true;
+    return distance(pos_m, n->home_m) <= n->cfg.rtl_max_m * FIX16_ONE;
 }
 
 nav_result_t nav_mission(nav_t *n, const nav_item_t *items, uint32_t count)
@@ -369,6 +423,8 @@ nav_result_t nav_mission(nav_t *n, const nav_item_t *items, uint32_t count)
 
     if (r != NAV_OK)
         return r;
+    if (!n->link_ok)
+        return NAV_ERR_LINK;
     if (!n->home_pos_ok || !n->home_alt_ok || !n->geo_ok)
         return NAV_ERR_HOME;
     if (items == NULL || count == 0 || count > NAV_MAX_ITEMS)
@@ -415,6 +471,8 @@ void nav_release(nav_t *n)
  *   GPS/heading  level, keep height 5 s,      level, go on down
  *                then land
  *   both back    stop and hold that new place, but still land
+ *   radio        level 1 s, then RTL; land here if   go on
+ *                anything for that is missing
  *   height       stop here; fs_descent without barometer: slow throttle ramp
  *                down, at most 5 deg of lean
  *
@@ -454,6 +512,7 @@ static void check_inputs(nav_t *n, const nav_input_t *in)
     n->att_roll = in->roll_deg;
     n->att_pitch = in->pitch_deg;
     n->thr_now = clampf(in->throttle, 0, FIX16_ONE);
+    n->link_ok = in->stick_valid;
     n->sticks_centred = !in->stick_valid || (absf(in->stick_roll_deg) <= STICK_DEG &&
                                              absf(in->stick_pitch_deg) <= STICK_DEG);
     n->geo_ok = in->est->horiz.homed;
@@ -486,7 +545,7 @@ static void check_faults(nav_t *n)
 {
     if (!steering(n))
         return;
-    if (!horiz_ok(n))
+    if (!horiz_ok(n) && !link_wait(n))      /* there: level anyway, decided soon */
         land_because(n, n->out.gps_ok ? NAV_FAULT_HEADING : NAV_FAULT_GPS);
     if (!n->out.altitude_ok)
     {
@@ -543,6 +602,26 @@ static fix16_t stick_throttle(const nav_input_t *in)
     return clampf(in->stick_throttle, 0, FIX16_ONE);
 }
 
+static void watch_link(nav_t *n, const nav_input_t *in)
+{
+    nav_mode_t mode = n->out.mode;
+
+    if (in->stick_valid)
+    {
+        if (mode == NAV_OFF)
+        {
+            n->pilot_alt_hold = in->alt_hold;
+            n->switch_ref = in->mode_switch;
+            n->switch_seen = true;
+        }
+        return;
+    }
+    if (mode == NAV_HOLD || mode == NAV_MISSION ||
+        (mode == NAV_OFF && n->pilot_alt_hold && n->fs.flying))
+        link_lost(n);                       /* RTL and landing go on */
+    n->pilot_alt_hold = false;
+}
+
 static void watch_sticks(nav_t *n, const nav_input_t *in)
 {
     if (n->out.mode == NAV_OFF || n->out.step == NAV_STEP_LANDED)
@@ -559,7 +638,12 @@ static void watch_sticks(nav_t *n, const nav_input_t *in)
         n->stick_seen = true;
         n->stick_ref = n->stick_prev = stick_throttle(in);
     }
-    if (steering(n) && (!n->sticks_centred ||
+    if (!n->switch_seen)                    /* not after a lost link: turned */
+    {                                       /* meanwhile counts as turned    */
+        n->switch_seen = true;
+        n->switch_ref = in->mode_switch;
+    }
+    if (steering(n) && (!n->sticks_centred || in->mode_switch != n->switch_ref ||
                         absf(fix16_sub(stick_throttle(in), n->stick_ref)) > STICK_THR_MOVED))
         nav_release(n);
 }
@@ -642,19 +726,28 @@ static void run_mission(nav_t *n)
 
 static void run_rtl(nav_t *n)
 {
+    if (link_wait(n))
+    {
+        if (!n->levelling)
+            link_wait_over(n);
+        return;
+    }
     if (n->out.step == NAV_STEP_CLIMB &&
         n->alt_cm >= n->target_alt_cm - ITEM_ALT_NEAR_CM)
     {
         target_place(n, n->home_m);
         set_step(n, NAV_STEP_FLY);
-        start_leg(n, 0);
     }
     else if (n->out.step == NAV_STEP_FLY &&
              distance(n->target_m, n->p.pos_m) <= HOME_NEAR_M &&
              length(n->p.vel_mps) <= FIX16_ONE)
         set_step(n, NAV_STEP_DOWN);
 
-    if ((n->out.step == NAV_STEP_CLIMB || n->out.step == NAV_STEP_FLY) && leg_too_long(n))
+    if (n->out.step != NAV_STEP_CLIMB && n->out.step != NAV_STEP_FLY)
+        return;
+    if (too_far(n))
+        land_because(n, NAV_FAULT_FAR);
+    else if (leg_too_long(n))
         land_because(n, NAV_FAULT_SLOW);
 }
 
@@ -721,6 +814,14 @@ static void control_position(nav_t *n, fix16_t dt, bool was_ok)
         /* the estimate jumped, not the drone: take the target along */
         for (int i = 0; i < 2; i++)
             n->target_m[i] = fix16_add(n->target_m[i], fix16_sub(pos[i], n->last_pos[i]));
+    }
+
+    if (n->levelling)                       /* keep acc_i: the wind is still there */
+    {
+        n->vel_target[0] = vel[0];
+        n->vel_target[1] = vel[1];
+        set_lean(n, 0, 0, dt);
+        return;
     }
 
     fix16_t want[2] = { 0, 0 };
@@ -809,6 +910,8 @@ void nav_default_config(nav_config_t *cfg)
     cfg->max_lean_deg = F16(15.0);
     cfg->speed_mps = F16(3.0);
     cfg->rtl_alt_cm = 1500;
+    cfg->rtl_max_s = 300;
+    cfg->rtl_max_m = 500;
 }
 
 void nav_init(nav_t *n, const nav_config_t *cfg)
@@ -817,6 +920,8 @@ void nav_init(nav_t *n, const nav_config_t *cfg)
     n->cfg.max_lean_deg = clampf(cfg->max_lean_deg, F16(5.0), F16(25.0));
     n->cfg.speed_mps = clampf(cfg->speed_mps, F16(0.5), F16(8.0));
     n->cfg.rtl_alt_cm = clampi(cfg->rtl_alt_cm, 300, 10000);
+    n->cfg.rtl_max_s = clampi(cfg->rtl_max_s, 20, 900);
+    n->cfg.rtl_max_m = clampi(cfg->rtl_max_m, 20, RANGE_MAX_M);
     n->acc_max = fix16_mul(GRAVITY, fix16_div(fix16_sin(n->cfg.max_lean_deg),
                                               fix16_cos(n->cfg.max_lean_deg)));
     fs_descent_init(&n->fs);
@@ -844,6 +949,7 @@ static void disarmed(nav_t *n)
     n->home_pos_ok = n->home_alt_ok = false;
     n->thr = 0;
     n->lean[0] = n->lean[1] = 0;
+    n->pilot_alt_hold = n->levelling = false;
     fs_descent_stop(&n->fs);
 }
 
@@ -884,6 +990,10 @@ void nav_update(nav_t *n, const nav_input_t *in, nav_output_t *out)
         n->lean[0] = n->lean[1] = 0;
     }
 
+    if (in->armed && n->out.step != NAV_STEP_LANDED)
+        watch_link(n, in);
+    if (n->levelling && since(n->last_ms, n->levelling_ms) >= LINK_WAIT_MS)
+        n->levelling = false;
     if (n->out.step != NAV_STEP_LANDED && n->out.mode != NAV_OFF)
     {
         watch_sticks(n, in);

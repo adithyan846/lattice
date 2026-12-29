@@ -28,6 +28,11 @@
  *   - GPS older than 1 s, heading older than 0.2 s or height older than 0.5 s
  *     is not used.  What happens is in the table in nav.c (check_inputs).
  *     It is reported in nav_output_t.fault.
+ *     Turning the mode switch is a takeover too.
+ *   - Radio lost in hold, mission or the pilot's altitude hold: level for 1 s,
+ *     then RTL, or down here if position, heading, height or home is missing.
+ *     A returning radio changes nothing until the pilot moves something.
+ *   - RTL has a time limit and a largest distance: see nav_config_t.
  *   - The arm switch stays the kill switch.  This module never arms.
  *
  * No floats, no hardware access, no waiting.  Not connected to the flight
@@ -64,7 +69,8 @@ typedef enum
     NAV_STEP_CLIMB,                 /* RTL: straight up to the safe height   */
     NAV_STEP_FLY,                   /* to the waypoint, or home              */
     NAV_STEP_WAIT,                  /* at the waypoint; or level after a     */
-                                    /* sensor fault, so the pilot can react  */
+                                    /* sensor fault, so the pilot can react; */
+                                    /* in RTL: level, radio just lost        */
     NAV_STEP_DOWN,                  /* landing, 1 m/s                        */
     NAV_STEP_TOUCHDOWN,             /* landing, last part (fs_descent)       */
     NAV_STEP_LANDED,                /* stop_motors is set                    */
@@ -77,10 +83,11 @@ typedef enum
     NAV_FAULT_GPS,
     NAV_FAULT_HEADING,              /* or attitude                           */
     NAV_FAULT_ALTITUDE,
-    NAV_FAULT_LINK,                 /* radio lost while the pilot steered    */
+    NAV_FAULT_LINK,                 /* radio lost                            */
     NAV_FAULT_SLOW,                 /* did not get there in time (wind?)     */
     NAV_FAULT_TILT,                 /* fs_descent stopped the motors         */
     NAV_FAULT_TIME_LIMIT,           /* the same                              */
+    NAV_FAULT_FAR,                  /* RTL: too far from home, landing here  */
 } nav_fault_t;
 
 /* Answer to a command.  Anything but OK: nothing has changed. */
@@ -94,6 +101,8 @@ typedef enum
     NAV_ERR_ALTITUDE,
     NAV_ERR_HOME,                   /* no position at arming                 */
     NAV_ERR_ITEMS,                  /* empty, too many, or a bad item        */
+    NAV_ERR_LINK,                   /* hold, mission: no radio               */
+    NAV_ERR_FAR,                    /* RTL: farther away than rtl_max_m      */
 } nav_result_t;
 
 typedef struct
@@ -101,6 +110,13 @@ typedef struct
     fix16_t max_lean_deg;           /* 15 at first; limited to 5..25         */
     fix16_t speed_mps;              /* mission and RTL, limited to 0.5..8    */
     int32_t rtl_alt_cm;             /* above home, limited to 300..10000     */
+
+    /* RTL limits.  At either one it stops, waits 5 s and lands where it is.
+     * Time: 60 s + 1 s per metre + 2 s per metre of climb, but at most this.
+     * Distance: 20 m more is allowed for GPS error and wind.  Waypoints beyond
+     * it are refused, or a mission could go where RTL cannot come back from. */
+    int32_t rtl_max_s;              /* limited to 20..900                    */
+    int32_t rtl_max_m;              /* from home, limited to 20..2000        */
 } nav_config_t;
 
 typedef struct
@@ -125,6 +141,8 @@ typedef struct
     fix16_t  throttle;              /* what the motors get now, 0..1         */
 
     bool     stick_valid;           /* radio link up                         */
+    bool     alt_hold;              /* the pilot flies with altitude hold    */
+    uint8_t  mode_switch;           /* its position; any change = takeover   */
     fix16_t  stick_roll_deg;
     fix16_t  stick_pitch_deg;
     fix16_t  stick_throttle;        /* 0..1                                  */
@@ -200,6 +218,12 @@ typedef struct
     uint32_t blocked_ms;
 
     /* pilot */
+    bool     link_ok;
+    bool     levelling;             /* first second without radio            */
+    uint32_t levelling_ms;
+    bool     pilot_alt_hold;        /* at the last tick with radio           */
+    bool     switch_seen;
+    uint8_t  switch_ref;            /* mode switch when nav started          */
     bool     stick_seen;
     fix16_t  stick_ref;             /* throttle stick when nav started       */
     fix16_t  stick_prev;
