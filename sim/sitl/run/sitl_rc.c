@@ -39,6 +39,8 @@ typedef struct {
     bool   back_switch;     /* arm switch position when it returns          */
     double lost_again_s;    /* second loss, counted from the first          */
     double tilt_deg;        /* roll stick at the moment of loss             */
+    double yaw_dps;         /* yaw stick from 3 s before the loss; the roll
+                             * stick is then held for 1.5 s, not 0.7        */
     bool   climb;           /* 50% throttle in the last second              */
     bool   alt_hold;        /* altitude hold engaged before the loss        */
     double imu_fault_s;     /* the IMU dies this long after the loss        */
@@ -62,6 +64,11 @@ static const rc_case_t RC[] = {
     { .name = "linklost_althold", .alt_hold = true },
     { .name = "linklost_twice", .back_s = 2.0, .back_switch = true, .lost_again_s = 2.6 },
     { .name = "linklost_imu", .imu_fault_s = 2.0 },
+    /* tilted and turning */
+    { .name = "linklost_turn10_right", .tilt_deg = 10.0, .yaw_dps =  60.0 },
+    { .name = "linklost_turn10_left",  .tilt_deg = 10.0, .yaw_dps = -60.0 },
+    { .name = "linklost_turn30_right", .tilt_deg = 30.0, .yaw_dps =  60.0 },
+    { .name = "linklost_turn30_left",  .tilt_deg = 30.0, .yaw_dps = -60.0 },
 };
 
 /* What the run measured, from the moment of loss. */
@@ -72,17 +79,19 @@ typedef struct {
     double max_down, max_tilt, max_step, back_roll;
     double up_detected;     /* climb speed when the loss is noticed (+0.5 s) */
     double t_peak;          /* when it was highest                           */
+    double roll_at_loss, yaw_at_loss;       /* true roll, body yaw rate             */
     double low, regained;   /* lowest so far; most height won back from there */
 } result_t;
 
 /* ---------------- transmitter ---------------- */
 
-static void push_frame(double thr, double roll_deg, bool arm, bool alt)
+static void push_frame(double thr, double roll_deg, double yaw_dps, bool arm, bool alt)
 {
     uint16_t ch[14];
     for (int i = 0; i < 14; i++) ch[i] = 1500;
     ch[0] = (uint16_t)lround(1500.0 + roll_deg / 30.0 * 500.0);
     ch[2] = (uint16_t)lround(thr <= 0.0 ? 1000.0 : 1030.0 + thr * 970.0);
+    ch[3] = (uint16_t)lround(1500.0 + yaw_dps / 90.0 * 500.0);
     ch[4] = arm ? 2000 : 1000;
     ch[5] = alt ? 2000 : 1000;
 
@@ -143,7 +152,7 @@ static void pilot(const rc_case_t *c, double t, double back,
     *thr = fmax(0.26, fmin(0.45, *thr));
     if (t > RC_LOSS_S - 1.0 && t < back && c->climb)
         *thr = 0.50;
-    if (t > RC_LOSS_S - 0.7 && t < back)
+    if (t > RC_LOSS_S - (c->yaw_dps != 0 ? 1.5 : 0.7) && t < back)
         *roll = c->tilt_deg;
 
     /* Link back: the stick was pulled down.  Raise it slowly from the bottom
@@ -209,7 +218,8 @@ static void fly(const rc_case_t *c, result_t *r)
 
         if (step % 7 == 0) {
             bool arm = t > 1.2 && (t < back || c->back_switch);
-            if (!lost)             push_frame(stick, roll, arm, c->alt_hold && t > 9.0);
+            double yaw = t > RC_LOSS_S - 3.0 && t < back ? c->yaw_dps : 0.0;
+            if (!lost)             push_frame(stick, roll, yaw, arm, c->alt_hold && t > 9.0);
             else if (c->fs_frames) push_failsafe_frame();
         }
 
@@ -224,6 +234,8 @@ static void fly(const rc_case_t *c, result_t *r)
         if (t < loss) {
             r->armed_at_loss = orchestrator_is_armed();
             r->alt_at_loss = -tr.pos_ned_m[2];
+            r->roll_at_loss = tr.euler_deg[0];
+            r->yaw_at_loss = tr.omega_dps[2];
         }
         if (t < back) r->armed_before_back = orchestrator_is_armed();
 
@@ -307,6 +319,9 @@ static void check_case(const rc_case_t *c, const result_t *r)
             r->t_ground, r->impact, r->t_disarm);
     check(r->armed_at_loss, "armed when the link was lost", r->armed_at_loss, "1");
     check(!r->rearmed, "armed again by itself", r->rearmed, "0");
+    if (c->yaw_dps != 0)
+        fprintf(stderr, "  at the loss: true roll %.1f deg, yaw rate %.1f deg/s\n",
+                r->roll_at_loss, r->yaw_at_loss);
 
     if (c->on_ground) {
         check(r->t_disarm >= 0 && r->t_disarm < 0.6, "disarmed after, s", r->t_disarm, "0 .. 0.6");

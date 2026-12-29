@@ -24,6 +24,10 @@
  *              estimate (attitude filter check, sticks through the API).
  *   yawhold_right, yawhold_left   the same roll while yawing at 60 deg/s: a
  *              tilt must move between roll and pitch as the nose turns.
+ *   crash1219  the stick commands of the last 2 s before the 19 Dec 2026 crash,
+ *              on a drone that hovers at 57% throttle.  Prints what happened;
+ *              it has no pass limits.  crash1219:curve: thrust grows with
+ *              throttle squared.
  *   linklost*, linkback*   radio-link scenarios, see sitl_rc.c.
  * rollhold, yawhold_* and the radio-link scenarios print PASS/FAIL lines on stderr and
  * exit non-zero on a failure.  All of them: sh sim/sitl/run/run_checks.sh
@@ -282,10 +286,118 @@ static int run_rollhold(const char *name, double yaw_dps)
     return check_result();
 }
 
+/* ============================================================================
+ * 19 DEC CRASH: the pilot's sticks from 184 to 186 s of the log
+ * flight_test_20261219_195112, at the logged throttle.
+ * The log has no stick columns; they follow from the angle loop, which was not
+ * at its rate limit:  stick = rate setpoint / 3 + estimated angle.
+ * The real drone was knocked out of control at 186.08 s.
+ * ========================================================================== */
+#define CRASH_THROTTLE   0.597
+#define CRASH_IMPACT_S   2.08
+#define CRASH_STEP_S     0.05
+static const double CRASH_ROLL[] = {
+    7.8, 9.2, 9.7, 11.3, 12.4, 13.7, 14.8, 16.0, 17.4, 19.3, 20.3, 20.9, 21.4, 23.0,
+    24.5, 25.6, 28.2, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0,
+    27.8, 17.6, 7.8, 1.6, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+static const double CRASH_PITCH[] = {
+    -5.0, -6.2, -6.4, -7.0, -7.3, -7.7, -8.7, -9.2, -10.6, -11.5, -11.9, -12.6, -13.5, -14.3,
+    -14.8, -14.9, -15.7, -16.3, -16.2, -17.2, -17.3, -17.5, -17.5, -17.6, -17.5, -17.5, -17.5, -17.5,
+    -14.1, -8.4, -4.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+#define CRASH_POINTS     ((int)(sizeof(CRASH_ROLL) / sizeof(CRASH_ROLL[0])))
+
+static double crash_stick(const double *v, double s)
+{
+    int i = (int)(s / CRASH_STEP_S);
+    if (s < 0 || i >= CRASH_POINTS - 1) return 0;
+    double f = s / CRASH_STEP_S - i;
+    return v[i] + f * (v[i + 1] - v[i]);
+}
+
+/* "Down" seen from the drone, for one roll and pitch in deg. */
+static void down_vector(double roll, double pitch, double v[3])
+{
+    const double rad = 3.14159265358979 / 180.0;
+    v[0] = -sin(pitch * rad);
+    v[1] = sin(roll * rad) * cos(pitch * rad);
+    v[2] = cos(roll * rad) * cos(pitch * rad);
+}
+
+static double angle_between(const double a[3], const double b[3])
+{
+    double c = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    return acos(fmax(-1.0, fmin(1.0, c))) * 180.0 / 3.14159265358979;
+}
+
+static int run_crash(void)
+{
+    const double start_s = 25.0, end_s = 5.0, height_m = 40.0;
+    double lean = 0, error = 0, lost = 0;           /* until the impact time */
+    double lean_all = 0, error_all = 0, lost_all = 0;       /* whole run     */
+    double alt0 = 0, sink0 = 0, error0 = 0, sink = 0;
+    bool armed = false;
+
+    csv_header();
+    for (int step = 0; ; step++) {
+        double s = sim_time_s() + 0.001 - start_s;      /* 0 = 184 s in the log */
+        if (s > end_s) break;
+        sim_truth_t tr;
+        orchestrator_status_t st;
+        sim_plant_truth(&tr);
+        double alt = -tr.pos_ned_m[2], up = -tr.vel_ned_m[2], h = sim_hover_throttle();
+
+        if (!armed && orchestrator_state() == ORCH_STATE_DISARMED) {
+            orchestrator_set_throttle(0);
+            orchestrator_request_arm(true);
+            armed = true;
+        }
+        double roll_sp = crash_stick(CRASH_ROLL, s), pitch_sp = crash_stick(CRASH_PITCH, s);
+        if (orchestrator_is_armed()) {
+            double thr = h + h * (0.05 * (height_m - alt) - 0.15 * up);
+            thr = fmax(0.8 * h, fmin(1.3 * h, thr));
+            orchestrator_set_throttle(F(s >= 0 ? CRASH_THROTTLE : thr));
+            orchestrator_set_attitude_setpoint(F(roll_sp), F(pitch_sp), 0);
+        }
+        sim_ms();
+
+        sim_plant_truth(&tr);
+        orchestrator_get_status(&st);
+        alt = -tr.pos_ned_m[2];
+        double level[3] = { 0, 0, 1 }, real[3], est[3];
+        down_vector(tr.euler_deg[0], tr.euler_deg[1], real);
+        down_vector(st.roll_deg / 65536.0, st.pitch_deg / 65536.0, est);
+        double e = angle_between(real, est), l = angle_between(real, level);
+        if (s < 0) { alt0 = alt; sink0 = tr.vel_ned_m[2]; error0 = e; continue; }
+        lean_all = fmax(lean_all, l);
+        error_all = fmax(error_all, e);
+        lost_all = fmax(lost_all, alt0 - alt);
+        if (s <= CRASH_IMPACT_S) {
+            lean = lean_all; error = error_all; lost = lost_all;
+            sink = tr.vel_ned_m[2];
+        }
+        if (step % 10 == 0) csv_row(s + 184.0, roll_sp);
+    }
+    fprintf(stderr, "[CHECK] crash1219: angles in deg, heights in m\n"
+            "  to the impact time: lean %.1f  estimate error %.1f  height lost %.2f  sinking %.2f m/s\n"
+            "  3 s longer:         lean %.1f  estimate error %.1f  height lost %.2f\n",
+            lean, error, lost, sink, lean_all, error_all, lost_all);
+    check(orchestrator_is_armed(), "still armed", orchestrator_is_armed(), "1");
+    check(fabs(alt0 - height_m) < 0.5, "height at the start, m", alt0, "40 +- 0.5");
+    check(fabs(sink0) < 0.1, "vertical speed at the start, m/s", sink0, "0 +- 0.1");
+    check(error0 < 1.0, "estimate error at the start, deg", error0, "< 1");
+    return check_result();
+}
+
 int main(int argc, char **argv)
 {
     const char *scenario = (argc > 1) ? argv[1] : "default";
     int exit_code;
+    if (strncmp(scenario, "crash1219", 9) == 0) {
+        sim_hover = 0.57;
+        sim_curve = strcmp(scenario, "crash1219:curve") == 0;
+        sim_start(0.0);
+        return run_crash();
+    }
     double hold_yaw = strcmp(scenario, "yawhold_right") == 0 ?  YAWHOLD_RATE_DPS :
                       strcmp(scenario, "yawhold_left") == 0  ? -YAWHOLD_RATE_DPS : 0.0;
     if (hold_yaw != 0 || strcmp(scenario, "rollhold") == 0) {
