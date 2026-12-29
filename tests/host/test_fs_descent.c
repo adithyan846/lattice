@@ -188,6 +188,26 @@ static void test_accelerometer_error(void)
     }
 }
 
+/* No barometer, hovering for a minute, the accelerometer 1% off in flight:
+ * the climb rate must not run away (without forgetting: 5.9 m/s). */
+static void test_no_false_climb_without_baro(void)
+{
+    for (int sign = -1; sign <= 1; sign += 2)
+    {
+        prepare();
+        in.baro_fresh = false;
+        fly(HOVER, F16(0.44), 300);
+        fly(HOVER, F16(0.36), 300);
+        for (int i = 0; i < 30000; i++)
+        {
+            feel(FIX16_ONE + sign * F16(0.01), 0);
+            in.throttle = HOVER;
+            fs_descent_learn(&fd, &in);
+        }
+        CHECK(fd.up_cm_s > F16(-100.0) && fd.up_cm_s < F16(100.0));
+    }
+}
+
 static void test_baro_direction(void)
 {
     start(true, HOVER);
@@ -428,6 +448,7 @@ int main(void)
     RUN(test_gentle_takeoff_is_noticed);
     RUN(test_a_knock_is_not_a_takeoff);
     RUN(test_accelerometer_error);
+    RUN(test_no_false_climb_without_baro);
     RUN(test_baro_direction);
     RUN(test_baro_range_while_flying);
     RUN(test_extreme_gains);

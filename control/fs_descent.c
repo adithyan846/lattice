@@ -16,6 +16,7 @@
 #define LEARN_ACC_MIN           F16(0.3)        /* less thrust tells nothing   */
 #define G_CM_S2                 F16(980.7)
 #define UP_GAIN                 F16(0.0225)     /* per sample of 45 ms: 2 s    */
+#define UP_FORGET_S             F16(8.0)        /* no barometer: see fs_descent_learn */
 #define ACC_ERR_GAIN            F16(0.0028)     /* slow: found on the ground first */
 #define ACC_ERR_GROUND_S        F16(1.0)        /* average of the last second  */
 #define ACC_ERR_MAX             F16(60.0)       /* cm/s^2, 6%                  */
@@ -223,6 +224,11 @@ void fs_descent_learn(fs_descent_t *fd, const fs_descent_input_t *in)
     }
 
     track_climb(fd, in);
+    /* Nothing corrects it without a barometer: a small accelerometer error would
+     * add up to a false climb of many m/s.  Trust only the last seconds. */
+    if (!in->baro_fresh)
+        fd->up_cm_s = fix16_sub(fd->up_cm_s,
+                                fix16_mul(fd->up_cm_s, fix16_div(in->dt_s, UP_FORGET_S)));
     notice_takeoff(fd, in);
     if (!fd->flying)
     {
