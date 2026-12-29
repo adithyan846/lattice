@@ -181,6 +181,75 @@ Same behaviour before 6c. Hover 0.57, lost at 5 m, barometer fails at the loss:
 - **Before any link-loss test in the air:** a working barometer, and a log that shows body z
   within a few percent of -1000 mg in a steady hover.
 
+## 6e. PLAN for 6d: a safe blind descent (NOT approved, NOT in the code)
+Simulated in scratch copies only. No firmware, simulator or test file was changed.
+
+**Proposal**
+1. Blind descent starts at 0.70 x learned hover and goes down by 0.03 per second.
+   No braking step. Descent with a working barometer stays as it is.
+2. A new touchdown test for blind descent (below), instead of "reads 1 g".
+3. A 15 s limit for blind descent only, instead of 60 s, as a backstop.
+4. Remove the 8 s forgetting from 6c.
+5. Refuse to arm without a working barometer.
+
+**Options compared.** Hover 0.57, link lost in a hover, barometer fails at the loss.
+Landing speed in m/s from 2 / 5 / 10 / 30 m, worst of 3 noise patterns:
+
+| Option | Learned hover 30% low | Correct | 30% high | Climbs above the start |
+|---|---|---|---|---|
+| Now | 3.4 / 5.3 / 7.3 / 12.1 | 1.3 / 2.3 / 3.5 / 6.9 | 32 / 32 / 33 / 36 | **about 103 m** |
+| **(a) 0.70, 0.03/s** | 4.4 / 7.3 / 10.0 / 16.6 | 3.8 / 6.0 / 7.9 / 13.1 | 2.9 / 3.8 / 5.9 / 9.7 | no |
+| (a) 0.75, 0.03/s | 4.3 / 7.1 / 9.7 / 16.1 | 3.3 / 5.8 / 7.5 / 12.4 | 2.7 / 3.5 / 5.4 / 9.6 | no |
+| (a) 0.60, 0.03/s | 4.6 / 7.7 / 10.6 / 17.4 | 4.1 / 6.8 / 8.9 / 14.9 | 3.9 / 5.2 / 7.4 / 12.6 | no |
+| (b) cut after 3 s | 3.4 / 5.3 / 7.3 / 18.6 | 1.3 / 7.0 / 11.5 / 20.6 | 12 / 14 / 17 / 23 | 7 m |
+| (b) cut after 6 s | 3.4 / 5.3 / 7.3 / 12.1 | 1.3 / 2.3 / 4.1 / 18.2 | 21 / 22 / 23 / 28 | 27 m |
+| (c) cut the motors | 6.1 / 9.4 / 13.0 / 21.4 | same | same | no |
+
+- (b) with a time based on the last known height climbed up to 97 m.
+- 0.70, not 0.75: with hover 30% too high they give 91% and 97.5% of the thrust needed.
+- Error beyond 30%, from 5 m, with (a): 50% rises 0.1 m, 60% 0.4 m, 80% about 20 m.
+- Lost during a steady climb, (a) coasts up 0.8 m at 1 m/s and 2.0 m at 2 m/s; 1.0 and
+  2.6 m if the accelerometer reads 23% low.
+- **Cost:** with a correct hover, landing from 5 m goes from 2.3 to 6.0 m/s.
+
+**New touchdown test:** does the accelerometer follow the throttle? At low throttle with
+quiet gyros, move the throttle by 0.2 x hover for 0.5 s, then back. Compare "during" with
+the average of "before" and "after", so growing drag cancels. In the air the reading moves
+0.14-0.28 g, on the ground about 0. Below 0.07 g twice in a row means ground.
+- A single step down was not enough: it gave one false touchdown at 20 m.
+- The final test: 0 motors stopped above ground in 800 runs (hover 0.20-0.65, 2-30 m).
+  Longest descent 6.7 s. Motors ran at most 4.5 s after landing, 14.0 s at hover 0.20.
+
+**8 s forgetting:** results with (a) were identical with and without it. Only the braking
+step used that estimate.
+
+**Barometer dead before takeoff**
+
+| | Refuse to arm (proposed) | Allow (today) |
+|---|---|---|
+| Arm switch ON | motors stay off; app and console say why | motors start |
+| Start-up | `[FAIL] Barometer`, arming blocked | `[FAIL] Barometer`, then "READY" |
+| Link loss from 5 m | about 0.5 m/s, unless it fails later | about 6 m/s with (a) |
+| Downside | no flying until repaired; nothing shows on the transmitter | easy to miss |
+
+It checks only at arming and never stops a flying drone. The barometer is retried every
+5 s; once it answers, the switch must go OFF and ON again.
+
+**Files it would change:** `control/fs_descent.c/.h`, `app/src/orchestrator.c`, `events.h`,
+`preflight.c`, `tools/tuner/tune_proto.py` and its test, `tests/host/test_fs_descent.c`,
+`sim/sitl/run/`, `README.md`, this note. Some are outside the task's list.
+
+**Existing tests on the scratch version:** all scenarios pass with unchanged limits,
+including hover 0.15 and 0.65, which fail today. Four unit tests fail because they describe
+the old behaviour, and would need rewriting: `test_no_false_climb_without_baro`,
+`test_blind_ramp_rate`, `test_stale_baro_goes_blind_for_good`,
+`test_touchdown_needs_every_condition`.
+
+**The simulator cannot settle:** vibration that changes with throttle could look like "in
+the air" on the ground (then the 15 s limit ends it); 0.07 g needs checking in a real log;
+air drag is a guess, so the 30 m speeds are rough; no wind and no landing shock. From much
+higher than 30 m, the 15 s limit would stop the motors in the air.
+
 ## 7. NOT tested, or uncertain
 **Nothing here was tested on the board.** The simulator has no vibration, prop
 wash or wind.
