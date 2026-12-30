@@ -130,8 +130,7 @@ static flight_mode_t by_priority(const mode_switch_t *s, bool mission, bool rtl)
 /* A switch that has lost its mode is used up. */
 static void use_up(mode_switch_t *s, const modes_output_t *modes)
 {
-    bool ours = modes->mode == s->request && modes->reason == MODE_WHY_PILOT_SWITCH;
-    bool fell = modes->mode != s->last_mode && !ours;
+    bool fell = modes->mode != s->last_mode && modes->mode != s->request;
     bool refused = !modes->switch_open && modes->mode != s->request;
 
     s->last_mode = modes->mode;
@@ -169,7 +168,7 @@ bool mode_switch_init(mode_switch_t *s, const mode_switch_config_t *cfg)
     return s->cfg_ok;
 }
 
-static void read_switches(mode_switch_t *s, const uint16_t *us, uint32_t dt)
+static void read_switches(mode_switch_t *s, const uint16_t *us, uint32_t dt, flight_mode_t flies)
 {
     const mode_switch_config_t *c = &s->cfg;
     int8_t arm = read_position(c, &c->arm, false, us);
@@ -182,7 +181,13 @@ static void read_switches(mode_switch_t *s, const uint16_t *us, uint32_t dt)
     if (follow(&s->mission, read_position(c, &c->mission, false, us), dt))
         s->moved |= MOVED_MISSION;
     if (follow(&s->rtl, read_position(c, &c->rtl, false, us), dt))
+    {
         s->moved |= MOVED_RTL;
+        /* RTL off never brings a mission back.  One that RTL did not interrupt
+         * (RTL was refused) goes on. */
+        if (s->rtl.pos == LOW && flies != MODE_MISSION)
+            s->mission_ready = false;
+    }
 }
 
 static mode_switch_warning_t check_warning(const mode_switch_t *s, const modes_output_t *modes)
@@ -214,7 +219,7 @@ void mode_switch_update(mode_switch_t *s, const uint16_t *us, uint32_t now_ms, b
 
     if (radio_ok)
     {
-        read_switches(s, us, dt);
+        read_switches(s, us, dt, modes->mode);
         if (steady(&s->mission, LOW)) s->mission_ready = true;
         if (steady(&s->rtl, LOW))     s->rtl_ready = true;
     }

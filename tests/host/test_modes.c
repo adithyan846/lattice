@@ -220,6 +220,23 @@ static void check_step(uint32_t state, const modes_input_t *i)
             RULE(o.mode == MODE_LAND || (from == MODE_LAND && (flipped || i->nav_failed)));
     }
 
+    /* RTL switched off: never RTL any more.  The mode asked for, else stay here,
+     * else (ground contact) finish the landing. */
+    if (from == MODE_RTL && before.switch_ref == MODE_RTL && flipped && stays_ok(from, i) &&
+        !(i->nav_failed && !i->on_ground && before.mode_ms >= MODES_NAV_MS) &&
+        !(fresh && (i->cmd_abort || i->cmd_land || i->cmd_rtl)))
+    {
+        bool refused = i->on_ground || (i->mode_switch == MODE_MISSION && !i->mission_ok);
+        RULE(o.mode == (i->on_ground ? MODE_LAND : refused ? MODE_POS_HOLD : i->mode_switch));
+        if (refused && i->battery == MODE_BATT_OK)
+            RULE(o.warning == MODE_WARN_REFUSED);
+    }
+
+    /* RTL that no switch started: a refused request does not end it. */
+    if (from == MODE_RTL && before.switch_ref != MODE_RTL && flipped && i->on_ground &&
+        stays_ok(from, i) && !(fresh && (i->cmd_abort || i->cmd_land || i->cmd_rtl)))
+        RULE(o.mode == MODE_RTL);
+
     bool request = flipped || (fresh && (i->cmd_abort || i->cmd_land || i->cmd_rtl));
     if (request || !i->radio_ok)
         return;

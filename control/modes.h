@@ -181,6 +181,7 @@ typedef struct
     flight_mode_t switch_ref;       /* last position that was acted on       */
     flight_mode_t switch_new;
     bool     switch_waits;          /* switch_ref is asked for, not active   */
+    bool     rtl_off;               /* ... because RTL was switched off      */
     fix16_t  throttle_ref;          /* stick when this mode began            */
     uint8_t  cmd_seen, cmd_waits;
     bool     away;                  /* radio was lost, no pilot action since */

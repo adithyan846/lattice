@@ -109,13 +109,15 @@ static bool can(flight_mode_t mode)
 }
 
 /* What the pilot must get, from the task: RTL, MISSION, CH6.  A refused switch
- * changes nothing and is out until it was off again. */
+ * changes nothing and is out until it was off again.  So is CH7 when RTL is
+ * switched off, unless the mission still flies. */
 typedef struct { pos_t p; bool no_mission, no_rtl; flight_mode_t asked, mode; } expect_t;
 static void expect(expect_t *e, pos_t p)
 {
     bool ch6 = p.mode != e->p.mode, ch7 = p.mission != e->p.mission;
     if (!ch6 && !ch7 && p.rtl == e->p.rtl)
         return;
+    if (e->p.rtl && !p.rtl && e->mode != MODE_MISSION) e->no_mission = true;
     if (!p.mission) e->no_mission = false;
     if (!p.rtl)     e->no_rtl = false;
     e->p = p;
@@ -521,6 +523,54 @@ static void test_take_over_and_go_on(void)
     put(1, 1, 0);
     CHECK_EQ(O.mode, MODE_MISSION);
 
+    /* RTL off with CH7 still on: CH6 decides, with a warning, and no mission
+     * until CH7 was off and on again. */
+    for (int ch6 = 0; ch6 < 3; ch6++)
+        for (int late = 0; late < 2; late++)        /* CH7 on before RTL, or during it */
+        {
+            fly();
+            put(ch6, !late, 0);
+            put(ch6, !late, 1);
+            put(ch6, 1, 1);
+            CHECK_EQ(O.mode, MODE_RTL);
+            put(ch6, 1, 0);
+            step(5000);
+            CHECK_EQ(O.mode, ch6);
+            CHECK_EQ(SO.warning, MODE_SWITCH_LEFT_ON);
+            put(ch6, 1, 1);
+            put(ch6, 1, 0);
+            CHECK_EQ(O.mode, ch6);
+            put(ch6, 0, 0);
+            CHECK_EQ(SO.warning, MODE_SWITCH_OK);
+            put(ch6, 1, 0);
+            CHECK_EQ(O.mode, MODE_MISSION);
+        }
+    /* The CH6 mode is not available (RTL just touches the ground): not RTL. */
+    fly();
+    put(2, 1, 0);
+    put(2, 1, 1);
+    I.on_ground = true;
+    put(2, 1, 0);
+    CHECK_EQ(O.mode, MODE_LAND);
+    CHECK_EQ(O.warning, MODE_WARN_REFUSED);
+    CHECK_EQ(SO.warning, MODE_SWITCH_LEFT_ON);
+    /* Both switched on together: RTL, and nothing to warn about yet. */
+    fly();
+    put(0, 1, 1);
+    CHECK_EQ(O.mode, MODE_RTL);
+    CHECK_EQ(SO.warning, MODE_SWITCH_OK);
+    /* RTL refused in a mission: the mission was never interrupted. */
+    fly();
+    put(0, 1, 0);
+    CHECK_EQ(O.mode, MODE_MISSION);
+    I.on_ground = true;                             /* a bump: RTL needs "flying" */
+    put(0, 1, 1);
+    CHECK_EQ(O.mode, MODE_MISSION);
+    CHECK_EQ(O.warning, MODE_WARN_REFUSED);
+    I.on_ground = false;
+    put(0, 1, 0);
+    CHECK_EQ(O.mode, MODE_MISSION);
+
     /* Radio lost in RTL: it goes on.  CH8 is still on, so CH6 stays below it. */
     put(1, 1, 1);
     I.radio_ok = false;
@@ -592,6 +642,10 @@ static void test_rare_cases(void)
     I.on_ground = false;
     step(500);
     CHECK_EQ(O.mode, MODE_STABILISE);
+    put(1, 1, 1);
+    CHECK_EQ(O.mode, MODE_ALT_HOLD);
+    put(0, 1, 1);
+    CHECK_EQ(O.mode, MODE_STABILISE);
     put(0, 1, 0);
     CHECK_EQ(O.mode, MODE_STABILISE);
     put(0, 1, 1);
@@ -659,7 +713,7 @@ static void test_random_flights(void)
     for (int flight = 0; flight < 100; flight++)
     {
         fly();
-        uint32_t off_ms = 0, still_ms = 0;
+        uint32_t off_ms = 0, on_ms = 0, rtl_off_ms = 0, still_ms = 0;
         bool allowed = true;                        /* CH7 was off since a failsafe */
         for (uint32_t t = 0; t < 100000; t += DT)
         {
@@ -687,6 +741,11 @@ static void test_random_flights(void)
                             (was == MODE_MISSION && O.mode != was &&
                              O.reason != MODE_WHY_PILOT_SWITCH);
             if (failsafe)
+                allowed = false;
+            /* CH8 went off while CH7 was on already: no way back to a mission */
+            on_ms = us[6] != 1000 ? on_ms + DT : 0;
+            rtl_off_ms = I.radio_ok && us[7] == 1000 ? rtl_off_ms + DT : 0;
+            if (was == MODE_RTL && rtl_off_ms >= 100 && on_ms > rtl_off_ms)
                 allowed = false;
             if (off_ms >= 100)
                 allowed = true;

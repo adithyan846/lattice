@@ -164,6 +164,7 @@ static void watch_switch(modes_t *m, const modes_input_t *in)
     if ((uint32_t)in->mode_switch > MODE_RTL || in->mode_switch == m->switch_ref ||
         (in->mode_switch != MODE_STABILISE && m->switch_ms < MODES_SWITCH_MS))
         return;
+    m->rtl_off = m->switch_ref == MODE_RTL;
     m->switch_ref = in->mode_switch;
     m->switch_waits = true;
     m->away = false;
@@ -281,7 +282,14 @@ static bool rule_switch(modes_t *m, const modes_input_t *in, uint8_t have)
     {
         m->switch_waits = false;
         refuse(m, missing);
-        return false;
+        if (!m->rtl_off || m->out.mode != MODE_RTL)
+            return false;
+        /* RTL was switched off: it must not go on.  It had position and height
+         * until now, so it can stay here, or finish the landing if it touches
+         * the ground. */
+        start(m, in, (NEEDS[MODE_POS_HOLD] & ~have) == 0 ? MODE_POS_HOLD : MODE_LAND,
+              MODE_WHY_PILOT_SWITCH);
+        return true;
     }
     start(m, in, m->switch_ref, MODE_WHY_PILOT_SWITCH);
     return true;

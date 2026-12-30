@@ -25,6 +25,7 @@
  *     reason than a switch (failsafe, stick, command), when they are refused,
  *     and when the radio is lost.  Then the switch must go off and on again,
  *     and until then the lower switches work.
+ *   - RTL switched off: CH6 decides.  CH7 still on is used up: no mission.
  *   - Arming needs CH6 in STABILISE, CH7 and CH8 off, all for 0.1 s.
  *
  * MOTOR TEST: the self test at start-up spins the motors when CH6 (AUX2) goes
