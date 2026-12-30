@@ -161,7 +161,7 @@ static void watch_switch(modes_t *m, const modes_input_t *in)
 {
     if (in->mode_switch != m->switch_ref)
         m->switch_waits = false;
-    if ((uint32_t)in->mode_switch > MODE_MISSION || in->mode_switch == m->switch_ref ||
+    if ((uint32_t)in->mode_switch > MODE_RTL || in->mode_switch == m->switch_ref ||
         (in->mode_switch != MODE_STABILISE && m->switch_ms < MODES_SWITCH_MS))
         return;
     m->switch_ref = in->mode_switch;
@@ -321,6 +321,8 @@ static mode_arm_t check_arming(const modes_t *m, const modes_input_t *in)
                                             return MODE_ARM_TILT;
     if (in->battery == MODE_BATT_CRITICAL)  return MODE_ARM_BATTERY;
     if (commands(in) != 0)                  return MODE_ARM_COMMAND;
+    if (!in->switches_ok || in->mode_switch != MODE_STABILISE)
+                                            return MODE_ARM_SWITCHES;
     return MODE_ARM_OK;
 }
 
@@ -411,6 +413,8 @@ void modes_update(modes_t *m, const modes_input_t *in, modes_output_t *out)
                rule_optional(m, in, have));
     }
 
+    m->out.switch_open = m->switch_waits || (in->mode_switch != m->switch_ref &&
+                                             (uint32_t)in->mode_switch <= MODE_RTL);
     m->out.arm = check_arming(m, in);
     m->out.warning = check_warning(m, in);
     *out = m->out;

@@ -92,6 +92,7 @@ typedef enum
     MODE_ARM_TILT,
     MODE_ARM_BATTERY,               /* critical                              */
     MODE_ARM_COMMAND,               /* abort, land or RTL is still asserted  */
+    MODE_ARM_SWITCHES,              /* a mode switch is not in its start position */
 } mode_arm_t;
 
 /* Bits of `missing` */
@@ -120,7 +121,8 @@ typedef struct
 
     bool     radio_ok;
     bool     arm_switch;            /* used only while radio_ok              */
-    flight_mode_t mode_switch;      /* STABILISE .. MISSION, others ignored  */
+    flight_mode_t mode_switch;      /* STABILISE .. RTL, others ignored      */
+    bool     switches_ok;           /* all in the start position; to arm     */
     fix16_t  stick_roll_deg;
     fix16_t  stick_pitch_deg;
     fix16_t  stick_throttle;        /* 0..1                                  */
@@ -151,6 +153,8 @@ typedef struct
     mode_arm_t     arm;             /* MODE_ARM_OK = arming allowed.  Always */
                                     /* OK while armed: it never disarms      */
     bool           stop_motors;     /* disarm now                            */
+    bool           switch_open;     /* mode_switch asks for something that   */
+                                    /* is neither started nor refused yet    */
 } modes_output_t;
 
 /* Both are OFF after modes_default_config(). */

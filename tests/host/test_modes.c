@@ -49,7 +49,7 @@ static void show(const char *what, int line, const modes_t *m, const modes_input
 /* ============================================================================
  * EVERY SITUATION x EVERY INPUT
  * ========================================================================== */
-#define INPUT_BITS  17
+#define INPUTS      (5U << 15)              /* 5 switch positions, 15 bits */
 static void make_input(uint32_t n, modes_input_t *i)
 {
     memset(i, 0, sizeof(*i));
@@ -68,19 +68,20 @@ static void make_input(uint32_t n, modes_input_t *i)
     i->cmd_abort   = (n >> 9) & 1;
     i->cmd_land    = (n >> 10) & 1;
     i->cmd_rtl     = (n >> 11) & 1;
-    i->mode_switch = (flight_mode_t)((n >> 12) & 3);
+    i->mode_switch = (flight_mode_t)(n >> 15);
+    i->switches_ok = true;
     /* one stick at a time over its limit, or none */
-    switch ((n >> 14) & 3)
+    switch ((n >> 12) & 3)
     {
     case 1: i->stick_roll_deg = F16(-3.1); break;
     case 2: i->stick_pitch_deg = F16(3.1); break;
     case 3: i->stick_throttle = F16(0.61); break;
     default: break;
     }
-    i->battery = (n >> 16) & 1 ? MODE_BATT_CRITICAL : MODE_BATT_OK;
+    i->battery = (n >> 14) & 1 ? MODE_BATT_CRITICAL : MODE_BATT_OK;
 }
 
-#define STATES  (7 * 2 * 2 * 2 * 2 * 2 * 4)
+#define STATES  (7 * 2 * 2 * 2 * 2 * 2 * 5)
 static void make_state(uint32_t n, const modes_input_t *i, modes_t *m)
 {
     modes_config_t cfg;
@@ -95,7 +96,7 @@ static void make_state(uint32_t n, const modes_input_t *i, modes_t *m)
     m->ground_ms = n % 2 ? MODES_TIME_MAX : 0;      n /= 2;
     m->mode_ms = n % 2 ? MODES_TIME_MAX : 0;        n /= 2;
     m->cmd_seen = n % 2 ? 7 : 0;                    n /= 2;
-    m->switch_ref = (flight_mode_t)(n % 4);
+    m->switch_ref = (flight_mode_t)(n % 5);
     m->switch_new = i->mode_switch;                 /* stable for long: debounce */
     m->switch_ms = MODES_TIME_MAX;                  /* has its own test          */
     m->tilt_ms = 0;
@@ -188,6 +189,8 @@ static void check_step(uint32_t state, const modes_input_t *i)
             RULE(!i->on_ground);
         if (o.mode == MODE_MISSION)       RULE(centred);
         if (o.mode <= MODE_MISSION)       RULE(stable);
+        if (o.mode == MODE_RTL && from >= MODE_LAND)
+            RULE(flipped && i->mode_switch == MODE_RTL && o.reason == MODE_WHY_PILOT_SWITCH);
     }
 
     /* The pilot always gets STABILISE. */
@@ -252,7 +255,7 @@ static void check_step(uint32_t state, const modes_input_t *i)
 static int worker(uint32_t w)
 {
     seen_change = results[w].change;
-    for (uint32_t n = w; n < (1U << INPUT_BITS); n += WORKERS)
+    for (uint32_t n = w; n < INPUTS; n += WORKERS)
     {
         modes_input_t i;
         make_input(n, &i);
@@ -263,6 +266,10 @@ static int worker(uint32_t w)
     fflush(stdout);
     return t_failed ? 1 : 0;
 }
+
+/* All of them, less the ones check_step() skips: radio just back (1 of 4 of
+ * radio x radio_ms) in the 4 pilot modes of 7. */
+#define STEPS   ((long long)INPUTS * STATES * 6 / 7)
 
 static void test_every_input_in_every_situation(void)
 {
@@ -290,7 +297,7 @@ static void test_every_input_in_every_situation(void)
         for (int a = 0; a < MODE_COUNT; a++)
             for (int b = 0; b < MODE_COUNT; b++)
                 seen_change[a][b] |= results[w].change[a][b];
-    CHECK_EQ(n_steps, 100663296);                   /* none was left out */
+    CHECK_EQ(n_steps, STEPS);                   /* none was left out */
     printf("       %lld combinations\n", n_steps);
 }
 
@@ -304,8 +311,8 @@ static void test_table_of_changes(void)
         /* POS     */ { 1,  1,   0,   1,   1,   1,   1 },
         /* MISSION */ { 1,  1,   1,   0,   1,   1,   1 },
         /* RTL     */ { 1,  1,   1,   1,   0,   1,   1 },
-        /* LAND    */ { 1,  1,   1,   1,   0,   0,   1 },     /* never up again */
-        /* FAIL    */ { 1,  1,   1,   1,   0,   0,   0 },     /* only the pilot */
+        /* LAND    */ { 1,  1,   1,   1,   1,   0,   1 },     /* up again: only */
+        /* FAIL    */ { 1,  1,   1,   1,   1,   0,   0 },     /* by the pilot   */
     };
     for (int a = 0; a < MODE_COUNT; a++)
         for (int b = 0; b < MODE_COUNT; b++)
@@ -346,14 +353,14 @@ static void test_there_is_always_a_way_out(void)
 {
     int failed = t_failed;
     long long runs = 0;
-    for (uint32_t n = 0; n < (1U << 14); n++)       /* sticks centred, battery ok */
+    for (uint32_t k = 0; k < (5U << 12); k++)       /* sticks centred, battery ok */
         for (uint32_t s = 0; s < 7 * 2 * 2; s++)
         {
             modes_input_t in, *i = &in;
             modes_t before, m;
             modes_output_t o = {0};
             int changes = 0;
-            make_input(n, i);
+            make_input((k & 0xFFFU) | (k >> 12) << 15, i);
             make_state(s, i, &before);
             if (i->radio_ok && before.radio_ms < MODES_RADIO_MS && before.out.mode <= MODE_MISSION)
                 continue;                           /* cannot happen, see check_step() */
@@ -433,7 +440,7 @@ static void fly_cfg(modes_config_t cfg, uint32_t now_ms)
 {
     memset(&I, 0, sizeof(I));
     I.now_ms = now_ms;
-    I.radio_ok = I.arm_switch = I.on_ground = true;
+    I.radio_ok = I.arm_switch = I.on_ground = I.switches_ok = true;
     I.altitude_ok = I.position_ok = I.heading_ok = I.home_ok = I.mission_ok = true;
     I.battery = MODE_BATT_OK;
     modes_init(&M, &cfg);
@@ -468,7 +475,7 @@ static void test_arming(void)
     modes_default_config(&cfg);
     memset(&I, 0, sizeof(I));
     modes_init(&M, &cfg);
-    I.radio_ok = true;
+    I.radio_ok = I.switches_ok = true;
     step(400);
     CHECK_EQ(O.arm, MODE_ARM_RADIO);
     step(200);
@@ -500,6 +507,16 @@ static void test_arming(void)
     step(DT);
     CHECK_EQ(O.arm, MODE_ARM_COMMAND);
     I.cmd_rtl = false;
+    for (int sw = MODE_STABILISE; sw <= MODE_RTL; sw++)
+    {
+        I.mode_switch = (flight_mode_t)sw;
+        step(DT);
+        CHECK_EQ(O.arm, sw == MODE_STABILISE ? MODE_ARM_OK : MODE_ARM_SWITCHES);
+    }
+    I.mode_switch = MODE_STABILISE;
+    I.switches_ok = false;
+    step(DT);
+    CHECK_EQ(O.arm, MODE_ARM_SWITCHES);
     I.radio_ok = false;
     step(DT);
     CHECK_EQ(O.arm, MODE_ARM_RADIO);
@@ -558,6 +575,26 @@ static void test_refused_does_not_start_later(void)
     step(4000);
     CHECK_EQ(O.mode, MODE_STABILISE);
     CHECK_EQ(O.warning, MODE_WARN_SWITCH_IGNORED);
+}
+
+/* RTL as a switch position: on starts it, off gives the next one down. */
+static void test_rtl_on_the_switch(void)
+{
+    fly();
+    set_mode(MODE_POS_HOLD);
+    set_mode(MODE_RTL);
+    CHECK_EQ(O.reason, MODE_WHY_PILOT_SWITCH);
+    CHECK(!O.switch_open);
+    set_mode(MODE_POS_HOLD);
+    I.home_ok = false;
+    I.mode_switch = MODE_RTL;
+    step(50);
+    CHECK(O.switch_open);
+    step(150);
+    CHECK_EQ(O.mode, MODE_POS_HOLD);                /* not available: stays, warns */
+    CHECK_EQ(O.warning, MODE_WARN_REFUSED);
+    CHECK_EQ(O.missing, MODE_NEEDS_HOME);
+    CHECK(!O.switch_open);
 }
 
 static void test_requests_wait_for_the_sticks(void)
@@ -939,6 +976,7 @@ int main(void)
     RUN(test_nothing_left_on_acts_after_arming);
     RUN(test_switch_passes_the_middle);
     RUN(test_refused_does_not_start_later);
+    RUN(test_rtl_on_the_switch);
     RUN(test_requests_wait_for_the_sticks);
     RUN(test_a_command_acts_once);
     RUN(test_radio_comes_back);
