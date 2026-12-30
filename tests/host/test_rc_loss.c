@@ -52,7 +52,7 @@ int compass_update(void)                        { return COMPASS_ERR_BUS; }
 bool compass_get_latest(compass_data_t *d)      { (void)d; return false; }
 const char *compass_device_name(void)           { return "none"; }
 bool gps_enabled(void)                          { return false; }
-int gps_init(void)                              { return -1; }
+bool gps_ready(void)                            { return false; }
 int gps_update(void)                            { return -1; }
 bool gps_get_latest(gps_data_t *d)              { (void)d; return false; }
 bool gps_alive(uint32_t now_ms)                 { (void)now_ms; return false; }

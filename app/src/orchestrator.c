@@ -66,7 +66,6 @@
 #define ORCH_BARO_PERIOD_US         1000000U    /* 1 Hz slow sensor           */
 #define ORCH_BARO_RETRY_US          5000000U
 #define ORCH_IMU_RETRY_US           3000000U
-#define ORCH_GPS_RETRY_US           15000000U   /* search blocks ~1.3 s        */
 #define ORCH_COMPASS_PERIOD_US      50000U      /* 20 Hz magnetometer          */
 #define ORCH_COMPASS_RETRY_US       3000000U
 
@@ -235,7 +234,6 @@ typedef struct
     uint32_t last_baro_us;
     uint32_t last_baro_retry_us;
     uint32_t last_imu_retry_us;
-    uint32_t last_gps_retry_us;
     uint32_t last_compass_us;
     uint32_t last_compass_retry_us;
 
@@ -1195,11 +1193,12 @@ static void baro_service(uint32_t now)
         g_orch.baro_valid = true;
 }
 
-static bool gps_try_init(void)
+/* The search for the GPS blocks for ~1.3 s when nothing answers, so it runs once,
+ * in the self-test, and never from the flight loop.  A GPS plugged in later is
+ * found at the next power-on. */
+static void gps_take_over(void)
 {
-    int ret = gps_init();
-
-    g_orch.gps_ok = (ret == 0);
+    g_orch.gps_ok = gps_ready();
     if (g_orch.gps_ok)
     {
         console_print("[ORCH] GPS ready: ");
@@ -1210,29 +1209,14 @@ static bool gps_try_init(void)
     }
     else
     {
-        console_print("[ORCH] GPS not available (code ");
-        console_i32(ret);
-        console_print(")\r\n");
+        console_print("[ORCH] GPS not available\r\n");
     }
-    return g_orch.gps_ok;
 }
 
-static void gps_service(uint32_t now)
+static void gps_service(void)
 {
     if (g_orch.gps_ok)
-    {
         (void)gps_update();     /* non-blocking decode */
-        return;
-    }
-
-    /* Finding the receiver blocks for up to ~1.3 s: only retry on the
-     * ground, never while armed. */
-    if (!gps_enabled() || g_orch.state == ORCH_STATE_ARMED ||
-        !time_reached(now, g_orch.last_gps_retry_us + ORCH_GPS_RETRY_US))
-        return;
-
-    g_orch.last_gps_retry_us = now;
-    (void)gps_try_init();
 }
 
 static bool compass_try_init(void)
@@ -1662,7 +1646,6 @@ int orchestrator_init(void)
     g_orch.last_baro_us = now;
     g_orch.last_baro_retry_us = now;
     g_orch.last_imu_retry_us = now;
-    g_orch.last_gps_retry_us = now;
     g_orch.last_compass_us = now;
     g_orch.last_compass_retry_us = now;
     g_orch.last_control_us = 0;
@@ -1670,7 +1653,7 @@ int orchestrator_init(void)
     g_orch.next_tick_us = now;
 
     baro_try_init();
-    (void)gps_try_init();
+    gps_take_over();
     (void)compass_try_init();
     imu_try_init();
     rc_init();
@@ -1725,7 +1708,7 @@ void orchestrator_tick(uint32_t now_us)
     }
 
     esc_service(now_us);
-    gps_service(now_us);
+    gps_service();
     compass_service(now_us);
     baro_service(now_us);
     telemetry_service(now_us);

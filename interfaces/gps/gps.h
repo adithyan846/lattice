@@ -56,6 +56,9 @@ bool gps_enabled(void);
  * possible baud rates.  0 = found and configured, < 0 = no answer. */
 int gps_init(void);
 
+/* The last gps_init() found the receiver.  Never waits. */
+bool gps_ready(void);
+
 /* Non-blocking: decode whatever has arrived.  Call every loop pass.
  * Returns the number of new position solutions (0 is normal), < 0 on error. */
 int gps_update(void);

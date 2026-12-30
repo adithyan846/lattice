@@ -18,6 +18,7 @@
 
 static gps_data_t latest_data;
 static bool data_available = false;
+static bool ready = false;
 
 bool gps_enabled(void)
 {
@@ -27,9 +28,18 @@ bool gps_enabled(void)
 int gps_init(void)
 {
     data_available = false;
+    ready = false;
     if (!gps_enabled())
         return -ENODEV;             /* no port in board/ports.h */
-    return m10q_init(BOARD_GPS_UART);
+
+    int ret = m10q_init(BOARD_GPS_UART);
+    ready = (ret == 0);
+    return ret;
+}
+
+bool gps_ready(void)
+{
+    return ready;
 }
 
 int gps_update(void)
