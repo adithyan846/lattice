@@ -8,8 +8,7 @@
  *
  *   UART0 : console + Lattice GCS link.  Already running at 115200 8N1 from
  *           the bootloader, so init() does not reprogram it.
- *   UART1 : FlySky iBUS receiver (devices/ibus).
- *   UART2 : free header UART.
+ *   UART1, UART2 : header UARTs; board/ports.h says what is connected.
  *
  * BAUD RATE
  *   The UART clock is the 100 MHz system clock, so the divisor for 115200 is
@@ -128,6 +127,8 @@ void thejas32_uart_poll(void)
             t->tail++;
         }
     }
+
+    thejas32_i2c_async_poll();              /* background I2C, same idle time */
 
     g_polling = false;
 }

@@ -149,6 +149,9 @@ int hal_i2c_read(hal_i2c_bus_t b, uint8_t a, uint8_t *d, uint32_t n)
 int hal_i2c_write_read(hal_i2c_bus_t b, uint8_t a, const uint8_t *w, uint32_t wn,
                        uint8_t *r, uint32_t rn)
 { (void)b; (void)a; (void)w; (void)wn; (void)r; (void)rn; return -1; }
+int hal_i2c_xfer_start(hal_i2c_bus_t b, uint8_t a, const uint8_t *t, uint8_t *r, uint32_t n)
+{ (void)b; (void)a; (void)t; (void)r; (void)n; return -1; }
+int hal_i2c_xfer_result(void) { return -1; }
 static bool sim_baro_ready, sim_baro_continuous;
 static uint32_t sim_baro_last_poll_ms;
 int bmp280_init(hal_spi_bus_t b)

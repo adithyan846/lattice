@@ -201,7 +201,7 @@
  *       drives the wrong way before trusting the mixer signs. <<<
  * ========================================================================== */
 
-#define ORCH_RC_UART                HAL_UART_1  /* console stays on UART0      */
+#define ORCH_RC_UART                BOARD_RC_UART   /* board/ports.h           */
 #define ORCH_RC_DEADBAND_US         8U          /* ignore tiny stick jitter    */
 #define ORCH_RC_ARM_THRESHOLD_US    1500U       /* AUX1 above this = arm        */
 #define ORCH_RC_ALT_THRESHOLD_US    1500U       /* AUX2 above this = alt hold   */
@@ -1389,6 +1389,10 @@ static bool gps_try_init(void)
 
 static void gps_service(uint32_t now)
 {
+#if !BOARD_GPS_ENABLED
+    (void)now;
+    return;                     /* no GPS in board/ports.h */
+#endif
     if (g_orch.gps_ok)
     {
         (void)gps_update();     /* non-blocking decode */
@@ -1414,7 +1418,7 @@ static bool compass_try_init(void)
     {
         console_print("[ORCH] compass ready: ");
         console_print(compass_device_name());
-        console_print(" on I2C0\r\n");
+        console_print(" on I2C" PORT_TEXT(PORT_COMPASS_I2C) "\r\n");
     }
     else
     {
@@ -1559,7 +1563,7 @@ static void rc_init(void)
 
     if (ret != IBUS_OK)
     {
-        /* No RC on this build/board (e.g. UART1 unsupported): the orchestrator
+        /* No RC on this build/board (e.g. UART unsupported): the orchestrator
          * keeps running on its programmatic setpoint API, exactly as before. */
         console_print("[ORCH] RC receiver not available (code ");
         console_i32(ret);
@@ -1859,7 +1863,9 @@ int orchestrator_init(void)
     g_orch.next_tick_us = now;
 
     baro_try_init();
+#if BOARD_GPS_ENABLED
     (void)gps_try_init();
+#endif
     (void)compass_try_init();
     imu_try_init();
     rc_init();

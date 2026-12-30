@@ -20,16 +20,20 @@ SRC_test_events      := $(ROOT)/app/src/events.c $(FAKE_HAL)
 SRC_test_params      := $(ROOT)/app/src/params.c $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
 SRC_test_param_store := $(ROOT)/app/src/param_store.c $(ROOT)/app/src/params.c \
                         $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
-SRC_test_tune_link   := $(ROOT)/app/src/tune_link.c $(ROOT)/app/src/params.c \
+SRC_test_tune_link   := $(ROOT)/app/src/tune_link.c $(ROOT)/app/src/esp_link.c $(ROOT)/app/src/params.c \
                         $(ROOT)/app/src/param_store.c $(ROOT)/app/src/events.c \
                         $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
 SRC_test_tune_link_not_safe := $(SRC_test_tune_link)
+SRC_test_esp_link    := $(SRC_test_tune_link)
+# These two watch the ESP32 link on a fake UART; test_esp_link does I2C.
+DEF_test_tune_link   := -DPORT_ESP_I2C=PORT_NONE -DPORT_ESP_UART=2 -DPORT_GPS_UART=PORT_NONE
+DEF_test_tune_link_not_safe := $(DEF_test_tune_link)
 SRC_test_pid         := $(ROOT)/control/pid.c $(CONTROL)
 SRC_test_alt_hold    := $(ROOT)/control/alt_hold.c $(CONTROL)
 SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
 
-TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
+TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe test_esp_link \
          test_pid test_alt_hold test_ibus test_esc
 
 .PHONY: all run clean
@@ -37,7 +41,7 @@ all: run
 
 $(OUT)/%: %.c $(wildcard fakes/*) test.h tune_link_helpers.h
 	@mkdir -p $(OUT)
-	$(CC) $(CFLAGS) $(INC) -o $@ $< $(SRC_$*) -lm
+	$(CC) $(CFLAGS) $(DEF_$*) $(INC) -o $@ $< $(SRC_$*) -lm
 
 run: $(addprefix $(OUT)/,$(TESTS))
 	@fail=0; for t in $(TESTS); do echo "== $$t"; $(OUT)/$$t || fail=1; done; \

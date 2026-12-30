@@ -112,6 +112,7 @@ LATTICE_SRCS := \
 	app/src/param_store.c \
 	app/src/events.c \
 	app/src/tune_link.c \
+	app/src/esp_link.c \
 	$(wildcard core/*.c) \
 	$(wildcard devices/*.c) \
 	$(wildcard interfaces/*.c) \
@@ -122,6 +123,7 @@ LATTICE_SRCS := \
 	platform/thejas32/gpio.c \
 	platform/thejas32/timer.c \
 	platform/thejas32/uart.c \
+	platform/thejas32/i2c_async.c \
 	platform/thejas32/flash.c \
 	platform/thejas32/pwm.c \
 	platform/thejas32/div64.c
