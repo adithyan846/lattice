@@ -64,8 +64,13 @@ static bool g_bus_initialized[HAL_I2C_BUS_COUNT] = {false, false};
 static uint32_t g_bus_freq[HAL_I2C_BUS_COUNT] = {0, 0};
 static bool g_read_limit_warned = false;
 
+/* hal_i2c_set_limit_us(): in mcycle counts, 0 = no limit */
+static uint32_t g_limit;
+static uint32_t g_limit_start;
+
 /* ---------------- register access ---------------- */
 
+#ifndef I2C_FAKE_REGS           /* tests/host/test_flight_compass.c brings its own */
 #define REG(bus, off) (*(volatile uint8_t *)(I2C_BASE(bus) + (off)))
 
 static inline void wr(hal_i2c_bus_t bus, uint32_t off, uint8_t v)
@@ -82,6 +87,18 @@ static inline uint32_t cycles(void)
     __asm__ __volatile__ ("csrr %0, mcycle" : "=r" (c));
     return c;
 }
+#endif
+
+void hal_i2c_set_limit_us(uint32_t us)
+{
+    g_limit = us * (THEJAS32_I2C_CLK_HZ / 1000000UL);
+    g_limit_start = cycles();
+}
+
+static bool limit_over(void)
+{
+    return g_limit != 0U && (uint32_t)(cycles() - g_limit_start) >= g_limit;
+}
 
 static void delay_us(uint32_t us)
 {
@@ -97,6 +114,7 @@ static int wait_set(hal_i2c_bus_t bus, uint8_t mask)
     for (uint32_t i = 0; i < TIMEOUT_LOOPS; i++)
     {
         if ((REG(bus, REG_SR0) & mask) == mask) return 0;
+        if (limit_over()) break;
         thejas32_uart_poll();
     }
     return -ETIMEDOUT;
@@ -107,6 +125,7 @@ static int wait_clear(hal_i2c_bus_t bus, uint8_t mask)
     for (uint32_t i = 0; i < TIMEOUT_LOOPS; i++)
     {
         if ((REG(bus, REG_SR0) & mask) == 0) return 0;
+        if (limit_over()) break;
         thejas32_uart_poll();
     }
     return -ETIMEDOUT;

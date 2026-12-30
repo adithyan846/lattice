@@ -11,7 +11,8 @@
  * Board -> PC, one line each, NMEA style:  $TYPE,field,field,...*CS\r\n
  *   (CS = XOR of every character between '$' and '*', two hex digits)
  *   $HB,state,uptime_s,version                       2 Hz  heartbeat
- *   $SYS,esc,imu,imu_name,baro,rc_link,gps,compass   2 Hz  1 = OK, 0 = fault
+ *   $SYS,esc,imu,imu_name,baro,rc_link,gps,compass   2 Hz  1 = OK, 0 = fault,
+ *                                                          compass 2 = off while armed
  *   $ATT,roll_cdeg,pitch_cdeg,gx,gy,gz,ax,ay,az      10 Hz gyro 0.1 dps, accel mg
  *   $BAR,pressure_pa,temp_cdegC,alt_cm               2 Hz
  *   $RC,link,ch1,ch2,ch3,ch4,ch5,ch6                 10 Hz us

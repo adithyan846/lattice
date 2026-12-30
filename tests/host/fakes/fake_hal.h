@@ -15,6 +15,9 @@
 /* ---- time ---- */
 void fake_time_set_us(uint64_t us);
 void fake_time_advance_ms(uint32_t ms);
+/* Every clock read moves time on by this much (0 = off), so code with busy
+ * waits (the self-test) ends. */
+void fake_time_auto_us(uint32_t us_per_read);
 
 /* ---- UART: bytes the "other side" sends in, bytes the firmware sent out ---- */
 #define FAKE_UART_BUF   65536U
@@ -23,6 +26,7 @@ void     fake_uart_push_rx(hal_uart_t u, const uint8_t *data, uint32_t len);
 uint32_t fake_uart_tx_len(hal_uart_t u);
 const uint8_t *fake_uart_tx(hal_uart_t u);
 void     fake_uart_tx_clear(hal_uart_t u);
+void     fake_uart_reset_rx(void);                /* forget bytes already read: room for more */
 void     fake_uart_set_nb_space(hal_uart_t u, uint32_t space);  /* write_nb limit */
 
 /* ---- flash: a 2 MB chip in RAM, erased (0xFF) at reset ---- */

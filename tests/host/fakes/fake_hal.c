@@ -20,11 +20,14 @@
  * TIME
  * ========================================================================== */
 static uint64_t g_us;
+static uint32_t g_auto_us;
 
 void fake_time_set_us(uint64_t us)      { g_us = us; }
 void fake_time_advance_ms(uint32_t ms)  { g_us += (uint64_t)ms * 1000U; }
-uint32_t hal_time_us(void)              { return (uint32_t)g_us; }
-uint64_t hal_time_ms(void)              { return g_us / 1000U; }
+void fake_time_auto_us(uint32_t us)     { g_auto_us = us; }
+static uint64_t read_clock(void)        { g_us += g_auto_us; return g_us; }
+uint32_t hal_time_us(void)              { return (uint32_t)read_clock(); }
+uint64_t hal_time_ms(void)              { return read_clock() / 1000U; }
 int hal_timer_delay_us(uint32_t us)     { g_us += us; return 0; }
 int hal_timer_delay_ms(uint32_t ms)     { g_us += (uint64_t)ms * 1000U; return 0; }
 
@@ -59,6 +62,16 @@ void fake_uart_push_rx(hal_uart_t u, const uint8_t *data, uint32_t len)
 uint32_t fake_uart_tx_len(hal_uart_t u)          { return g_uart[u].tx_len; }
 const uint8_t *fake_uart_tx(hal_uart_t u)        { return g_uart[u].tx; }
 void fake_uart_tx_clear(hal_uart_t u)            { g_uart[u].tx_len = 0; }
+void fake_uart_reset_rx(void)
+{
+    for (int i = 0; i < 3; i++)
+    {
+        uint32_t left = g_uart[i].rx_tail - g_uart[i].rx_head;
+        memmove(g_uart[i].rx, &g_uart[i].rx[g_uart[i].rx_head], left);
+        g_uart[i].rx_head = 0;
+        g_uart[i].rx_tail = left;
+    }
+}
 void fake_uart_set_nb_space(hal_uart_t u, uint32_t s) { g_uart[u].nb_space = s; }
 
 int hal_uart_init(hal_uart_t uart, const hal_uart_config_t *config)

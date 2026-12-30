@@ -408,9 +408,10 @@ class App:
                     self._set_check("gps", False, "no data")
                     self.sens["gpsfix"].config(text="no data")
                 if len(f) > 7:
-                    ok = bool(int(f[7]))
-                    self._set_check("compass", ok, "ok" if ok else "not found")
-                    if not ok:
+                    comp = int(f[7])
+                    self._set_check("compass", {0: False, 2: None}.get(comp, True),
+                                    {0: "not found", 2: "compass off while armed"}.get(comp, "ok"))
+                    if comp != 1:
                         self.sens["hdg"].config(text="-")
                         self.sens["mag"].config(text="-")
             elif kind == "ATT":

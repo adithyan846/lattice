@@ -214,7 +214,7 @@ EVENT_TEXT = {
     1:  ("Board started", lambda a, v: "no saved parameters (firmware defaults)" if v < 0
          else f"{v} saved parameters loaded from the board's flash"),
     2:  ("Self-test FAILED", lambda a, v: f"failed: {_fails(a)} - flight control not started"),
-    3:  ("State", lambda a, v: STATE_NAMES.get(a, str(a))),
+    3:  ("State", lambda a, v: STATE_NAMES.get(a, str(a)) + (" - compass off while armed" if v == 1 else "")),
     4:  ("Arming refused", lambda a, v: ARM_REASON.get(a, str(a))),
     5:  ("Receiver signal LOST", lambda a, v: "while ARMED: motors stopped (disarmed)" if a else "disarmed"),
     6:  ("Receiver signal back", lambda a, v: ""),

@@ -18,6 +18,12 @@ int hal_i2c_write_read(hal_i2c_bus_t bus, uint8_t addr_7bit,
                        uint8_t *read_data, uint32_t read_len);
 int hal_i2c_deinit(hal_i2c_bus_t bus);
 
+/* All blocking calls from now on together may wait this long; after that every
+ * wait ends with -ETIMEDOUT.  0 = no such limit (a stuck bus then takes about half
+ * a second per call).  Set it, do the transfers, set it back to 0.  No effect in
+ * the FreeRTOS build. */
+void hal_i2c_set_limit_us(uint32_t us);
+
 /* Background transfer: returns at once, the platform moves the bytes during its
  * busy waits.  Give tx to write or rx to read (at most 16 bytes), the other one
  * NULL; the buffer must stay valid until the end.  One transfer at a time, and

@@ -213,7 +213,8 @@ typedef struct
     bool rc_ok;          /* iBUS driver initialised on its UART   */
     bool rc_link;        /* a valid frame seen within the timeout */
     bool gps_ok;         /* receiver found and configured          */
-    bool compass_ok;     /* magnetometer found and configured      */
+    bool compass_found;  /* magnetometer found at start-up         */
+    bool compass_ok;     /* ... and its last read worked           */
     bool compass_valid;  /* at least one sample received           */
 
     orchestrator_state_t state;
@@ -228,7 +229,6 @@ typedef struct
     uint32_t last_imu_retry_us;
     uint32_t last_gps_retry_us;
     uint32_t last_compass_us;
-    uint32_t last_compass_retry_us;
 
     uint32_t imu_error_count;
     int32_t calibration_attempt;
@@ -492,7 +492,8 @@ static void set_state(orchestrator_state_t state)
     console_print("\r\n");
     events_post(state == ORCH_STATE_FAILSAFE ? EV_ERROR :
                 state == ORCH_STATE_ARMED    ? EV_NOTICE : EV_INFO,
-                EV_STATE, (uint16_t)state, 0);
+                EV_STATE, (uint16_t)state,
+                state == ORCH_STATE_ARMED && g_orch.compass_found ? 1 : 0);
 
     if (state == ORCH_STATE_ARMED)
     {
@@ -1247,40 +1248,42 @@ static bool compass_try_init(void)
         console_i32(ret);
         console_print(")\r\n");
     }
+    g_orch.compass_found = g_orch.compass_ok;
     return g_orch.compass_ok;
 }
 
+/* NEVER touches the compass bus while armed: a stuck bus must not hold up the
+ * control loop.  Disarmed, compass_update() waits at most 1.5 ms.  The search
+ * takes far longer, so it runs only at start-up: a compass plugged in later is
+ * found at the next power-on, like the GPS. */
 static void compass_service(uint32_t now)
 {
-    if (g_orch.compass_ok)
-    {
-        if (!time_reached(now, g_orch.last_compass_us + ORCH_COMPASS_PERIOD_US))
-            return;
-        g_orch.last_compass_us = now;
+    if (g_orch.state == ORCH_STATE_ARMED || !g_orch.compass_found)
+        return;
 
-        int ret = compass_update();
-        if (ret < 0)
+    if (!time_reached(now, g_orch.last_compass_us + (g_orch.compass_ok
+                               ? ORCH_COMPASS_PERIOD_US : ORCH_COMPASS_RETRY_US)))
+        return;
+    g_orch.last_compass_us = now;
+
+    int ret = compass_update();
+    if (ret < 0)
+    {
+        g_orch.slow_ran = true;             /* a stuck bus: not an overrun */
+        if (g_orch.compass_ok)              /* once, not at every retry */
         {
             console_print("[ORCH] compass read failed (code ");
             console_i32(ret);
             console_print(")\r\n");
-            g_orch.compass_ok = false;
-            g_orch.last_compass_retry_us = now;
-            return;
         }
-
-        if (ret == 0 && compass_get_latest(&g_orch.compass) &&
-            g_orch.compass.valid)
-            g_orch.compass_valid = true;
+        g_orch.compass_ok = false;
+        g_orch.compass_valid = false;
         return;
     }
 
-    if (g_orch.state == ORCH_STATE_ARMED ||
-        !time_reached(now, g_orch.last_compass_retry_us + ORCH_COMPASS_RETRY_US))
-        return;
-
-    g_orch.last_compass_retry_us = now;
-    (void)compass_try_init();
+    g_orch.compass_ok = true;
+    if (ret == 0 && compass_get_latest(&g_orch.compass) && g_orch.compass.valid)
+        g_orch.compass_valid = true;
 }
 
 /* ============================================================================
@@ -1641,7 +1644,6 @@ int orchestrator_init(void)
     g_orch.last_imu_retry_us = now;
     g_orch.last_gps_retry_us = now;
     g_orch.last_compass_us = now;
-    g_orch.last_compass_retry_us = now;
     g_orch.last_control_us = 0;
     g_orch.last_esc_us = 0;
     g_orch.next_tick_us = now;
@@ -1773,6 +1775,7 @@ void orchestrator_get_status(orchestrator_status_t *status)
     status->baro_ok = g_orch.baro_ok;
     status->rc_ok = g_orch.rc_link;
     status->compass_ok = g_orch.compass_ok;
+    status->compass_off_armed = g_orch.compass_found && g_orch.state == ORCH_STATE_ARMED;
     status->compass_valid = g_orch.compass_valid;
     status->compass_heading_cdeg = g_orch.compass.heading_cdeg;
     for (uint32_t axis = 0; axis < 3; axis++)
