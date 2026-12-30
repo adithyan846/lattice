@@ -36,7 +36,7 @@ Lattice flies an F450 quadcopter from an ARIES v3 board: a fixed-rate 500 Hz con
 - Event log (arming, failsafes, overruns, saturation, self-test results) streamed live and kept for replay
 
 **Ground station**
-- ESP32 bridge on UART2: joins your Wi-Fi (or makes its own), logs every flight to its flash, serves logs over HTTP
+- ESP32 bridge on I2C1 (or a UART): joins your Wi-Fi (or makes its own), logs every flight to its flash, serves logs over HTTP
 - **Lattice PID Tuner** (PyQt6): live graphs, parameter editing, save to board, event console with the start-up checks from power-on, flight-log viewer and an automatic flight-health report
 - Works over Wi-Fi (ESP32) or directly over the ARIES USB cable
 
@@ -49,8 +49,12 @@ Lattice flies an F450 quadcopter from an ARIES v3 board: a fixed-rate 500 Hz con
 | Barometer | BMP280 | SPI2 (J4) |
 | Receiver | FlySky FS-iA6B, iBUS | UART1 RX |
 | ESCs | 4 × PWM ESC (BLHeli / AM32) | PWM0–PWM3 |
-| Telemetry bridge | ESP32 DevKit (WROOM) | UART2 (TX2/RX2) ↔ GPIO16/17, 250000 baud |
+| GPS | u-blox SAM-M10Q | UART2 |
+| Compass | IST8310 / QMC5883L / HMC5883L / LIS3MDL on the GPS module | I2C0 |
+| Telemetry bridge | ESP32 DevKit (WROOM) | I2C1 (SDA1/SCL1) ↔ GPIO21/22, 400 kHz, pull-ups to 3.3 V |
 | Frame | F450, 3S, 10" props, 3110 900 KV motors | — |
+
+**Other wiring?** Which device is on which UART, I2C or SPI port is set in one file, [`platform/thejas32/board/ports.h`](platform/thejas32/board/ports.h); two devices on one port stop the build with a clear message. Then `make clean && make`.
 
 **Motor order (Betaflight Quad-X):**
 
@@ -69,7 +73,7 @@ Lattice flies an F450 quadcopter from an ARIES v3 board: a fixed-rate 500 Hz con
          LSM6DSO IMU / BMP280 ───SPI───▶ │  self test → 500 Hz loop │
                                          │  params in boot flash    │
                                          └───┬──────────────────┬───┘
-                                        USB (UART0)         UART2 250 kbaud
+                                        USB (UART0)         I2C1 400 kHz   
                                              │                  │
                                              │               ESP32 ── logs to flash
                                              │                  │
@@ -137,7 +141,7 @@ Full setup, every-session steps and troubleshooting: **[tools/tuner/README.md](t
 | `make flash TEST=<name>` | Builds and flashes one hardware test instead of the firmware; read it with `make monitor` | ARIES |
 | `make esp32-build` | Compile check of the ESP32 firmware | arduino-cli + esp32 core 2.0.x |
 
-Hardware tests exercise one part at a time — for example `flash_params` (boot flash and write window), `esp32_link` (UART2 link quality), `ibus_rc` (receiver and failsafe), `esc_hang_guard` (**props off**). Run `make flash` afterwards to put the flight firmware back. Details: **[tests/README.md](tests/README.md)**.
+Hardware tests exercise one part at a time — for example `flash_params` (boot flash and write window), `esp32_link` (ESP32 link quality), `ibus_rc` (receiver and failsafe), `esc_hang_guard` (**props off**). Run `make flash` afterwards to put the flight firmware back. Details: **[tests/README.md](tests/README.md)**.
 
 ## Repository layout
 
