@@ -179,6 +179,7 @@ Tracked on GitHub: <https://github.com/adithyan846/lattice/issues>. The main one
 - Flight logs can have 2–3 s gaps; the ESP32's log storage fills up ([#2](https://github.com/adithyan846/lattice/issues/2), [#3](https://github.com/adithyan846/lattice/issues/3))
 - No authentication on the Wi-Fi tuning commands ([#6](https://github.com/adithyan846/lattice/issues/6))
 - The barometer is read but not used for control (no altitude hold)
+- **A hung IMU read stops the flight loop.** If the SPI hardware fails, one read waits at least 0.65 s (calculated, never seen on the board). The ESC hang guard ends the motor pulses at most 0.2 s after the last motor write. But when the read gives up, the loop can write the old motor command once more before the next read hangs: up to 0.2 s of motor pulses each time, until the fifth failed read in a row stops the motors for good. An unplugged IMU does not cause this. Host test: `tests/host/test_motor_stop.c`
 
 ## Safety
 

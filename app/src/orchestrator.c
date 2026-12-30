@@ -336,6 +336,13 @@ static void console_print(const char *text)
     hal_uart_write(HAL_UART_0, (const uint8_t *)text, (uint32_t)strlen(text));
 }
 
+/* Queues the line and returns at once.  With no room in the queue the line is
+ * dropped: its event still reaches the log. */
+static void console_queue(const char *text)
+{
+    (void)hal_uart_write_nb(HAL_UART_0, (const uint8_t *)text, (uint32_t)strlen(text));
+}
+
 static void console_u32(uint32_t value)
 {
     char buf[12];
@@ -487,6 +494,8 @@ bool orchestrator_is_armed(void)
     return g_orch.state == ORCH_STATE_ARMED;
 }
 
+/* Order matters: the motors stop first, only then may a print wait for the UART.
+ * Going to ARMED nothing may wait at all, so that line is queued. */
 static void set_state(orchestrator_state_t state)
 {
     if (g_orch.state == state)
@@ -494,9 +503,26 @@ static void set_state(orchestrator_state_t state)
 
     g_orch.state = state;
 
-    console_print("[ORCH] state -> ");
-    console_print(orchestrator_state_name());
-    console_print("\r\n");
+    bool disarm_failed = false;
+    if (state != ORCH_STATE_ARMED)
+    {
+        /* Any transition out of ARMED cancels the request, so a sensor fault
+         * or a disarm cannot be followed by an automatic re-arm. */
+        g_orch.arm_request = false;
+
+        /* Continuous output again BEFORE the disarm write. */
+        (void)esc_set_hang_guard(false);
+        if (g_orch.esc_ok)
+        {
+            disarm_failed = esc_disarm() != ESC_OK;
+            if (!disarm_failed)
+            {
+                g_orch.esc_disarmed = true;
+                set_applied_disarmed();
+            }
+        }
+    }
+
     events_post(state == ORCH_STATE_FAILSAFE ? EV_ERROR :
                 state == ORCH_STATE_ARMED    ? EV_NOTICE : EV_INFO,
                 EV_STATE, (uint16_t)state,
@@ -520,31 +546,17 @@ static void set_state(orchestrator_state_t state)
 
         /* Pulses stop by themselves 200 ms after the last write. */
         (void)esc_set_hang_guard(true);
-    }
-    else
-    {
-        /* Any transition out of ARMED cancels the request, so a sensor fault
-         * or a disarm cannot be followed by an automatic re-arm. */
-        g_orch.arm_request = false;
+        console_queue("[ORCH] state -> ARMED\r\n");
+        return;
     }
 
-    /* Continuous output again BEFORE the disarm write below. */
-    if (state != ORCH_STATE_ARMED)
-        (void)esc_set_hang_guard(false);
-
-    if (state != ORCH_STATE_ARMED && g_orch.esc_ok)
-    {
-        if (esc_disarm() == ESC_OK)
-        {
-            g_orch.esc_disarmed = true;
-            set_applied_disarmed();
-        }
-        else
-        {
-            console_print("[ORCH] ERROR: ESC disarm failed\r\n");
-            events_post(EV_ERROR, EV_ESC_FAIL, 1, 0);
-        }
-    }
+    if (disarm_failed)
+        events_post(EV_ERROR, EV_ESC_FAIL, 1, 0);
+    console_print("[ORCH] state -> ");
+    console_print(orchestrator_state_name());
+    console_print("\r\n");
+    if (disarm_failed)
+        console_print("[ORCH] ERROR: ESC disarm failed\r\n");
 }
 
 static void arm_refused(ev_arm_reason_t reason, const char *why)
@@ -1105,14 +1117,14 @@ static bool baro_try_init(void)
 
 static void imu_lost(void)
 {
-    console_print("[ORCH] ERROR: IMU lost, entering failsafe\r\n");
     events_post(EV_CRITICAL, EV_IMU_FAILSAFE, 0, 0);
 
     g_orch.imu_ok = false;
     g_orch.imu_error_count = 0;
     g_orch.last_imu_retry_us = hal_time_us();
 
-    set_state(ORCH_STATE_FAILSAFE);
+    set_state(ORCH_STATE_FAILSAFE);         /* motors stop here, before any print */
+    console_print("[ORCH] ERROR: IMU lost, entering failsafe\r\n");
 }
 
 static void imu_service(uint32_t now, bool *new_sample)
@@ -1451,15 +1463,17 @@ static void rc_service(uint32_t now)
         if (g_orch.rc_losses < 0xFFFFU)
             g_orch.rc_losses++;
 
-        /* Link just dropped: cut throttle and disarm.  The state machine takes
-         * ARMED -> DISARMED on the next tick from the cleared arm request. */
-        console_print("[ORCH] RC link lost, disarming\r\n");
+        /* Link just dropped: cut throttle and disarm here and now; the print
+         * waits for the UART, so it comes after the motors have stopped. */
         events_post(g_orch.state == ORCH_STATE_ARMED ? EV_CRITICAL : EV_WARNING,
                     EV_RC_LOST, g_orch.state == ORCH_STATE_ARMED ? 1U : 0U,
                     rc_loss_value(now_ms));
         orchestrator_set_throttle(0);
         orchestrator_set_attitude_setpoint(0, 0, 0);
         orchestrator_request_arm(false);
+        if (g_orch.state == ORCH_STATE_ARMED)
+            set_state(ORCH_STATE_DISARMED);
+        console_print("[ORCH] RC link lost, disarming\r\n");
     }
 
     if (!link)

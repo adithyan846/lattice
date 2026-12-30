@@ -51,6 +51,9 @@ SRC_test_rc_loss     := $(ROOT)/app/src/orchestrator.c $(ROOT)/app/src/events.c 
                         $(ROOT)/control/gyro_cal.c $(ROOT)/control/mixer.c \
                         $(ROOT)/control/pid.c $(FAKE_HAL) $(CONTROL)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
+# motors against prints and a hung IMU; esc.c and pwm.c are included by the test
+SRC_test_motor_stop  := $(filter-out %/esc.c,$(SRC_test_rc_loss))
+DEF_test_motor_stop  := -iquote $(ROOT)/freertos-thejas32/Demo/RISCV_CDAC_THEJAS32/thejas32_hal/drivers/vega-sdk_freertos_thejas32/bsp/include
 # the same loop with the real compass and blocking I2C code (i2c.c: included by the test)
 SRC_test_flight_compass := $(SRC_test_rc_loss) $(ROOT)/app/src/gcs_link.c \
                         $(ROOT)/interfaces/compass/compass.c $(ROOT)/devices/ist8310/ist8310.c \
@@ -60,7 +63,7 @@ DEF_test_flight_compass := -I$(ROOT)/devices/ist8310 -I$(ROOT)/devices/qmc5883l 
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
          test_preflight_uart2 test_esp_link test_flight_i2c \
-         test_pid test_attitude test_ibus test_rc_loss test_esc test_flight_compass
+         test_pid test_attitude test_ibus test_rc_loss test_esc test_flight_compass test_motor_stop
 
 .PHONY: all run clean
 all: run

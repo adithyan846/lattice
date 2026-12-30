@@ -105,8 +105,13 @@ static int tx_put(hal_uart_t u, const uint8_t *d, uint32_t n)
     return (int)n;
 }
 
+static void (*g_on_write)(uint32_t len);
+void fake_uart_on_write(void (*fn)(uint32_t len)) { g_on_write = fn; }
+
 int hal_uart_write(hal_uart_t uart, const uint8_t *data, uint32_t len)
 {
+    if (g_on_write != NULL)
+        g_on_write(len);
     (void)tx_put(uart, data, len);
     return 0;                               /* as platform/thejas32/uart.c */
 }
