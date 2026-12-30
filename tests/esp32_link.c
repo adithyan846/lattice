@@ -1,9 +1,10 @@
 /***********************************************************************************
  * FILE ID         : esp32_link.c
  * PROJECT         : LATTICE - ARIES V3
- * DESCRIPTION     : ESP32 link test: UART2 at 250000 baud, frames both ways, CRC errors, gaps, throughput
+ * DESCRIPTION     : ESP32 link test on the port set in board/ports.h: frames both ways, CRC errors, gaps, throughput
  *
- * Tests the ARIES <-> ESP32 wire (UART2 TX2/RX2, 250000 8N1) with the normal
+ * Tests the ARIES <-> ESP32 wire (I2C1 unless ports.h says otherwise; the real
+ * app/src/esp_link.c moves the bytes) with the normal
  * ESP32 logger firmware (tools/tuner/lattice_esp32) on the other end, nothing
  * else running on the ARIES:
  *   ARIES -> ESP32: a protocol-3 heartbeat every 200 ms and a SAMPLE frame
@@ -20,9 +21,17 @@
  * open the ESP32 status page: "frames" rising, "bad" 0).  No motors.
  ***********************************************************************************/
 #include "test_console.h"
+#include "esp_link.h"
 
-#define ESP_UART        HAL_UART_2
-#define ESP_BAUD        250000U
+#if PORT_ESP_I2C != PORT_NONE
+#define WIRE            "I2C" PORT_TEXT(PORT_ESP_I2C)
+#define WIRING          "SDA -> ESP32 GPIO21, SCL -> GPIO22, pull-ups to 3.3 V, common GND; LINK_USE_I2C 1 in the sketch"
+#elif PORT_ESP_UART != PORT_NONE
+#define WIRE            "UART" PORT_TEXT(PORT_ESP_UART)
+#define WIRING          "ARIES TX -> ESP32 GPIO16, ARIES RX <- GPIO17, common GND; LINK_USE_I2C 0 in the sketch"
+#else
+#error "ports.h: no port for the ESP32, nothing to test"
+#endif
 #define VERDICT_S       60U
 #define STALL_MS        1500U
 
@@ -52,7 +61,7 @@ static void send_frame(uint8_t type, const uint8_t *p, uint8_t len)
         crc = crc_step(crc, g_tx[i]);
     g_tx[4 + len] = (uint8_t)crc;
     g_tx[5 + len] = (uint8_t)(crc >> 8);
-    (void)hal_uart_write(ESP_UART, g_tx, 6U + len);
+    (void)esp_link_write(g_tx, 6U + len);
 }
 
 static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
@@ -126,11 +135,10 @@ int main(void)
 {
     tc_init();
     hal_timer_delay_ms(300);
-    tc_print("\r\n==== Lattice hardware test: ESP32 link (UART2, 250000 baud) ====\r\n");
-    tc_print("  Needs the ESP32 logger firmware running and wired to TX2/RX2 + GND.\r\n");
+    tc_print("\r\n==== Lattice hardware test: ESP32 link (" WIRE ") ====\r\n");
+    tc_print("  Needs the ESP32 logger firmware running.  Wiring:\r\n  " WIRING "\r\n");
 
-    hal_uart_config_t cfg = { .baud_rate = ESP_BAUD, .data_bits = 8, .stop_bits = 1, .parity = false };
-    tc_result(hal_uart_init(ESP_UART, &cfg) == 0, "UART2 opened at 250000 baud", "UART HAL error");
+    esp_link_init();
 
     uint32_t t_start = (uint32_t)hal_time_ms();
     uint32_t last_hb = t_start, last_sample = t_start, last_report = t_start;
@@ -141,7 +149,8 @@ int main(void)
     {
         uint32_t now = (uint32_t)hal_time_ms();
         uint8_t buf[32];
-        int n = hal_uart_read(ESP_UART, buf, sizeof(buf), 0);
+        (void)esp_link_service(now);
+        int n = esp_link_read(buf, sizeof(buf));
         for (int i = 0; i < n; i++)
             rx_byte(buf[i], now);
 
@@ -179,7 +188,7 @@ int main(void)
             verdict_done = true;
             tc_print("\r\n  --- after 60 s ---\r\n");
             tc_result(g_frames > 0, "frames received from the ESP32",
-                      "nothing: ESP32 powered? TX2/RX2 crossed (ARIES TX2 -> ESP RX16, ARIES RX2 <- ESP TX17)? common GND?");
+                      "nothing: ESP32 powered?  Wiring: " WIRING);
             tc_result(g_pings >= VERDICT_S - 5U, "ESP32 pings arrive once a second (>= 55)",
                       "pings missing: ESP32 stalls or the line drops bytes");
             tc_result(g_bad == 0, "no CRC errors from the ESP32", "noise/baud mismatch: check wiring length and GND");
@@ -201,7 +210,13 @@ int main(void)
             tc_print(" longest gap "); tc_u32(g_longest_gap_ms);
             tc_print(" ms stalls "); tc_u32(g_stalls);
             tc_print(" | to ESP32: samples "); tc_u32(samples_sent);
-            tc_print(" stream "); tc_u32(g_stream_hz); tc_print(" Hz\r\n");
+            tc_print(" stream "); tc_u32(g_stream_hz); tc_print(" Hz");
+            if (PORT_ESP_I2C != PORT_NONE)
+            {
+                tc_print(" | I2C rounds ok "); tc_u32(esp_link_rounds_ok());
+                tc_print(" repeated "); tc_u32(esp_link_rounds_bad());
+            }
+            tc_print("\r\n");
         }
     }
     return 0;

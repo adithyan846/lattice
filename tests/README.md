@@ -17,7 +17,7 @@ Results print as `[PASS]` / `[FAIL] ... -> what to check`, then a summary.
 | Test | Part | Notes |
 |---|---|---|
 | `flash_params` | boot flash (AT25SF161) on SPI3 | chip ID, write window, erase/program/verify in the last 8 KB; the saved parameters are backed up and written back |
-| `esp32_link` | UART2 to the ESP32 (250000 baud) | frames both ways, CRC errors, ESP32 silences > 1.5 s; needs the ESP32 logger running |
+| `esp32_link` | the ESP32 on the port set in `board/ports.h` (I2C1) | frames both ways, CRC errors, ESP32 silences > 1.5 s; needs the ESP32 logger running |
 | `esc_hang_guard` | 4 ESC outputs | **props off**: 250 Hz writes, each motor alone (corner + direction), hang guard stops the motors; type `y` to start |
 | `ibus_rc` | FlySky receiver on UART1 | guided: live link, transmitter off -> failsafe detected, back on |
 | `baro`, `baro_imu`, `imu_gyro_diag`, `mpu6050*`, `motors_*`, `rc_*_diag` | earlier bring-up tests | |
@@ -29,7 +29,8 @@ Results print as `[PASS]` / `[FAIL] ... -> what to check`, then a summary.
 The new firmware modules compiled for the laptop against fake hardware
 (`tests/host/fakes`), with the address/undefined-behaviour sanitizers on:
 events, params, param_store (power cuts, corruption, write window),
-tune_link (protocol 3, start-up text, refusal codes, USB port), PID, iBUS
+tune_link (protocol 3, start-up text, refusal codes, USB port), the I2C link to
+the ESP32 (both halves, with lost and damaged packets), PID, iBUS
 parser (failsafe frames), ESC driver.
 
 ```sh
