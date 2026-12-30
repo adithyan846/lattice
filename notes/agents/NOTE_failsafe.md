@@ -1,6 +1,6 @@
 # Note: controlled descent when the radio link is lost
 
-**Branch / last code commit:** `agent/rc-failsafe`, `c55420b`
+**Branch / last code commit:** `agent/rc-failsafe`, `9614750`
 **Status:** partly tested on the bench (6h): start-up, arming, altitude hold switching on. The
 link-loss steps are still open. Never flown. Do not merge yet.
 **Blind descent no longer climbs (6e), but lands harder: 6 m/s from 5 m.** The drone now
@@ -304,7 +304,7 @@ scenarios pass, 1 unit test fails** (point 2).
 the link lost and had it back 10 ms later. The descent started and gave the throttle back
 at once; altitude hold stayed off, as designed. The loop did not stall. `flight/hover-1` stops
 the motors in the same case. `c55420b` makes the next one explain itself: event 5 value
-+500 = silence, negative = the receiver sent a "no signal" frame. One such frame is enough.
++500 = silence, negative = the receiver sent a "no signal" frame. One such frame was enough then; see 6i.
 Not seen again in the next 289 s armed.
 
 **Altitude hold reacts correctly** (third test, firmware `c55420b`, 70% throttle, first 50 s
@@ -325,6 +325,22 @@ itself and the roll/pitch I-terms grow. The two earlier tests could not show thi
 channel 6 was changed by the user: now 1120 / 2000.
 
 `c55420b` itself: host tests and 16 of 16 scenarios pass, RAM 160,032 bytes. It runs on the board; no armed dropout seen with it yet.
+
+## 6i. One "no signal" message no longer counts as a lost link
+- "No signal" messages must keep coming for **100 ms** (`IBUS_NO_SIGNAL_MS`). Until then the
+  last good stick values are held. Real silence keeps its 500 ms, counted from the last good
+  frame, also if one bad message came in between.
+- **Arm switch:** an OFF in a good frame stops the motors at once, also in the middle of bad
+  ones. An OFF inside a "no signal" message is ignored: the receiver writes its own preset
+  there (1000 = OFF on ours), so obeying it would stop the motors on one bad message again.
+- **Events:** 5 (lost) and 6 (back) carry the time since the last good frame, + for silence,
+  - for "no signal". Event 6 `aux` is now the number of losses since power-up; in `c55420b`
+  it was the number of "no signal" messages. Bursts under 100 ms make no event.
+- Same change on `flight/hover-1`, where a loss still stops the motors.
+- **Tested on the laptop only:** one bad message, 50 ms, 200 ms, silence, and the switch, in
+  `test_ibus.c` and `test_rc_loss.c` (real flight loop). They fail with the old rule.
+  16 of 16 scenarios pass. RAM 160,288 bytes (+256). NOT tested on the board.
+- This does not prove that the bench dropout was one bad message: its cause is still unknown.
 
 ## 7. NOT tested, or uncertain
 **Only what 6h lists was tested on the board.** The simulator has no vibration, prop
