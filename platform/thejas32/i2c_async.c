@@ -17,7 +17,6 @@
 
 #include <stddef.h>
 
-#define REG(bus, off)   (*(volatile uint8_t *)(0x10000800UL + 0x100UL * (bus) + (off)))
 #define REG_CR          0x00
 #define REG_SR0         0x01
 #define REG_SR1         0x02
@@ -70,18 +69,24 @@ static struct
     int            result;
 } x;
 
-static uint32_t cycles(void)
-{
-    uint32_t c;
-    __asm__ __volatile__ ("csrr %0, mcycle" : "=r" (c));
-    return c;
-}
+#ifndef I2C_ASYNC_FAKE_REGS         /* tests/host/test_i2c_async.c brings its own */
+#define REG(bus, off)   (*(volatile uint8_t *)(0x10000800UL + 0x100UL * (bus) + (off)))
+
+static uint8_t rd(uint32_t off) { return REG(x.bus, off); }
 
 static void wr(uint32_t off, uint8_t v)
 {
     REG(x.bus, off) = v;
     __asm__ __volatile__ ("fence");
 }
+
+static uint32_t cycles(void)
+{
+    uint32_t c;
+    __asm__ __volatile__ ("csrr %0, mcycle" : "=r" (c));
+    return c;
+}
+#endif
 
 static void go(xstate_t s)
 {
@@ -113,7 +118,7 @@ static void send_next(void)
 /* One look at the hardware.  true = moved on to the next state. */
 static bool step(void)
 {
-    uint8_t sr0 = REG(x.bus, REG_SR0);
+    uint8_t sr0 = rd(REG_SR0);
 
     switch (x.state)
     {
@@ -146,7 +151,7 @@ static bool step(void)
     case X_ADDR_ACK:
         if ((uint32_t)(cycles() - x.since) < ACK_DELAY)
             return false;
-        if ((REG(x.bus, REG_SR1) & SR1_NACK) != 0U)
+        if ((rd(REG_SR1) & SR1_NACK) != 0U)
         {
             finish(-ENXIO);             /* nobody there; the hardware sends STOP */
             return true;
@@ -160,7 +165,7 @@ static bool step(void)
     case X_BYTE_SENT:
         if ((sr0 & SR0_TXC) == 0U)
             break;
-        if ((REG(x.bus, REG_SR1) & SR1_NACK) != 0U)
+        if ((rd(REG_SR1) & SR1_NACK) != 0U)
         {
             finish(-EIO);
             return true;
@@ -171,8 +176,8 @@ static bool step(void)
     case X_RX_DONE:
         if ((sr0 & SR0_RXC) == 0U)
             break;
-        while (x.pos < x.len && (REG(x.bus, REG_SR0) & SR0_RXFFE) == 0U)
-            x.rx[x.pos++] = REG(x.bus, REG_RXFF);
+        while (x.pos < x.len && (rd(REG_SR0) & SR0_RXFFE) == 0U)
+            x.rx[x.pos++] = rd(REG_RXFF);
         if (x.pos < x.len)
             break;
         go(X_RX_STOP);
@@ -231,8 +236,8 @@ int hal_i2c_xfer_start(hal_i2c_bus_t bus, uint8_t addr_7bit,
 
     if (rx != NULL)
     {
-        for (int i = 0; i < 32 && (REG(bus, REG_SR0) & SR0_RXFFE) == 0U; i++)
-            (void)REG(bus, REG_RXFF);           /* stale bytes */
+        for (int i = 0; i < 32 && (rd(REG_SR0) & SR0_RXFFE) == 0U; i++)
+            (void)rd(REG_RXFF);           /* stale bytes */
         wr(REG_CR, (uint8_t)((len << 2) | CR_START));
         go(X_ADDR);
     }

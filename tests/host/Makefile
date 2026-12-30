@@ -40,6 +40,8 @@ SRC_test_preflight_uart2 := $(filter-out $(FAKE_ORCH),$(SRC_test_preflight_uart2
                         $(ROOT)/app/src/orchestrator.c $(ROOT)/control/angle.c \
                         $(ROOT)/control/attitude.c $(ROOT)/control/gyro_cal.c \
                         $(ROOT)/control/mixer.c $(ROOT)/control/pid.c
+# armed flight loop with the real I2C register code (included by the test)
+SRC_test_flight_i2c  := $(SRC_test_preflight_uart2)
 SRC_test_attitude    := $(ROOT)/control/attitude.c $(CONTROL)
 SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
 # runs the real flight loop with a fake receiver
@@ -51,7 +53,7 @@ SRC_test_rc_loss     := $(ROOT)/app/src/orchestrator.c $(ROOT)/app/src/events.c 
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
-         test_preflight_uart2 test_esp_link \
+         test_preflight_uart2 test_esp_link test_flight_i2c \
          test_pid test_attitude test_ibus test_rc_loss test_esc
 
 .PHONY: all run clean
@@ -68,7 +70,7 @@ $(OUT)/%: %.c Makefile
 -include $(addprefix $(OUT)/,$(addsuffix .d,$(TESTS)))
 
 run: $(addprefix $(OUT)/,$(TESTS))
-	@fail=0; for t in $(TESTS); do echo "== $$t"; $(OUT)/$$t || fail=1; done; \
+	@fail=0; sh check_ports.sh || fail=1; for t in $(TESTS); do echo "== $$t"; $(OUT)/$$t || fail=1; done; \
 	if [ $$fail = 0 ]; then echo "ALL HOST TESTS PASSED"; else echo "HOST TESTS FAILED"; exit 1; fi
 
 clean:
