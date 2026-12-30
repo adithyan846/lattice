@@ -2,7 +2,7 @@
 //  Lattice ESP32 - Wi-Fi bridge + flight logger for the ARIES v3 flight controller
 // =============================================================================
 //
-//  ARIES UART2 --250000 8N1--> ESP32 Serial2 (GPIO16 RX2 / GPIO17 TX2)
+//  ARIES I2C1 (or UART2) <--> ESP32, chosen by LINK_USE_I2C below
 //
 //  * Wi-Fi: at power-on it joins YOUR network (the laptop's Wi-Fi / phone
 //    hotspot) named in wifi_secrets.h, and is found as lattice-drone.local.
@@ -31,9 +31,10 @@
 //    Only built-in libraries are used: WiFi, WiFiUdp, WebServer, LittleFS, ESPmDNS.
 //
 //  WIRING (3.3 V logic, common GND)
-//    ESP32 GPIO16 (RX2) <- ARIES UART2 TX
-//    ESP32 GPIO17 (TX2) -> ARIES UART2 RX
-//    GND               <-> GND
+//    LINK_USE_I2C 1:  GPIO21 <-> ARIES SDA1,  GPIO22 <-> ARIES SCL1, each with
+//                     a pull-up of 2.2k to 4.7k to 3.3 V (one per line)
+//    LINK_USE_I2C 0:  GPIO16 <- ARIES UART TX,  GPIO17 -> ARIES UART RX
+//    GND             <-> GND
 //    Power: 5 V into the ESP32's VIN/5V pin from the drone's BEC.
 //
 //  LED (GPIO2): slow blink = no ARIES data   solid = ARIES connected
@@ -45,6 +46,8 @@
 #include <WebServer.h>
 #include <LittleFS.h>
 #include <ESPmDNS.h>
+#include <Wire.h>
+#include "i2c_link_slave.h"
 
 #if __has_include("wifi_secrets.h")
 #include "wifi_secrets.h"                  // WIFI_SSID / WIFI_PASSWORD (not committed)
@@ -58,13 +61,24 @@
 static const char    *AP_SSID        = "Lattice-Drone";
 static const char    *AP_PASSWORD    = "lattice123";     // at least 8 characters
 static const int      AP_CHANNEL     = 6;
-static const char    *ESP_VERSION    = "1.2";
+static const char    *ESP_VERSION    = "1.3";
 static const char    *MDNS_NAME      = "lattice-drone";  // -> lattice-drone.local
 static const uint32_t STA_WAIT_MS    = 15000;            // try the user's Wi-Fi this long at power-on
 
-static const uint32_t LINK_BAUD      = 250000;           // = TL_BAUD in tune_link.c
-static const int      RX2_PIN        = 16;
-static const int      TX2_PIN        = 17;
+// The wire to the ARIES: 1 = I2C, 0 = UART.  Must match PORT_ESP_I2C /
+// PORT_ESP_UART in the ARIES firmware (platform/thejas32/board/ports.h).
+#ifndef LINK_USE_I2C
+#define LINK_USE_I2C 1
+#endif
+static const int      LINK_SDA_PIN   = 21;               // I2C: ARIES SDA1
+static const int      LINK_SCL_PIN   = 22;               //      ARIES SCL1
+static const uint8_t  LINK_I2C_ADDR  = 0x2A;             // = PORT_ESP_I2C_ADDR
+static const uint32_t LINK_I2C_HZ    = 400000;           // = PORT_ESP_I2C_HZ
+static const int      RX2_PIN        = 16;               // UART: from ARIES TX
+static const int      TX2_PIN        = 17;               //       to ARIES RX
+static const uint32_t LINK_BAUD      = 250000;           // = esp_link.c
+static const size_t   LINK_RX_SIZE   = 16384;            // ~2 s of ARIES data while Wi-Fi is busy (power of two)
+static const uint32_t LINK_QUIET_MS  = 3000;             // I2C: nothing for this long -> restart the port
 static const int      LED_PIN        = 2;
 
 static const uint16_t UDP_PORT       = 14561;            // the app sends here
@@ -201,10 +215,95 @@ static void put_u32(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v 
 static uint32_t get_u32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 static uint16_t get_u16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
+// ------------------------------- wire to the ARIES ---------------------------
+#if LINK_USE_I2C
+// The ARIES is the I2C master.  Its packets arrive in the Wire library's own
+// task (link_on_receive); loop() only touches the two byte queues.
+static i2c_link_slave_t link_s;
+static portMUX_TYPE     link_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t         link_try_ms = 0;
+static uint32_t         link_seen_packets = 0;
+static bool             link_open = false;
+
+// The ESP32 cannot hold the clock while it thinks, so the next reply must lie
+// ready in the transmit FIFO before the ARIES reads.
+static void link_load_reply() {
+  uint8_t out[ILS_REPLY_LEN];
+  portENTER_CRITICAL(&link_mux);
+  ils_reply(&link_s, out);
+  portEXIT_CRITICAL(&link_mux);
+  Wire.slaveWrite(out, sizeof(out));
+}
+
+static void link_on_receive(int n) {
+  uint8_t buf[128];
+  size_t len = 0;
+  while (n-- > 0 && Wire.available()) {
+    int b = Wire.read();
+    if (len < sizeof(buf)) buf[len++] = (uint8_t)b;
+  }
+  portENTER_CRITICAL(&link_mux);
+  ils_on_packet(&link_s, buf, len);
+  portEXIT_CRITICAL(&link_mux);
+  link_load_reply();
+}
+
+static void link_start() {
+  link_try_ms = millis();
+  Wire.onReceive(link_on_receive);
+  link_open = Wire.begin(LINK_I2C_ADDR, LINK_SDA_PIN, LINK_SCL_PIN, LINK_I2C_HZ);
+  if (link_open) link_load_reply();
+}
+
+static void link_begin() {
+  link_s.rx = (uint8_t *)malloc(LINK_RX_SIZE);
+  link_s.rx_size = link_s.rx ? LINK_RX_SIZE : 0;
+  if (!link_s.rx) { Serial.println("[link] out of memory!"); return; }
+  link_start();
+}
+
+// The port does not open while a line is held low (ARIES off, no pull-ups), and
+// an ARIES reset in the middle of a byte can leave us holding SDA.  Both are
+// cured by starting the port again.
+static void link_check() {
+  if (!link_s.rx) return;
+  uint32_t now = millis();
+  if (link_s.packets != link_seen_packets) { link_seen_packets = link_s.packets; link_try_ms = now; }
+  if (now - link_try_ms < LINK_QUIET_MS) return;
+  if (link_open) Wire.end();
+  link_start();
+}
+
+static void link_write(const uint8_t *f, size_t n) {
+  portENTER_CRITICAL(&link_mux);
+  ils_write(&link_s, f, n);                  // full (ARIES gone): dropped
+  portEXIT_CRITICAL(&link_mux);
+}
+
+static size_t link_read(uint8_t *buf, size_t max) {
+  portENTER_CRITICAL(&link_mux);
+  size_t n = ils_read(&link_s, buf, max);
+  portEXIT_CRITICAL(&link_mux);
+  return n;
+}
+#else
+static void link_begin() {
+  Serial2.setRxBufferSize(LINK_RX_SIZE);
+  Serial2.begin(LINK_BAUD, SERIAL_8N1, RX2_PIN, TX2_PIN);
+}
+static void link_check() {}
+static void link_write(const uint8_t *f, size_t n) { Serial2.write(f, n); }
+static size_t link_read(uint8_t *buf, size_t max) {
+  int avail = Serial2.available();
+  if (avail <= 0) return 0;
+  return Serial2.read(buf, (size_t)avail < max ? (size_t)avail : max);
+}
+#endif
+
 static void send_to_board(uint8_t type, const uint8_t *payload, uint8_t len) {
   uint8_t f[MAX_FRAME];
   size_t n = make_frame(f, type, payload, len);
-  Serial2.write(f, n);
+  link_write(f, n);
 }
 
 // ------------------------------- app link ------------------------------------
@@ -464,6 +563,16 @@ static void parse_board_byte(uint8_t b) {
   }
 }
 
+// Everything that has arrived, at most one queue full.
+static void poll_board() {
+  uint8_t buf[256];
+  size_t n, total = 0;
+  while (total < LINK_RX_SIZE && (n = link_read(buf, sizeof(buf))) > 0) {
+    for (size_t i = 0; i < n; i++) parse_board_byte(buf[i]);
+    total += n;
+  }
+}
+
 // ------------------------------- frames from the app -------------------------
 static void on_app_frame(const uint8_t *f, size_t n) {
   if (f[2] == T_STREAM) {                      // the logger owns this port's rate
@@ -472,7 +581,7 @@ static void on_app_frame(const uint8_t *f, size_t n) {
     app_forward(out, m);
     return;
   }
-  Serial2.write(f, n);
+  link_write(f, n);
 }
 
 static void poll_app() {
@@ -606,7 +715,7 @@ static void h_log_get() {
     if (n == 0) break;
     c.write(buf, n);
     left -= n;
-    while (Serial2.available()) parse_board_byte(Serial2.read());   // keep logging
+    poll_board();                              // keep logging
   }
   f.close();
 }
@@ -658,8 +767,7 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
   Serial.printf("\n[lattice-esp32 %s]\n", ESP_VERSION);
 
-  Serial2.setRxBufferSize(16384);              // ~2 s of ARIES data while Wi-Fi is busy
-  Serial2.begin(LINK_BAUD, SERIAL_8N1, RX2_PIN, TX2_PIN);
+  link_begin();
 
   lg.wbuf = (uint8_t *)malloc(WBUF_SIZE);
   lg.ring = (uint8_t *)malloc(PREARM_FRAMES * MAX_FRAME);
@@ -695,8 +803,8 @@ void setup() {
     Serial.printf("[wifi] joining \"%s\" ...\n", WIFI_SSID);
     uint32_t t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < STA_WAIT_MS) {
-      int avail = Serial2.available();          // don't let the ARIES data overflow meanwhile
-      while (avail-- > 0) Serial2.read();
+      uint8_t skip[256];                        // don't let the ARIES data overflow meanwhile
+      while (link_read(skip, sizeof(skip)) > 0) {}
       digitalWrite(LED_PIN, (millis() / 100) % 2);
       delay(20);
     }
@@ -733,8 +841,8 @@ void loop() {
   uint32_t now = millis();
 
   // 1. ARIES -> parse, log, forward
-  int avail = Serial2.available();
-  while (avail-- > 0) parse_board_byte((uint8_t)Serial2.read());
+  poll_board();
+  link_check();
 
   // 2. keep the ARIES streaming to us (it stops after 3 s without a frame)
   static uint32_t last_ping = 0, last_stream_req = 0;

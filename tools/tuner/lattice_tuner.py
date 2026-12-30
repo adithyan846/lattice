@@ -762,7 +762,7 @@ class MainWindow(QtWidgets.QMainWindow):
             elif now - self.connect_time > 4.0:
                 self.lbl_link.setText(
                     "No answer yet. The ESP32 answers but the flight controller does not: "
-                    "check the ARIES is powered and the UART2 wires to the ESP32."
+                    "check the ARIES is powered and its wires to the ESP32."
                     if self.target == "esp" else
                     "No answer yet — is the board powered and running the latest firmware?")
 
