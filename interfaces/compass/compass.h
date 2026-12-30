@@ -7,7 +7,7 @@
 /*
  * COMPASS / MAGNETOMETER INTERFACE
  *
- * Device: magnetometer on the GPS module, wired to I2C0
+ * Device: magnetometer on the GPS module, on the bus set in board/ports.h
  * (BOARD_I2C_COMPASS_BUS, shared with the MPU6050 if one is fitted).
  * Auto-detects IST8310 (0x0C/0x0E), QMC5883L (0x0D), HMC5883L (0x1E) and
  * LIS3MDL (0x1C/0x1E).
@@ -45,7 +45,7 @@ typedef struct
     bool     valid;
 } compass_data_t;
 
-/* Probe I2C0 for a magnetometer and configure it.  0 = ready. */
+/* Probe the bus for a magnetometer and configure it.  0 = ready. */
 int compass_init(void);
 
 /* Read one sample.  0 = new sample published, 1 = no new data yet (QMC),

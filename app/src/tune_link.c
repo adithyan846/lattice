@@ -8,7 +8,8 @@
  * here waits for the UART, so the control loop timing is unaffected.
  *
  * TWO PORTS, BOTH AT ONCE
- *   ESP  = UART2, 250000 baud: the ESP32 Wi-Fi bridge and flight logger.
+ *   ESP  = the ESP32 Wi-Fi bridge and flight logger, on I2C or a UART
+ *          (board/ports.h; esp_link.h moves the bytes).
  *          Heartbeats and events always go here (the logger must see the
  *          whole timeline); samples while it is alive (pinged in the last 3 s).
  *   USB  = UART0, 115200: the ARIES's own USB port, shared with the console
@@ -22,6 +23,7 @@
  ***********************************************************************************/
 
 #include "tune_link.h"
+#include "esp_link.h"
 #include "params.h"
 #include "param_store.h"
 #include "events.h"
@@ -36,10 +38,7 @@
 #include <stdbool.h>
 #include <string.h>
 
-#define TL_UART_ESP             HAL_UART_2
 #define TL_UART_USB             HAL_UART_0
-#define TL_ESP_ENABLED          (!GPS_ON_UART2) /* board.h: UART2 is the GPS's */
-#define TL_BAUD                 250000U     /* UART2; UART0 stays at 115200 */
 #define TL_PROTO_VERSION        3U          /* 2: events, two ports; 3: link from power-on, TEXT */
 
 #define TL_SYNC1                0xA5U
@@ -49,7 +48,7 @@
 #define TL_HB_PERIOD_MS         200U
 #define TL_PC_TIMEOUT_MS        3000U
 #define TL_LOOP_HZ              500U
-#define TL_MAX_STREAM_HZ        250U
+#define TL_MAX_STREAM_HZ        ESP_LINK_MAX_STREAM_HZ
 #define TL_USB_MAX_STREAM_HZ    100U
 #define TL_EVENTS_PER_PASS      2U
 #define TL_DROP_EVENT_MS        5000U
@@ -126,8 +125,6 @@ typedef struct
     uint16_t stream_hz;             /* this port's sample rate, 0 = off */
     uint32_t stream_div;            /* control ticks per sample          */
 } port_t;
-
-static const hal_uart_t g_uart[P_COUNT] = { TL_UART_ESP, TL_UART_USB };
 
 static struct
 {
@@ -213,12 +210,14 @@ static void tx_finish(void)
  * of the UART0 queue than telemetry. */
 static bool tx_write(uint8_t p, bool reply)
 {
-    if (p == P_ESP && !TL_ESP_ENABLED)
+    if (p == P_ESP && !ESP_LINK_FITTED)
         return true;                        /* no such port: nothing to retry */
     if (p == P_USB &&
         hal_uart_tx_pending(TL_UART_USB) > (reply ? TL_USB_QUEUE_REPLY : TL_USB_QUEUE_STREAM))
         return false;
-    return hal_uart_write_nb(g_uart[p], g.tx, (uint32_t)g.tx_len + 2U) > 0;
+    uint32_t n = (uint32_t)g.tx_len + 2U;
+    return (p == P_ESP ? esp_link_write_nb(g.tx, n)
+                       : hal_uart_write_nb(TL_UART_USB, g.tx, n)) > 0;
 }
 
 /* Reply to the port that sent the request being handled. */
@@ -249,7 +248,7 @@ static uint16_t q16_u16(fix16_t v, int32_t scale)
  * there. */
 static bool port_listening(uint8_t p)
 {
-    return (p == P_ESP && TL_ESP_ENABLED) || g.port[p].alive;
+    return (p == P_ESP && ESP_LINK_FITTED) || g.port[p].alive;
 }
 
 /* ============================================================================
@@ -720,7 +719,7 @@ static void level_service(void)
                          (r == ORCH_LEVEL_MOVED)  ? TL_LEVEL_MOVED :
                          (r == ORCH_LEVEL_TILTED) ? TL_LEVEL_TILTED : TL_LEVEL_ABORTED;
         if (g.level_port != P_USB && g.level_port != P_ESP)
-            g.level_port = g.port[P_USB].alive ? P_USB : P_ESP;
+            g.level_port = (g.port[P_USB].alive || !ESP_LINK_FITTED) ? P_USB : P_ESP;
         events_post(g.level_status == 0U ? EV_NOTICE : EV_WARNING, EV_LEVEL_CAL, g.level_status, 0);
     }
 
@@ -757,15 +756,7 @@ void tune_link_init(void)
     }
     g.level_port = 0xFFU;
 
-    hal_uart_config_t cfg =
-    {
-        .baud_rate = TL_BAUD,
-        .data_bits = 8,
-        .stop_bits = 1,
-        .parity = false,
-    };
-    if (TL_ESP_ENABLED)
-        (void)hal_uart_init(TL_UART_ESP, &cfg);
+    esp_link_init();
 
     g.last_hb_ms = (uint32_t)hal_time_ms();
     (void)orchestrator_level_cal_result(&g.level_seq);
@@ -837,8 +828,14 @@ static void text_flush(uint8_t flags)
     /* Blocking write: text comes only from the self-test / fault summary
      * (no control loop running), and a dropped part would break the line. */
     for (uint8_t p = 0; p < P_COUNT; p++)
-        if (port_listening(p))
-            (void)hal_uart_write(g_uart[p], g.tx, (uint32_t)g.tx_len + 2U);
+    {
+        if (!port_listening(p))
+            continue;
+        if (p == P_ESP)
+            (void)esp_link_write(g.tx, (uint32_t)g.tx_len + 2U);
+        else
+            (void)hal_uart_write(TL_UART_USB, g.tx, (uint32_t)g.tx_len + 2U);
+    }
     g.text_len = 0;
     g.text_open = (flags & 2U) != 0U;
 }
@@ -890,9 +887,17 @@ void tune_link_service(void)
 {
     uint32_t now_ms = (uint32_t)hal_time_ms();
 
+    /* The ESP32 opens its log on the first heartbeat: that goes out before
+     * anything else when it appears (or restarts). */
+    if (esp_link_service(now_ms))
+    {
+        g.last_hb_ms = now_ms;
+        send_heartbeat(now_ms);
+    }
+
     /* Commands first, so replies go out before this pass's sample. */
     uint8_t buf[32];
-    int n = TL_ESP_ENABLED ? hal_uart_read(TL_UART_ESP, buf, sizeof(buf), 0) : 0;
+    int n = esp_link_read(buf, sizeof(buf));
     for (int i = 0; i < n; i++)
         rx_byte(P_ESP, buf[i], now_ms);
     /* UART0 bytes arrive through tune_link_feed_usb() from gcs_link. */

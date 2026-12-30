@@ -91,14 +91,6 @@ ifneq ($(TEST),)
 else
     APP_MAIN  := app/src/main.c
 endif
-
-# UART2 is shared by wiring: the ESP32 link (default) or the GPS, never both.
-# `make GPS_ON_UART2=1` gives it to the GPS and turns the ESP32 link off; it
-# has its own build folder so objects of the two kinds never mix.
-GPS_ON_UART2 ?= 0
-ifeq ($(GPS_ON_UART2),1)
-    BUILD_DIR ?= $(ROOT)/build/gps-uart2
-endif
 BUILD_DIR   ?= $(ROOT)/build
 TARGET_NAME ?= firmware
 
@@ -120,6 +112,7 @@ LATTICE_SRCS := \
 	app/src/param_store.c \
 	app/src/events.c \
 	app/src/tune_link.c \
+	app/src/esp_link.c \
 	$(wildcard core/*.c) \
 	$(wildcard devices/*.c) \
 	$(wildcard interfaces/*.c) \
@@ -130,6 +123,7 @@ LATTICE_SRCS := \
 	platform/thejas32/gpio.c \
 	platform/thejas32/timer.c \
 	platform/thejas32/uart.c \
+	platform/thejas32/i2c_async.c \
 	platform/thejas32/flash.c \
 	platform/thejas32/pwm.c \
 	platform/thejas32/div64.c
@@ -261,7 +255,7 @@ INCLUDES := \
 
 # NOT_MSCC_STDIO_THRU_CORE_UART_APB keeps hw_platform.h from demanding a
 # CoreUART-apb STDIO mapping that this board does not have.
-DEFINES := -DNOT_MSCC_STDIO_THRU_CORE_UART_APB -DGPS_ON_UART2=$(GPS_ON_UART2)
+DEFINES := -DNOT_MSCC_STDIO_THRU_CORE_UART_APB
 
 # -fno-builtin-* stops gcc from turning the BSP's own memset/memcpy/printf
 # into self-referential calls.
@@ -553,7 +547,6 @@ help:
 	@echo "make info       show resolved configuration"
 	@echo "make check-serial  verify the serial port is present and accessible"
 	@echo "make test-host  host unit tests + Python tests (no board needed)"
-	@echo "make GPS_ON_UART2=1  UART2 for the GPS instead of the ESP32 link"
 	@echo "make list-tests list the hardware test programs in tests/"
 	@echo "make esp32-build  compile check of the ESP32 logger firmware (arduino-cli)"
 	@echo "make flash TEST=<name>  build + flash tests/<name>.c instead of the firmware"

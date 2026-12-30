@@ -1,16 +1,15 @@
 /***********************************************************************************
  * FILE ID         : tune_link.h
  * PROJECT         : LATTICE - ARIES V3
- * DESCRIPTION     : PID tuner link: binary telemetry + parameters (UART0 USB or UART2 ESP32)
+ * DESCRIPTION     : PID tuner link: binary telemetry + parameters (UART0 USB or the ESP32)
  *
  * Two ways in (the same protocol on both):
  *   - ARIES USB (UART0, 115200, max 100 Hz): no extra hardware.  Shared with
  *     the console and the text GCS link; the board stays silent there until
  *     the app sends a frame, then the GCS text telemetry pauses.
- *   - ESP32 bridge on UART2 (GPIO16 RX2 / GPIO17 TX2), 250000 8N1, max 250 Hz.
- *     The ESP32 forwards the bytes unchanged to/from UDP on the laptop.
- *     250000 is exact on both sides: 100 MHz / (16 * 250000) = 25, and
- *     80 MHz / 250000 = 320 on the ESP32.
+ *   - ESP32 bridge on the port chosen in board/ports.h: I2C (max 125 Hz) or a
+ *     UART at 250000 8N1 (max 250 Hz), see esp_link.h.  The ESP32 forwards the
+ *     bytes unchanged to/from UDP on the laptop.
  *
  * This link only shows data and changes tuning parameters.  It can never arm,
  * spin a motor or give a stick input, and losing it changes nothing in flight.
@@ -62,7 +61,8 @@
  *   0x83 PARAM_GET  u16 id          -> PARAM, or ACK status 1
  *   0x84 PARAM_SET  u16 id, i32 val -> ACK (status) then PARAM (value in use)
  *   0x85 STREAM     u16 hz          -> ACK; hz = 0 or a divisor of 500,
- *                                      <= 250 (UART2) / 100 (UART0)
+ *                                      <= 125 (ESP32 on I2C), 250 (ESP32
+ *                                      on a UART), 100 (UART0)
  *   0x86 PARAM_RESET                -> ACK (status 2 while armed)
  *   0x88 PARAM_SAVE                 -> ACK (0 ok, 2 armed, 10 flash error)
  *                                      then STORE_STATUS.  Current values ->
@@ -87,7 +87,7 @@
  *                                      calibration.
  *
  * The app sends PING at least once a second.  After 3 s without a valid frame
- * the board stops the SAMPLE stream (heartbeats continue on UART2 only).
+ * the board stops the SAMPLE stream (heartbeats continue to the ESP32 only).
  ***********************************************************************************/
 #ifndef LATTICE_TUNE_LINK_H
 #define LATTICE_TUNE_LINK_H
@@ -95,7 +95,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Brings up UART2.  Safe to call more than once (later calls do nothing). */
+/* Opens the ESP32 port.  Safe to call more than once (later calls do nothing). */
 void tune_link_init(void);
 
 /* Power-on, right after the console UART: the link runs from here on, in the

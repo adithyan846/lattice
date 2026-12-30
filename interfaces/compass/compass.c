@@ -11,7 +11,7 @@
 /*
  * COMPASS INTERFACE
  *
- * Magnetometer on the GPS module, wired to BOARD_I2C_COMPASS_BUS (I2C0).
+ * Magnetometer on the GPS module, wired to BOARD_I2C_COMPASS_BUS (board/ports.h).
  * Auto-detects in this order:
  *     IST8310   0x0C / 0x0E  (this GPS module answers at 0x0C)
  *     QMC5883L  0x0D  (common on M10Q GPS + compass boards)

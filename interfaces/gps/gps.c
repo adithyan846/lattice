@@ -21,14 +21,14 @@ static bool data_available = false;
 
 bool gps_enabled(void)
 {
-    return GPS_ON_UART2 != 0;
+    return BOARD_GPS_ENABLED;
 }
 
 int gps_init(void)
 {
     data_available = false;
     if (!gps_enabled())
-        return -ENODEV;             /* UART2 belongs to the ESP32 link */
+        return -ENODEV;             /* no port in board/ports.h */
     return m10q_init(BOARD_GPS_UART);
 }
 

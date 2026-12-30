@@ -27,7 +27,7 @@ static const hal_spi_config_t board_sensor_spi_cfg = {
     .word_size = 8,
 };
 
-/* I2C runs at 100 kHz (standard mode). */
+/* The sensor I2C buses run at 100 kHz (standard mode). */
 static const uint32_t board_i2c_freq_hz = 100000;
 
 int board_init(void) {
@@ -38,6 +38,11 @@ int board_init(void) {
 
     ret = hal_i2c_init(BOARD_I2C_IMU_BUS, board_i2c_freq_hz);
     if (ret) return ret;
+
+    if (BOARD_I2C_COMPASS_BUS != BOARD_I2C_IMU_BUS) {
+        ret = hal_i2c_init(BOARD_I2C_COMPASS_BUS, board_i2c_freq_hz);
+        if (ret) return ret;
+    }
 
     ret = hal_spi_init(BOARD_SPI_IMU_BUS, &board_sensor_spi_cfg);
     if (ret) return ret;

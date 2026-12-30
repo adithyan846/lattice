@@ -9,8 +9,8 @@
  * IMU INTERFACE
  *
  * Device selection and update dispatch:
- *     MPU6050 on BOARD_I2C_IMU_BUS (I2C0)
- *     LSM6DSO on BOARD_SPI_IMU_BUS (SPI1)
+ *     MPU6050 on BOARD_I2C_IMU_BUS (board/ports.h)
+ *     LSM6DSO on BOARD_SPI_IMU_BUS (board/ports.h)
  *
  * imu_init() auto-detects: it tries the LSM6DSO first, then the MPU6050.
  * imu_init_device() forces one when both are fitted or detection is not

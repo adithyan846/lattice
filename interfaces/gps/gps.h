@@ -48,7 +48,7 @@ typedef struct
     bool      valid;
 } gps_data_t;
 
-/* The GPS has a port in this build (GPS_ON_UART2, board.h).  When false, the
+/* The GPS has a port in this build (PORT_GPS_UART, board/ports.h).  When false, the
  * functions below never touch a UART and gps_init() returns -ENODEV. */
 bool gps_enabled(void);
 

@@ -22,13 +22,18 @@ SRC_test_events      := $(ROOT)/app/src/events.c $(FAKE_HAL)
 SRC_test_params      := $(ROOT)/app/src/params.c $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
 SRC_test_param_store := $(ROOT)/app/src/param_store.c $(ROOT)/app/src/params.c \
                         $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
-SRC_test_tune_link   := $(ROOT)/app/src/tune_link.c $(ROOT)/app/src/params.c \
+SRC_test_tune_link   := $(ROOT)/app/src/tune_link.c $(ROOT)/app/src/esp_link.c $(ROOT)/app/src/params.c \
                         $(ROOT)/app/src/param_store.c $(ROOT)/app/src/events.c \
                         $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
 SRC_test_tune_link_not_safe := $(SRC_test_tune_link)
 SRC_test_preflight_uart2 := $(ROOT)/app/src/preflight.c $(ROOT)/interfaces/gps/gps.c \
                         $(ROOT)/devices/m10q/m10q.c $(ROOT)/devices/ibus/ibus.c \
                         $(ROOT)/devices/esc/esc.c $(SRC_test_tune_link)
+SRC_test_esp_link    := $(SRC_test_tune_link)
+# These watch the ESP32 link on a fake UART (UART2, no GPS); test_esp_link does I2C.
+DEF_test_tune_link   := -DPORT_ESP_I2C=PORT_NONE -DPORT_ESP_UART=2 -DPORT_GPS_UART=PORT_NONE
+DEF_test_tune_link_not_safe := $(DEF_test_tune_link)
+DEF_test_preflight_uart2 := $(DEF_test_tune_link)
 SRC_test_pid         := $(ROOT)/control/pid.c $(CONTROL)
 # the UART2 test also runs the flight loop: the real orchestrator, not the fake
 SRC_test_preflight_uart2 := $(filter-out $(FAKE_ORCH),$(SRC_test_preflight_uart2)) \
@@ -46,7 +51,7 @@ SRC_test_rc_loss     := $(ROOT)/app/src/orchestrator.c $(ROOT)/app/src/events.c 
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
-         test_preflight_uart2 \
+         test_preflight_uart2 test_esp_link \
          test_pid test_attitude test_ibus test_rc_loss test_esc
 
 .PHONY: all run clean
@@ -57,8 +62,8 @@ all: run
 # so a change of flags or of a source list also rebuilds.
 $(OUT)/%: %.c Makefile
 	@mkdir -p $(OUT)
-	@$(CC) $(CFLAGS) $(INC) -MM -MP -MT $@ $< $(SRC_$*) > $@.d
-	$(CC) $(CFLAGS) $(INC) -o $@ $< $(SRC_$*) -lm
+	@$(CC) $(CFLAGS) $(DEF_$*) $(INC) -MM -MP -MT $@ $< $(SRC_$*) > $@.d
+	$(CC) $(CFLAGS) $(DEF_$*) $(INC) -o $@ $< $(SRC_$*) -lm
 
 -include $(addprefix $(OUT)/,$(addsuffix .d,$(TESTS)))
 
