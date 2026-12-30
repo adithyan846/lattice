@@ -5,7 +5,7 @@ with an automatic health check — over the drone's own Wi-Fi or a USB cable.
 
 ```
             ┌──────────── drone ────────────┐
- laptop ─Wi-Fi─  ESP32  ──UART2──  ARIES v3 (flight controller)
+ laptop ─Wi-Fi─  ESP32  ──I2C1───  ARIES v3 (flight controller)
  (app)  your hotspot │  lattice-drone.local
         (or the drone's own network "Lattice-Drone")
                 logs every flight   └─ saves parameters in its own flash
@@ -58,10 +58,19 @@ Wiring (3.3 V logic, common ground):
 
 | ARIES | ESP32 |
 |---|---|
-| UART2 TX | GPIO16 (RX2) |
-| UART2 RX | GPIO17 (TX2) |
+| SDA1 (I2C1) | GPIO21 |
+| SCL1 (I2C1) | GPIO22 |
 | GND | GND |
 | — | 5 V from the drone's BEC into **VIN/5V** |
+
+SDA and SCL each need **one pull-up resistor (2.2k–4.7k) to 3.3 V**, never to
+5 V; the ESP32's internal ones are too weak for 400 kHz. Keep the wires short.
+Flash **both** boards: older ESP32 firmware (before 1.3) only speaks UART.
+
+*UART instead of I2C* (the GPS must then leave UART2): in
+`platform/thejas32/board/ports.h` set `PORT_ESP_I2C PORT_NONE`,
+`PORT_ESP_UART 2`, `PORT_GPS_UART PORT_NONE`; in `lattice_esp32.ino` set
+`LINK_USE_I2C 0`; wire ARIES TX → GPIO16 and ARIES RX ← GPIO17.
 
 Mount the ESP32's antenna away from the RC receiver's antennas.
 
@@ -164,7 +173,7 @@ fills up the **oldest** log is deleted.
 |---|---|
 | **NOT SAFE: Receiver** | Transmitter on and bound, then press RESET on the ARIES (or re-power). |
 | "ESP32 was not found" | Drone powered? Laptop on the same Wi-Fi as the ESP32? Hotspot set to 2.4 GHz? Was the hotspot on **before** the drone powered up (else the ESP32 made "Lattice-Drone" — join that)? |
-| "No answer yet" over Wi-Fi | The ESP32 answers but the ARIES does not: check ARIES power and the UART2 wires. |
+| "No answer yet" over Wi-Fi | The ESP32 answers but the ARIES does not: check ARIES power and the SDA1/SCL1 wires and pull-ups (`make flash TEST=esp32_link` tests them). |
 | "No answer yet" over USB | Close Lattice GCS / picocom (one program per port); right `/dev/ttyUSB…`? |
 | "Board firmware speaks protocol N" | Board and app are from different versions: `make flash` and update the app. |
 | *Save to board* disabled | Only when connected, disarmed and not NOT SAFE. |
