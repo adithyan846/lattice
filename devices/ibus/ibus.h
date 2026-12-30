@@ -48,6 +48,11 @@
 /* Link is considered lost if no valid frame arrives within this window. */
 #define IBUS_LINK_TIMEOUT_MS    500U
 
+/* The receiver's "no signal" (failsafe) frames count as a lost link only once
+ * they have kept coming for this long.  Until then the last good channel
+ * values are held: one such frame alone must not stop a flying drone. */
+#define IBUS_NO_SIGNAL_MS       100U
+
 /* Bound the work done per ibus_update() so a flooded UART cannot stall the
  * caller's control loop.  64 bytes is two whole frames. */
 #define IBUS_MAX_BYTES_PER_UPDATE   64U
@@ -103,8 +108,9 @@ int ibus_update(void);
  * Out-of-range indices return 0. */
 uint16_t ibus_read_channel(uint8_t channel);
 
-/* true once at least one valid frame has arrived and the last one was seen
- * within IBUS_LINK_TIMEOUT_MS.  Pass the current time in ms (hal_time_ms()). */
+/* true while the last good frame is younger than IBUS_LINK_TIMEOUT_MS and the
+ * receiver has not reported "no signal" for IBUS_NO_SIGNAL_MS.  Pass the
+ * current time in ms (hal_time_ms()). */
 bool ibus_link_ok(uint32_t now_ms);
 
 /* Timestamp (ms) of the last valid frame, and total valid frame count. */
@@ -115,10 +121,12 @@ uint32_t ibus_frame_count(void);
  * these with no good frames = wrong baud rate or a noisy / inverted signal. */
 uint32_t ibus_bad_checksum_count(void);
 
-/* true while the receiver sends its failsafe frames (transmitter signal lost;
- * the FS-iA6B marks them with the top bits of the channel words).  While
- * true, ibus_link_ok() is false. */
+/* true if the newest frame was a failsafe frame (transmitter signal lost; the
+ * FS-iA6B marks them with the top bits of the channel words). */
 bool     ibus_in_failsafe(void);
+/* true once failsafe frames have kept coming for IBUS_NO_SIGNAL_MS; then
+ * ibus_link_ok() is false.  One good frame clears it. */
+bool     ibus_no_signal(void);
 uint32_t ibus_failsafe_frame_count(void);
 
 #endif /* LATTICE_IBUS_H */

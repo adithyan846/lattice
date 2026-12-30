@@ -215,12 +215,9 @@ def _fails(mask):
 
 # code -> (title, function(aux, value) -> detail text).  Keep in step with
 # app/src/events.h.
-def _rc_lost_cause(v):
-    """Event 5's value: why the receiver link was lost ('' for older firmware)."""
-    if v == 0:
-        return ""
-    return (f" - no data for {v} ms" if v > 0 else
-            f" - receiver reported no signal, {-v} ms after the last good data")
+def _rc_cause(v):
+    """Events 5 and 6: the sign of the value says why the receiver link was lost."""
+    return "no data" if v > 0 else "receiver reported no signal"
 
 
 EVENT_TEXT = {
@@ -230,9 +227,10 @@ EVENT_TEXT = {
     3:  ("State", lambda a, v: STATE_NAMES.get(a, str(a))),
     4:  ("Arming refused", lambda a, v: ARM_REASON.get(a, str(a))),
     5:  ("Receiver signal LOST", lambda a, v: {0: "disarmed", 2: "in flight: descending"}.get(
-         a, "while ARMED: motors stopped (disarmed)") + _rc_lost_cause(v)),
+         a, "while ARMED: motors stopped (disarmed)") + (
+         f" - {_rc_cause(v)}, last good data {abs(v)} ms earlier" if v else "")),
     6:  ("Receiver signal back", lambda a, v: "" if v == 0 else
-         f"after {v} ms, {a} \"no signal\" messages from the receiver"),
+         f"after {abs(v)} ms ({_rc_cause(v)}), loss number {a} since power-up"),
     7:  ("IMU read error", lambda a, v: f"driver code {v}"),
     8:  ("IMU LOST - failsafe", lambda a, v: "motors stopped"),
     9:  ("IMU recovered", lambda a, v: ""),

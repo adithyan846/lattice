@@ -44,6 +44,13 @@ SRC_test_preflight_uart2 := $(filter-out $(FAKE_ORCH),$(SRC_test_preflight_uart2
 SRC_test_preflight_radio := $(SRC_test_preflight_uart2) $(ROOT)/app/src/mav_link.c \
                         $(ROOT)/control/mission.c
 SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
+# runs the real flight loop with a fake receiver
+SRC_test_rc_loss     := $(ROOT)/app/src/orchestrator.c $(ROOT)/app/src/events.c \
+                        $(ROOT)/devices/ibus/ibus.c $(ROOT)/devices/esc/esc.c \
+                        $(ROOT)/control/angle.c $(ROOT)/control/attitude.c \
+                        $(ROOT)/control/gyro_cal.c $(ROOT)/control/mixer.c \
+                        $(ROOT)/control/pid.c \
+                        $(ROOT)/control/alt_hold.c $(ROOT)/control/fs_descent.c $(FAKE_HAL) $(CONTROL)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
 # the radio link: UART2 belongs to the radio in this one, and the GPS is faked
 SRC_test_mav_link    := $(ROOT)/app/src/mav_link.c $(ROOT)/control/mission.c \
@@ -52,7 +59,7 @@ SRC_test_mission     := $(ROOT)/control/mission.c
 SRC_test_pos_est     := $(ROOT)/control/pos_est.c $(ROOT)/control/attitude.c $(CONTROL)
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
-         test_pid test_attitude test_alt_hold test_fs_descent test_ibus test_esc \
+         test_pid test_attitude test_alt_hold test_fs_descent test_ibus test_rc_loss test_esc \
          test_preflight_uart2 test_mavlink test_pos_est \
          test_mission test_mav_link test_preflight_radio
 
