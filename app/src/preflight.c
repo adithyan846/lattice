@@ -3,7 +3,7 @@
  * PROJECT         : LATTICE - ARIES V3
  * DESCRIPTION     : Start-up self test (pre-flight check). See preflight.h.
  *
- * Uses only the public driver APIs (esc, imu, barometer, ibus). No floats.
+ * Uses only the public driver APIs (esc, imu, barometer, rc_input). No floats.
  * Every wait has a time limit, so a missing part can never hang the board.
  *
  *   >>> THE MOTOR TEST SPINS MOTORS. PROPS OFF. <<<
@@ -23,7 +23,7 @@
 #include "compass.h"
 #include "barometer.h"
 #include "bmp280.h"
-#include "ibus.h"
+#include "rc_input.h"
 #include "esc.h"
 #include "gps.h"
 #include "m10q.h"
@@ -34,9 +34,6 @@
 /* ============================================================================
  * SETTINGS
  * ========================================================================== */
-
-/* Must match ORCH_RC_UART in orchestrator.c. */
-#define PF_RC_UART                  HAL_UART_1
 
 /* IMU: collect for this long; the board must be still and flat. */
 #define PF_IMU_TIME_MS              1000U
@@ -184,7 +181,7 @@ static void wait_ms(uint32_t ms, bool rc_running)
     while (!elapsed(start, ms))
     {
         if (rc_running)
-            (void)ibus_update();
+            (void)rc_input_update();
     }
 }
 
@@ -441,11 +438,12 @@ static preflight_status_t check_gps(void)
     {
         pr("\r\n[3b] GPS\r\n");
         pr_result(BOARD_UART2_RADIO ? "GPS off (UART2 used by radio)"
-                                    : "GPS off (UART2 used by ESP32)", PREFLIGHT_SKIP, "");
+                  : BOARD_UART2_ESP32 ? "GPS off (UART2 used by ESP32)"
+                                      : "GPS off (no port in this build)", PREFLIGHT_SKIP, "");
         return PREFLIGHT_SKIP;
     }
 
-    pr("\r\n[3b] GPS (u-blox SAM-M10Q on UART2)\r\n");
+    pr("\r\n[3b] GPS (u-blox SAM-M10Q on " BOARD_GPS_UART_NAME ")\r\n");
 
     int ret = gps_init();
     if (ret != 0)
@@ -457,13 +455,13 @@ static preflight_status_t check_gps(void)
             pr(" - the module sends NMEA at ");
             pr_i32((int32_t)gps_baud());
             pr(" baud but never answered our setup:\r\n"
-               "     the board UART2 TX -> GPS RX wire is missing or swapped\r\n");
+               "     the board " BOARD_GPS_UART_NAME " TX -> GPS RX wire is missing or swapped\r\n");
         }
         else if (ret == M10Q_ERR_NAK)
             pr(" - the module rejected the configuration\r\n");
         else
-            pr(" - nothing at 38400/9600/115200/57600 baud: check GPS TX -> UART2 RX,\r\n"
-               "     GPS RX -> UART2 TX, power (VCC) and GND\r\n");
+            pr(" - nothing at 38400/9600/115200/57600 baud: check GPS TX -> " BOARD_GPS_UART_NAME " RX,\r\n"
+               "     GPS RX -> " BOARD_GPS_UART_NAME " TX, power (VCC) and GND\r\n");
         pr_result("GPS", PREFLIGHT_WARN, "not working (not needed to fly yet)");
         return PREFLIGHT_WARN;
     }
@@ -586,7 +584,7 @@ static void pr_channels(void)
     {
         pr(names[c]);
         pr("=");
-        pr_i32(ibus_read_channel(c));
+        pr_i32(rc_input_channel(c));
         pr(" ");
     }
     pr("\r\n");
@@ -594,12 +592,12 @@ static void pr_channels(void)
 
 static bool rc_link(void)
 {
-    return ibus_link_ok(now_ms());
+    return rc_input_link_ok(now_ms());
 }
 
 static bool rc_switch_on(uint8_t ch)
 {
-    return ibus_read_channel(ch) > PF_RC_SWITCH_ON_US;
+    return rc_input_channel(ch) > PF_RC_SWITCH_ON_US;
 }
 
 static preflight_status_t check_rc(bool *rc_running)
@@ -607,32 +605,34 @@ static preflight_status_t check_rc(bool *rc_running)
     pr("\r\n[4/5] Receiver (transmitter ON, throttle DOWN, arm switch OFF)\r\n");
 
     *rc_running = false;
-    if (ibus_init(PF_RC_UART) != IBUS_OK)
+    if (rc_input_init() != 0)
     {
-        pr_result("Receiver", PREFLIGHT_FAIL, "UART for the receiver failed to start");
+        pr_result("Receiver", PREFLIGHT_FAIL, "the port for the receiver failed to start");
         return PREFLIGHT_FAIL;
     }
     *rc_running = true;
 
     uint32_t start = now_ms();
     while (!rc_link() && !elapsed(start, PF_RC_WAIT_MS))
-        (void)ibus_update();
+        (void)rc_input_update();
 
     if (!rc_link())
     {
         pr("  no live link in 10 s: frames ");
-        pr_i32((int32_t)ibus_frame_count());
+        pr_i32((int32_t)rc_input_frame_count());
         pr(", failsafe frames ");
-        pr_i32((int32_t)ibus_failsafe_frame_count());
-        pr(", bad checksums ");
-        pr_i32((int32_t)ibus_bad_checksum_count());
+        pr_i32((int32_t)rc_input_no_signal_count());
+        pr(", bad frames ");
+        pr_i32((int32_t)rc_input_bad_count());
         pr("\r\n");
-        if (ibus_failsafe_frame_count() > 0U)
+        if (rc_input_no_signal_count() > 0U)
             pr("  The receiver is in FAILSAFE: it gets no transmitter signal.\r\n"
                "  Transmitter on? Bound (receiver LED solid, not blinking)?\r\n");
         else
-            pr("  Check: transmitter on, receiver bound (LED solid),\r\n"
-               "  i-BUS output selected, signal wire on UART1 RX, common GND.\r\n");
+        {
+            pr("  Check: transmitter on, receiver bound (LED solid),\r\n");
+            pr(rc_input_wiring_hint());
+        }
         pr_result("Receiver", PREFLIGHT_FAIL, "no signal");
         return PREFLIGHT_FAIL;
     }
@@ -645,20 +645,20 @@ static preflight_status_t check_rc(bool *rc_running)
     /* Stick centres (sticks released), averaged over 0.5 s so one bump or
      * one noisy frame does not fail the check. */
     {
-        static const uint8_t ch[3] = { IBUS_CH_ROLL, IBUS_CH_PITCH, IBUS_CH_YAW };
+        static const uint8_t ch[3] = { RC_CH_ROLL, RC_CH_PITCH, RC_CH_YAW };
         static const char *const nm[3] = { "roll", "pitch", "yaw" };
         int32_t sum[3] = { 0, 0, 0 };
         int32_t n = 0;
         uint32_t t0 = now_ms(), last = 0;
         while (!elapsed(t0, 500U))
         {
-            (void)ibus_update();
-            uint32_t f = ibus_frame_count();
+            (void)rc_input_update();
+            uint32_t f = rc_input_frame_count();
             if (f != last)
             {
                 last = f;
                 for (int i = 0; i < 3; i++)
-                    sum[i] += (int32_t)ibus_read_channel(ch[i]);
+                    sum[i] += (int32_t)rc_input_channel(ch[i]);
                 n++;
             }
         }
@@ -687,7 +687,7 @@ static preflight_status_t check_rc(bool *rc_running)
         }
     }
 
-    if (ibus_read_channel(IBUS_CH_THROTTLE) > PF_RC_LOW_THROTTLE_US)
+    if (rc_input_channel(RC_CH_THROTTLE) > PF_RC_LOW_THROTTLE_US)
     {
         pr_result("Throttle", PREFLIGHT_WARN, "not at the bottom");
         s = PREFLIGHT_WARN;
@@ -695,13 +695,13 @@ static preflight_status_t check_rc(bool *rc_running)
 
     /* Safety: never hand over to flight control with the arm switch already
      * on, or the drone would arm the moment calibration finishes. */
-    if (rc_switch_on(IBUS_CH_AUX1))
+    if (rc_switch_on(RC_CH_ARM))
     {
         pr("  ARM SWITCH (AUX1) IS ON - turn it OFF to continue...\r\n");
         uint32_t last = now_ms();
-        while (rc_link() && rc_switch_on(IBUS_CH_AUX1))
+        while (rc_link() && rc_switch_on(RC_CH_ARM))
         {
-            (void)ibus_update();
+            (void)rc_input_update();
             if (elapsed(last, 2000U))
             {
                 last = now_ms();
@@ -774,15 +774,15 @@ static preflight_status_t check_sticks(void)
     bool low_seen[4]  = { false, false, false, false };
     bool high_seen[4] = { false, false, false, false };
     bool aux_prev[2];
-    aux_prev[0] = rc_switch_on(IBUS_CH_AUX1);
-    aux_prev[1] = rc_switch_on(IBUS_CH_AUX2);
+    aux_prev[0] = rc_switch_on(RC_CH_ARM);
+    aux_prev[1] = rc_switch_on(RC_CH_MODE);
 
     uint32_t start = now_ms();
     uint32_t last_print = 0;
 
     for (;;)
     {
-        (void)ibus_update();
+        (void)rc_input_update();
 
         if (!rc_link())
         {
@@ -794,7 +794,7 @@ static preflight_status_t check_sticks(void)
         bool all_done = true;
         for (uint8_t c = 0; c < 4; c++)
         {
-            uint16_t v = ibus_read_channel(c);
+            uint16_t v = rc_input_channel(c);
             if (v < PF_STICK_LOW_US)  low_seen[c]  = true;
             if (v > PF_STICK_HIGH_US) high_seen[c] = true;
             if (!low_seen[c] || !high_seen[c])
@@ -804,7 +804,7 @@ static preflight_status_t check_sticks(void)
         /* Switch changes get their own line, so they are easy to spot. */
         for (uint8_t a = 0; a < 2; a++)
         {
-            bool on = rc_switch_on((uint8_t)(IBUS_CH_AUX1 + a));
+            bool on = rc_switch_on((uint8_t)(RC_CH_ARM + a));
             if (on != aux_prev[a])
             {
                 aux_prev[a] = on;
@@ -822,7 +822,7 @@ static preflight_status_t check_sticks(void)
             pr("\r");
             for (uint8_t c = 0; c < 4; c++)
             {
-                uint16_t v = ibus_read_channel(c);
+                uint16_t v = rc_input_channel(c);
                 pr(stick_name[c]);
                 pr(" ");
                 pr_us4(v);
@@ -832,9 +832,9 @@ static preflight_status_t check_sticks(void)
                 pr("  ");
             }
             pr("AUX1 ");
-            pr(rc_switch_on(IBUS_CH_AUX1) ? "ON " : "off");
+            pr(rc_switch_on(RC_CH_ARM) ? "ON " : "off");
             pr(" AUX2 ");
-            pr(rc_switch_on(IBUS_CH_AUX2) ? "ON " : "off");
+            pr(rc_switch_on(RC_CH_MODE) ? "ON " : "off");
             pr("   ");
         }
 
@@ -846,7 +846,7 @@ static preflight_status_t check_sticks(void)
                 pr("  ");
                 pr(stick_name[c]);
                 pr(" ");
-                pr_bar(ibus_read_channel(c));
+                pr_bar(rc_input_channel(c));
                 pr("\r\n");
             }
             pr_result("Sticks", PREFLIGHT_PASS, "all four sticks reach both ends");
@@ -885,11 +885,11 @@ static const char *const motor_pos[4] =
 /* True if the test must stop right now. */
 static bool motor_abort(void)
 {
-    (void)ibus_update();
+    (void)rc_input_update();
     return !rc_link() ||
-           !rc_switch_on(IBUS_CH_AUX2) ||
-           rc_switch_on(IBUS_CH_AUX1) ||
-           ibus_read_channel(IBUS_CH_THROTTLE) > PF_RC_LOW_THROTTLE_US;
+           !rc_switch_on(RC_CH_MODE) ||
+           rc_switch_on(RC_CH_ARM) ||
+           rc_input_channel(RC_CH_THROTTLE) > PF_RC_LOW_THROTTLE_US;
 }
 
 static preflight_status_t check_motors(bool rc_ok, bool esc_ok, uint32_t esc_start_ms)
@@ -903,7 +903,7 @@ static preflight_status_t check_motors(bool rc_ok, bool esc_ok, uint32_t esc_sta
     }
 
     /* AUX2 must be seen OFF first, so a switch left on cannot start it. */
-    if (rc_switch_on(IBUS_CH_AUX2))
+    if (rc_switch_on(RC_CH_MODE))
     {
         pr_result("Motors", PREFLIGHT_SKIP, "AUX2 was already on at start-up");
         return PREFLIGHT_SKIP;
@@ -913,9 +913,9 @@ static preflight_status_t check_motors(bool rc_ok, bool esc_ok, uint32_t esc_sta
        "  Flip AUX2 OFF, arm switch ON, or throttle UP stops it at once.\r\n");
 
     uint32_t start = now_ms();
-    while (!rc_switch_on(IBUS_CH_AUX2))
+    while (!rc_switch_on(RC_CH_MODE))
     {
-        (void)ibus_update();
+        (void)rc_input_update();
         if (elapsed(start, PF_MOTOR_WINDOW_MS) || !rc_link())
         {
             pr_result("Motors", PREFLIGHT_SKIP, "not requested");
@@ -925,7 +925,7 @@ static preflight_status_t check_motors(bool rc_ok, bool esc_ok, uint32_t esc_sta
 
     /* Give the ESCs their arming time at 1000 us. */
     while (!elapsed(esc_start_ms, PF_ESC_ARM_HOLD_MS))
-        (void)ibus_update();
+        (void)rc_input_update();
 
     for (uint8_t m = 0; m < ESC_MOTOR_COUNT; m++)
     {
@@ -950,7 +950,7 @@ static preflight_status_t check_motors(bool rc_ok, bool esc_ok, uint32_t esc_sta
         esc_write_all(ESC_MIN_US);
         t = now_ms();
         while (!elapsed(t, PF_MOTOR_GAP_MS))
-            (void)ibus_update();
+            (void)rc_input_update();
     }
 
     esc_disarm();
@@ -1051,10 +1051,10 @@ void preflight_run(preflight_result_t *r)
             pr("  Now: throttle DOWN, arm switch OFF, AUX2 OFF.\r\n");
             uint32_t t = now_ms();
             while (rc_link() &&
-                   (ibus_read_channel(IBUS_CH_THROTTLE) > PF_RC_LOW_THROTTLE_US ||
-                    rc_switch_on(IBUS_CH_AUX1) || rc_switch_on(IBUS_CH_AUX2)))
+                   (rc_input_channel(RC_CH_THROTTLE) > PF_RC_LOW_THROTTLE_US ||
+                    rc_switch_on(RC_CH_ARM) || rc_switch_on(RC_CH_MODE)))
             {
-                (void)ibus_update();
+                (void)rc_input_update();
                 if (elapsed(t, 2000U))
                 {
                     t = now_ms();

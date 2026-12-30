@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "hal_uart.h"
+#include "hal_edge.h"
 
 /* ---- time ---- */
 void fake_time_set_us(uint64_t us);
@@ -41,6 +42,12 @@ uint32_t fake_flash_writes_outside_window(void);  /* must stay 0 */
 uint32_t fake_flash_erase_count(void);
 void     fake_flash_fail_after_bytes(int32_t bytes);  /* -1: never; simulates power cut */
 void     fake_flash_fail_erase(bool fail);
+
+/* ---- edge capture (hal_edge.h): edges the "receiver" sends ---- */
+void     fake_edge_reset(void);
+void     fake_edge_push(uint32_t t_us, bool glitch);
+void     fake_edge_fail(int start_error, int read_error);   /* 0 = works */
+int      fake_edge_pin(void);                     /* last hal_edge_start, -1 = never */
 
 /* ---- PWM ---- */
 void     fake_pwm_reset(void);

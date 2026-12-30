@@ -92,7 +92,8 @@ static int tx_put(hal_uart_t u, const uint8_t *d, uint32_t n)
 
 int hal_uart_write(hal_uart_t uart, const uint8_t *data, uint32_t len)
 {
-    return tx_put(uart, data, len);
+    (void)tx_put(uart, data, len);
+    return 0;                           /* as on the board: 0 = all sent */
 }
 
 void fake_uart_set_queue(hal_uart_t u, uint32_t size, uint32_t bytes_per_ms)
@@ -260,3 +261,65 @@ int hal_pwm_set_auto_stop(uint32_t frames) { g_auto_stop = frames; return 0; }
 int hal_pwm_start(void)                    { return 0; }
 int hal_pwm_stop(void)                     { return 0; }
 int hal_pwm_deinit(hal_pwm_ch_t ch)        { (void)ch; return 0; }
+
+/* ============================================================================
+ * EDGE CAPTURE
+ * ========================================================================== */
+#define FAKE_EDGES 4096U
+static hal_edge_t g_edge[FAKE_EDGES];
+static uint32_t g_edge_head, g_edge_tail;
+static int g_edge_pin = -1, g_edge_start_err, g_edge_read_err;
+
+void fake_edge_reset(void)
+{
+    g_edge_head = g_edge_tail = 0;
+    g_edge_pin = -1;
+    g_edge_start_err = g_edge_read_err = 0;
+}
+
+void fake_edge_push(uint32_t t_us, bool glitch)
+{
+    g_edge[g_edge_head++ % FAKE_EDGES] = (hal_edge_t){ .t_us = t_us, .glitch = glitch };
+}
+
+void fake_edge_fail(int start_error, int read_error)
+{
+    g_edge_start_err = start_error;
+    g_edge_read_err = read_error;
+}
+
+int fake_edge_pin(void) { return g_edge_pin; }
+
+int hal_edge_start(hal_gpio_pin_t pin)
+{
+    if (g_edge_start_err != 0)
+        return g_edge_start_err;
+    g_edge_pin = pin;
+    return 0;
+}
+
+void hal_edge_stop(void) { }
+
+/* An edge is handed over only 100 us after it happened, as on the board. */
+int hal_edge_read(hal_edge_t *out, uint32_t max)
+{
+    if (g_edge_read_err != 0)
+        return g_edge_read_err;
+    uint32_t ready = 0;
+    while (g_edge_tail + ready != g_edge_head &&
+           (int32_t)((uint32_t)g_us - g_edge[(g_edge_tail + ready) % FAKE_EDGES].t_us) >= 100)
+        ready++;
+    bool lost = ready > 128U;           /* the board keeps the newest 128 */
+    if (lost)
+        g_edge_tail += ready - 128U;
+
+    uint32_t n = 0;
+    while (n < max && g_edge_tail != g_edge_head &&
+           (int32_t)((uint32_t)g_us - g_edge[g_edge_tail % FAKE_EDGES].t_us) >= 100)
+        out[n++] = g_edge[g_edge_tail++ % FAKE_EDGES];
+    if (lost && n > 0U)
+        out[0].glitch = true;
+    return (int)n;
+}
+
+void hal_edge_get_stats(hal_edge_stats_t *out) { *out = (hal_edge_stats_t){ 0 }; }

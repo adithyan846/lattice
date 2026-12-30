@@ -35,7 +35,7 @@
 #include "compass.h"
 #include "esc.h"
 #include "gps.h"
-#include "ibus.h"
+#include "rc_input.h"
 #include "imu.h"
 
 #include "board.h"
@@ -198,9 +198,9 @@
 #define ORCH_YAW_RATE_LIMIT_DPS     F16(90.0)   /* full stick = 90 deg/s yaw */
 
 /* ============================================================================
- * RC INPUT (FlySky iBUS receiver)
+ * RC INPUT (interfaces/rc: iBUS or PPM receiver)
  *
- * Channels follow the conventional AETR layout.  Sticks map onto the existing
+ * Channel order and directions: rc_config.h.  Sticks map onto the existing
  * attitude / throttle / arm hooks, so all the clamping and the "throttle must
  * be zero to arm" rule still apply.  AUX1 above mid is the arm switch.
  *
@@ -208,7 +208,6 @@
  *       drives the wrong way before trusting the mixer signs. <<<
  * ========================================================================== */
 
-#define ORCH_RC_UART                HAL_UART_1  /* console stays on UART0      */
 #define ORCH_RC_DEADBAND_US         8U          /* ignore tiny stick jitter    */
 #define ORCH_RC_ARM_THRESHOLD_US    1500U       /* AUX1 above this = arm        */
 #define ORCH_RC_ALT_THRESHOLD_US    1500U       /* AUX2 above this = alt hold   */
@@ -228,7 +227,7 @@ typedef struct
     bool imu_ok;
     bool baro_ok;
     bool baro_valid;
-    bool rc_ok;          /* iBUS driver initialised on its UART   */
+    bool rc_ok;          /* receiver driver started               */
     bool rc_link;        /* a valid frame seen within the timeout */
     uint32_t rc_good_ms;     /* last good frame, kept during a loss   */
     bool rc_lost_no_signal;  /* cause of the latest loss, see below   */
@@ -1637,7 +1636,7 @@ static void esc_service(uint32_t now)
  * dead-band around 1500 us so a trimmed-but-not-perfect stick reads as zero. */
 static fix16_t rc_norm_centered(uint16_t us)
 {
-    int32_t centered = (int32_t)us - (int32_t)IBUS_US_MID;
+    int32_t centered = (int32_t)us - (int32_t)RC_US_MID;
 
     if (centered > -(int32_t)ORCH_RC_DEADBAND_US &&
         centered <  (int32_t)ORCH_RC_DEADBAND_US)
@@ -1654,7 +1653,7 @@ static fix16_t rc_norm_centered(uint16_t us)
  * non-zero value blocks arming. */
 static fix16_t rc_norm_throttle(uint16_t us)
 {
-    const int32_t span = (int32_t)IBUS_US_MAX - (int32_t)ORCH_RC_THROTTLE_LOW_US;
+    const int32_t span = (int32_t)RC_US_MAX - (int32_t)ORCH_RC_THROTTLE_LOW_US;
     int32_t value = (int32_t)us - (int32_t)ORCH_RC_THROTTLE_LOW_US;
 
     if (value < 0)    value = 0;
@@ -1678,9 +1677,9 @@ static void rc_init(void)
     g_orch.rc_ok   = false;
     g_orch.rc_link = false;
 
-    int ret = ibus_init(ORCH_RC_UART);
+    int ret = rc_input_init();
 
-    if (ret != IBUS_OK)
+    if (ret != 0)
     {
         /* No RC on this build/board (e.g. UART1 unsupported): the orchestrator
          * keeps running on its programmatic setpoint API, exactly as before. */
@@ -1691,8 +1690,8 @@ static void rc_init(void)
     }
 
     g_orch.rc_ok = true;
-    console_print("[ORCH] RC receiver ready: FlySky iBUS on UART");
-    console_u32((uint32_t)ORCH_RC_UART);
+    console_print("[ORCH] RC receiver ready: ");
+    console_print(rc_input_name());
     console_print("\r\n");
 }
 
@@ -1711,24 +1710,24 @@ static void rc_service(uint32_t now)
     if (!g_orch.rc_ok)
         return;
 
-    if (ibus_update() < 0)
+    if (rc_input_update() < 0)
     {
         /* Bus error: treat as a dropped link, fail safe below. */
     }
 
     uint32_t now_ms = (uint32_t)hal_time_ms();
-    bool link = ibus_link_ok(now_ms);
+    bool link = rc_input_link_ok(now_ms);
 
     if (link)
     {
-        fix16_t roll  = rc_axis(ibus_read_channel(IBUS_CH_ROLL),
+        fix16_t roll  = rc_axis(rc_input_channel(RC_CH_ROLL),
                                 ORCH_SETPOINT_LIMIT_DEG, ORCH_RC_ROLL_INVERT);
-        fix16_t pitch = rc_axis(ibus_read_channel(IBUS_CH_PITCH),
+        fix16_t pitch = rc_axis(rc_input_channel(RC_CH_PITCH),
                                 ORCH_SETPOINT_LIMIT_DEG, ORCH_RC_PITCH_INVERT);
-        fix16_t yaw   = rc_axis(ibus_read_channel(IBUS_CH_YAW),
+        fix16_t yaw   = rc_axis(rc_input_channel(RC_CH_YAW),
                                 ORCH_YAW_RATE_LIMIT_DPS, ORCH_RC_YAW_INVERT);
 
-        fix16_t stick = rc_norm_throttle(ibus_read_channel(IBUS_CH_THROTTLE));
+        fix16_t stick = rc_norm_throttle(rc_input_channel(RC_CH_THROTTLE));
 
         /* Link back during a descent: attitude goes to the pilot at once, the
          * throttle only when the stick meets it, so there is no jump. */
@@ -1756,8 +1755,8 @@ static void rc_service(uint32_t now)
          * already ON (left on, refused because throttle was up, or ON when
          * the link came back) must be flipped off and on again: the drone
          * never arms by itself when the throttle happens to reach zero. */
-        bool sw = ibus_read_channel(IBUS_CH_AUX1) > ORCH_RC_ARM_THRESHOLD_US;
-        bool alt_sw = ibus_read_channel(IBUS_CH_AUX2) > ORCH_RC_ALT_THRESHOLD_US;
+        bool sw = rc_input_channel(RC_CH_ARM) > ORCH_RC_ARM_THRESHOLD_US;
+        bool alt_sw = rc_input_channel(RC_CH_MODE) > ORCH_RC_ALT_THRESHOLD_US;
 
         level_stick_check(sw, now_ms);
 
@@ -1783,7 +1782,7 @@ static void rc_service(uint32_t now)
     }
     else if (g_orch.rc_link)
     {
-        g_orch.rc_lost_no_signal = ibus_no_signal();
+        g_orch.rc_lost_no_signal = rc_input_no_signal(now_ms);
         if (g_orch.rc_losses < 0xFFFFU)
             g_orch.rc_losses++;
 
@@ -1824,7 +1823,7 @@ static void rc_service(uint32_t now)
     if (link)
     {
         g_orch.rc_seen = true;
-        g_orch.rc_good_ms = ibus_last_frame_ms();
+        g_orch.rc_good_ms = rc_input_last_frame_ms();
     }
 
     g_orch.rc_link = link;

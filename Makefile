@@ -86,26 +86,57 @@ ifneq ($(TEST),)
     ifeq ($(wildcard tests/$(TEST).c),)
         $(error tests/$(TEST).c not found - see `make list-tests`)
     endif
-    BUILD_DIR ?= $(ROOT)/build/test-$(TEST)
+    BUILD_DIR ?= $(ROOT)/build/test-$(TEST)$(if $(VARIANT),-$(VARIANT))
     APP_MAIN  := tests/$(TEST).c
 else
     APP_MAIN  := app/src/main.c
 endif
 
-# UART2 has one owner: the telemetry radio (default), the ESP32 link
-# (`make LINK=esp32`, bench only: not allowed in the competition) or the GPS
-# (`make GPS_ON_UART2=1`, no link).  Each has its own build folder so objects of
-# different kinds never mix.
-LINK ?= radio
+# RECEIVER AND PORTS (platform/thejas32/board/board.h has the table).
+#   RC=ibus   FlySky on UART1 (default)
+#   RC=ppm    PPM receiver on GPIO3; UART1 is then free and goes to the GPS
+#   LINK      who gets UART2: radio (default), esp32 (bench only: not allowed in
+#             the competition) or none
+#   GPS_ON_UART1, GPS_ON_UART2   1 = the GPS is there
+# Two owners for one port stop the build, here and again in board.h.  Every
+# combination has its own build folder so objects of different kinds never mix.
+RC ?= $(if $(filter ppm_%,$(TEST)),ppm,ibus)
 GPS_ON_UART2 ?= 0
-ifeq ($(filter $(LINK),radio esp32),)
-    $(error LINK must be radio or esp32, not "$(LINK)")
+GPS_ON_UART1 ?= $(if $(filter ppm,$(RC)),$(if $(filter 1,$(GPS_ON_UART2)),0,1),0)
+LINK ?= $(if $(filter 1,$(GPS_ON_UART2)),none,radio)
+ifeq ($(filter $(RC),ibus ppm),)
+    $(error RC must be ibus or ppm, not "$(RC)")
+endif
+ifeq ($(filter $(LINK),radio esp32 none),)
+    $(error LINK must be radio, esp32 or none, not "$(LINK)")
+endif
+ifneq ($(filter-out 0 1,$(GPS_ON_UART1) $(GPS_ON_UART2)),)
+    $(error GPS_ON_UART1 and GPS_ON_UART2 must be 0 or 1)
+endif
+UART1_OWNERS := $(if $(filter ibus,$(RC)),iBUS-receiver) $(if $(filter 1,$(GPS_ON_UART1)),GPS)
+UART2_OWNERS := $(filter-out none,$(LINK)) $(if $(filter 1,$(GPS_ON_UART2)),GPS)
+GPS_PORTS    := $(filter 1,$(GPS_ON_UART1) $(GPS_ON_UART2))
+ifneq ($(words $(UART1_OWNERS)),$(words $(firstword $(UART1_OWNERS))))
+    $(error UART1 has two owners: $(UART1_OWNERS))
+endif
+ifneq ($(words $(UART2_OWNERS)),$(words $(firstword $(UART2_OWNERS))))
+    $(error UART2 has two owners: $(UART2_OWNERS))
+endif
+ifeq ($(words $(GPS_PORTS)),2)
+    $(error the GPS is on two ports: GPS_ON_UART1 and GPS_ON_UART2)
 endif
 LINK_ESP32 := $(if $(filter esp32,$(LINK)),1,0)
-ifeq ($(GPS_ON_UART2),1)
-    BUILD_DIR ?= $(ROOT)/build/gps-uart2
-else ifeq ($(LINK),esp32)
-    BUILD_DIR ?= $(ROOT)/build/link-esp32
+LINK_RADIO := $(if $(filter radio,$(LINK)),1,0)
+
+empty :=
+space := $(empty) $(empty)
+VARIANT := $(subst $(space),-,$(strip \
+    $(if $(filter ppm,$(RC)),ppm $(if $(GPS_PORTS),,nogps)) \
+    $(if $(filter 1,$(GPS_ON_UART2)),gps-uart2) \
+    $(if $(filter esp32,$(LINK)),link-esp32) \
+    $(if $(filter none,$(LINK)),$(if $(filter 1,$(GPS_ON_UART2)),,link-none))))
+ifneq ($(VARIANT),)
+    BUILD_DIR ?= $(ROOT)/build/$(VARIANT)
 endif
 BUILD_DIR   ?= $(ROOT)/build
 TARGET_NAME ?= firmware
@@ -140,6 +171,8 @@ LATTICE_SRCS := \
 	platform/thejas32/gpio.c \
 	platform/thejas32/timer.c \
 	platform/thejas32/uart.c \
+	platform/thejas32/irq.c \
+	platform/thejas32/edge_capture.c \
 	platform/thejas32/flash.c \
 	platform/thejas32/pwm.c \
 	platform/thejas32/div64.c
@@ -165,6 +198,7 @@ LATTICE_INCLUDES := \
 	-I$(ROOT)/devices/bmp280 \
 	-I$(ROOT)/devices/esc \
 	-I$(ROOT)/devices/ibus \
+	-I$(ROOT)/devices/ppm \
 	-I$(ROOT)/devices/lsm6dso \
 	-I$(ROOT)/control \
 	-I$(ROOT)/devices/mpu6050 \
@@ -176,6 +210,7 @@ LATTICE_INCLUDES := \
 	-I$(ROOT)/interfaces/compass \
 	-I$(ROOT)/interfaces/imu \
 	-I$(ROOT)/interfaces/gps \
+	-I$(ROOT)/interfaces/rc \
 	-I$(ROOT)/devices/m10q \
 	-I$(ROOT)/hal/include \
 	-I$(ROOT)/utils/include \
@@ -225,10 +260,12 @@ C_SOURCES := \
   $(ROOT)/interfaces/compass/compass.c \
   $(ROOT)/interfaces/imu/imu.c \
   $(ROOT)/interfaces/gps/gps.c \
+  $(ROOT)/interfaces/rc/rc_input.c \
   $(ROOT)/devices/bmp280/bmp280.c \
   $(ROOT)/devices/esc/esc.c \
   $(ROOT)/devices/hmc5883l/hmc5883l.c \
   $(ROOT)/devices/ibus/ibus.c \
+  $(ROOT)/devices/ppm/ppm.c \
   $(ROOT)/devices/ist8310/ist8310.c \
   $(ROOT)/devices/lis3mdl/lis3mdl.c \
   $(ROOT)/devices/lsm6dso/lsm6dso.c \
@@ -272,7 +309,9 @@ INCLUDES := \
 
 # NOT_MSCC_STDIO_THRU_CORE_UART_APB keeps hw_platform.h from demanding a
 # CoreUART-apb STDIO mapping that this board does not have.
-DEFINES := -DNOT_MSCC_STDIO_THRU_CORE_UART_APB -DGPS_ON_UART2=$(GPS_ON_UART2) -DLINK_ESP32=$(LINK_ESP32)
+DEFINES := -DNOT_MSCC_STDIO_THRU_CORE_UART_APB -DRC_PPM=$(if $(filter ppm,$(RC)),1,0) \
+  -DGPS_ON_UART1=$(GPS_ON_UART1) -DGPS_ON_UART2=$(GPS_ON_UART2) \
+  -DLINK_ESP32=$(LINK_ESP32) -DLINK_RADIO=$(LINK_RADIO)
 
 # -fno-builtin-* stops gcc from turning the BSP's own memset/memcpy/printf
 # into self-referential calls.
@@ -565,6 +604,7 @@ help:
 	@echo "make info       show resolved configuration"
 	@echo "make check-serial  verify the serial port is present and accessible"
 	@echo "make test-host  host unit tests + Python tests (no board needed)"
+	@echo "make RC=ppm          PPM receiver on GPIO3 (J2 pin 16), GPS on UART1"
 	@echo "make LINK=esp32      ESP32 link on UART2 instead of the telemetry radio (bench only)"
 	@echo "make GPS_ON_UART2=1  UART2 for the GPS, no radio and no ESP32 link"
 	@echo "make list-tests list the hardware test programs in tests/"

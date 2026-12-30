@@ -51,6 +51,7 @@ Lattice flies an F450 quadcopter from an ARIES v3 board: a fixed-rate 500 Hz con
 | IMU | LSM6DSO (MPU6050 also supported) | LSM6DSO on SPI1 (J7), MPU6050 on I2C0 |
 | Barometer | BMP280 | SPI2 (J4) |
 | Receiver | FlySky FS-iA6B, iBUS | UART1 RX |
+| Receiver, final (`RC=ppm`) | Recnaile REC BT-101, 8-channel PPM; not yet tested on the board | GPIO3 (J2-16), 3.3 V only |
 | ESCs | 4 × PWM ESC (BLHeli / AM32) | PWM0–PWM3 |
 | Telemetry radio | plain UART radio, 3.3 V | UART2 (RX J5-1, TX J5-2), 57600 baud |
 | Telemetry bridge (bench, `LINK=esp32`) | ESP32 DevKit (WROOM) | UART2 (TX2/RX2) ↔ GPIO16/17, 250000 baud |
@@ -112,7 +113,8 @@ make monitor    # serial console, 115200 (Ctrl-A Ctrl-Q quits)
 | `FLASH_TOOL` | `~/vega-flasher/flasher.bat` | flasher script |
 | `OPT` | `-Og -g` | optimisation flags |
 | `LINK` | `radio` | who gets UART2: `radio` = telemetry radio, `esp32` = ESP32 link for the bench (use this for the PID tuner over Wi-Fi). Output in `build/` or `build/link-esp32/` |
-| `GPS_ON_UART2` | `0` | `1` = UART2 for the GPS, no radio and no ESP32 link (they cannot share the port) |
+| `RC` | `ibus` | receiver: `ibus` = FlySky on UART1; `ppm` = PPM on GPIO3 (J2 pin 16, **3.3 V only**), and the GPS moves to UART1. Output in `build/` or `build/ppm/`. Channel order and directions: `interfaces/rc/rc_config.h` |
+| `GPS_ON_UART2` | `0` | `1` = UART2 for the GPS, no radio and no ESP32 link. Two devices on one port stop the build |
 | `TEST` | — | build a hardware test instead of the firmware (see [Testing](#testing)) |
 
 ### First power-up

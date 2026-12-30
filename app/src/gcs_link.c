@@ -25,7 +25,7 @@
 #include "imu.h"
 #include "barometer.h"
 #include "compass.h"
-#include "ibus.h"
+#include "rc_input.h"
 #include "esc.h"
 #include "gps.h"
 #include "fix16.h"
@@ -184,8 +184,8 @@ static void send_nak(const char *cmd, const char *why)
 
 static bool rc_arm_switch_on(void)
 {
-    return ibus_link_ok((uint32_t)hal_time_ms()) &&
-           ibus_read_channel(IBUS_CH_AUX1) > GCS_ARM_SWITCH_US;
+    return rc_input_link_ok((uint32_t)hal_time_ms()) &&
+           rc_input_channel(RC_CH_ARM) > GCS_ARM_SWITCH_US;
 }
 
 /* NULL if a motor may spin now, else the reason it may not. */
@@ -423,7 +423,7 @@ static void standalone_poll(uint32_t now_ms, orchestrator_status_t *st)
     imu_data_t d;
 
     (void)imu_update();
-    (void)ibus_update();
+    (void)rc_input_update();
     (void)gps_update();
     if ((uint32_t)(now_ms - g.last_baro_poll) >= 50U)
     {
@@ -485,7 +485,7 @@ static void send_periodic(uint32_t now_ms)
         ln_field_i(&l, st.imu_ok ? 1 : 0);
         ln_field_s(&l, st.imu_ok ? st.imu_name : "none");
         ln_field_i(&l, st.baro_ok ? 1 : 0);
-        ln_field_i(&l, ibus_link_ok(now_ms) ? 1 : 0);
+        ln_field_i(&l, rc_input_link_ok(now_ms) ? 1 : 0);
         ln_field_i(&l, gps_alive(now_ms) ? 1 : 0);
         ln_field_i(&l, st.compass_ok ? 1 : 0);
         ln_send(&l);
@@ -540,9 +540,9 @@ static void send_periodic(uint32_t now_ms)
     if (due(&g.last_rc, now_ms, GCS_RC_PERIOD_MS))
     {
         ln_begin(&l, "RC");
-        ln_field_i(&l, ibus_link_ok(now_ms) ? 1 : 0);
+        ln_field_i(&l, rc_input_link_ok(now_ms) ? 1 : 0);
         for (uint8_t c = 0; c < 6; c++)
-            ln_field_i(&l, ibus_read_channel(c));
+            ln_field_i(&l, rc_input_channel(c));
         ln_send(&l);
     }
 
