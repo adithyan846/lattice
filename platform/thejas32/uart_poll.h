@@ -17,4 +17,7 @@ void     thejas32_uart_poll(void);
 /* Bytes lost because the software ring was full (reader too slow). */
 uint32_t thejas32_uart_rx_dropped(hal_uart_t uart);
 
+/* One step of the background I2C transfer (i2c_async.c); called by the above. */
+void     thejas32_i2c_async_poll(void);
+
 #endif

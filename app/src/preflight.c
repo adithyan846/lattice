@@ -35,7 +35,7 @@
  * ========================================================================== */
 
 /* Must match ORCH_RC_UART in orchestrator.c. */
-#define PF_RC_UART                  HAL_UART_1
+#define PF_RC_UART                  BOARD_RC_UART
 
 /* IMU: collect for this long; the board must be still and flat. */
 #define PF_IMU_TIME_MS              1000U
@@ -348,8 +348,8 @@ static preflight_status_t check_baro(void)
         pr(", chip ID read 0x");
         pr_hex8(id);
         if (id == 0x00 || id == 0xFF)
-            pr(" -> nothing answering on SPI2 (J4): check MISO, MOSI, SCK,\r\n"
-               "     CS on SPI2CSN, 3.3 V and GND; CSB must not be tied high\r\n"
+            pr(" -> nothing answering on SPI" PORT_TEXT(PORT_BARO_SPI) ": check MISO, MOSI, SCK,\r\n"
+               "     CS on SPI" PORT_TEXT(PORT_BARO_SPI) "CSN, 3.3 V and GND; CSB must not be tied high\r\n"
                "     and SDO must not float\r\n");
         else if (ret == BMP280_ERR_CHIP_ID)
             pr(" -> a chip answers but it is not a BMP280/BME280\r\n");
@@ -433,7 +433,12 @@ static preflight_status_t check_baro(void)
 
 static preflight_status_t check_gps(void)
 {
-    pr("\r\n[3b] GPS (u-blox SAM-M10Q on UART2)\r\n");
+#if !BOARD_GPS_ENABLED
+    pr("\r\n[3b] GPS\r\n");
+    pr_result("GPS", PREFLIGHT_SKIP, "no port in board/ports.h");
+    return PREFLIGHT_SKIP;
+#else
+    pr("\r\n[3b] GPS (u-blox SAM-M10Q on UART" PORT_TEXT(PORT_GPS_UART) ")\r\n");
 
     int ret = gps_init();
     if (ret != 0)
@@ -445,13 +450,13 @@ static preflight_status_t check_gps(void)
             pr(" - the module sends NMEA at ");
             pr_i32((int32_t)gps_baud());
             pr(" baud but never answered our setup:\r\n"
-               "     the board UART2 TX -> GPS RX wire is missing or swapped\r\n");
+               "     the board UART" PORT_TEXT(PORT_GPS_UART) " TX -> GPS RX wire is missing or swapped\r\n");
         }
         else if (ret == M10Q_ERR_NAK)
             pr(" - the module rejected the configuration\r\n");
         else
-            pr(" - nothing at 38400/9600/115200/57600 baud: check GPS TX -> UART2 RX,\r\n"
-               "     GPS RX -> UART2 TX, power (VCC) and GND\r\n");
+            pr(" - nothing at 38400/9600/115200/57600 baud: check GPS TX -> UART" PORT_TEXT(PORT_GPS_UART) " RX,\r\n"
+               "     GPS RX -> UART" PORT_TEXT(PORT_GPS_UART) " TX, power (VCC) and GND\r\n");
         pr_result("GPS", PREFLIGHT_WARN, "not working (not needed to fly yet)");
         return PREFLIGHT_WARN;
     }
@@ -497,17 +502,18 @@ static preflight_status_t check_gps(void)
 
     pr_result("GPS", PREFLIGHT_PASS, "3D fix");
     return PREFLIGHT_PASS;
+#endif
 }
 
 /* ============================================================================
- * 3c. COMPASS  (magnetometer on the GPS module, I2C0)
+ * 3c. COMPASS  (magnetometer on the GPS module)
  * ========================================================================== */
 
 #define PF_COMPASS_WAIT_MS          500U
 
 static preflight_status_t check_compass(void)
 {
-    pr("\r\n[3c] Compass (magnetometer on GPS module, I2C0)\r\n");
+    pr("\r\n[3c] Compass (magnetometer on GPS module, I2C" PORT_TEXT(PORT_COMPASS_I2C) ")\r\n");
 
     int ret = compass_init();
     if (ret != COMPASS_OK)
@@ -515,7 +521,7 @@ static preflight_status_t check_compass(void)
         pr("  init code ");
         pr_i32(ret);
         pr(" - no IST8310 (0x0C/0x0E), QMC5883L (0x0D), HMC5883L (0x1E)\r\n"
-           "     or LIS3MDL (0x1C/0x1E) answered on I2C0: check SDA/SCL wiring,\r\n"
+           "     or LIS3MDL (0x1C/0x1E) answered on I2C" PORT_TEXT(PORT_COMPASS_I2C) ": check SDA/SCL wiring,\r\n"
            "     power and GND\r\n");
         pr_result("Compass", PREFLIGHT_WARN, "not found (not needed to fly yet)");
         return PREFLIGHT_WARN;
@@ -523,7 +529,7 @@ static preflight_status_t check_compass(void)
 
     pr("  found ");
     pr(compass_device_name());
-    pr(" on I2C0, ID 0x");
+    pr(" on I2C" PORT_TEXT(PORT_COMPASS_I2C) ", ID 0x");
     pr_hex8(compass_last_device_id());
     pr("\r\n");
 
@@ -620,7 +626,7 @@ static preflight_status_t check_rc(bool *rc_running)
                "  Transmitter on? Bound (receiver LED solid, not blinking)?\r\n");
         else
             pr("  Check: transmitter on, receiver bound (LED solid),\r\n"
-               "  i-BUS output selected, signal wire on UART1 RX, common GND.\r\n");
+               "  i-BUS output selected, signal wire on UART" PORT_TEXT(PORT_RC_UART) " RX, common GND.\r\n");
         pr_result("Receiver", PREFLIGHT_FAIL, "no signal");
         return PREFLIGHT_FAIL;
     }

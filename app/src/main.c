@@ -16,7 +16,7 @@
  *   2. orchestrator_init()  - only if the self test says it is safe
  *   3. fixed-rate loop: orchestrator_step(), gcs_link_service() (PC link,
  *      see gcs_link.h and tools/lattice_gcs.py), tune_link_service() (PID
- *      tuner on UART2, see tune_link.h) and the heartbeat LED
+ *      tuner / ESP32, see tune_link.h) and the heartbeat LED
  *
  * If the self test FAILs on something the drone cannot fly without, flight
  * control is never started: motors stay at 1000 us, the red LED blinks fast,

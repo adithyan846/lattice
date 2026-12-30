@@ -3,16 +3,16 @@
 #include "hal_i2c.h"
 #include "hal_spi.h"
 #include "hal_uart.h"
+#include "ports.h"       /* which device is on which port: change it there */
 
 #define BOARD_LED_RED_PIN    ((hal_gpio_pin_t)24)
 #define BOARD_LED_GREEN_PIN  ((hal_gpio_pin_t)22)
 #define BOARD_LED_BLUE_PIN   ((hal_gpio_pin_t)23)
 
-#define BOARD_I2C_IMU_BUS    HAL_I2C_BUS_0
+#define BOARD_I2C_IMU_BUS    ((hal_i2c_bus_t)PORT_IMU_I2C)       /* MPU6050 */
+#define BOARD_I2C_COMPASS_BUS ((hal_i2c_bus_t)PORT_COMPASS_I2C)  /* on the GPS module */
+#define BOARD_ESP_I2C_BUS    ((hal_i2c_bus_t)PORT_ESP_I2C)       /* only if PORT_ESP_I2C is set */
 
-/* GPS module compass / magnetometer on I2C0 (shared with the MPU6050 if
- * fitted and with the GPS module's I2C pins). */
-#define BOARD_I2C_COMPASS_BUS HAL_I2C_BUS_0
 /* On-board AT25SF161 (2 MB) boot flash: SPI3, mode 3, CS0, as in the VEGA
  * ARIES Arduino core (libraries/EEPROM_SPI).  Was wrongly SPI0 (unused).
  * The firmware image lives at the start (the core reserves 0x00000-0x3FFFF).
@@ -23,18 +23,21 @@
 #define BOARD_FLASH_WRITE_START  0x1FE000UL
 #define BOARD_FLASH_WRITE_END    0x200000UL
 
-/* LSM6DSO on header J7: SPI1CLK / SPI1MOSI / SPI1MISO / SPI1CSN (CS0) */
-#define BOARD_SPI_IMU_BUS    HAL_SPI_BUS_1
+/* LSM6DSO, hardware CS0.  SPI1 = header J7: SPI1CLK / MOSI / MISO / CSN */
+#define BOARD_SPI_IMU_BUS    ((hal_spi_bus_t)PORT_IMU_SPI)
 
-/* BMP280 on header J4: SPI2CLK / SPI2MOSI / SPI2MISO / SPI2CSN (CS0) */
-#define BOARD_SPI_BARO_BUS   HAL_SPI_BUS_2
+/* BMP280, hardware CS0.  SPI2 = header J4: SPI2CLK / MOSI / MISO / CSN */
+#define BOARD_SPI_BARO_BUS   ((hal_spi_bus_t)PORT_BARO_SPI)
 
-/* UART0 = USB console + GCS link, UART1 = FlySky iBUS receiver.
- * u-blox SAM-M10Q GPS on UART2: GPS TX -> UART2 RX, GPS RX -> UART2 TX. */
-#define BOARD_GPS_UART       HAL_UART_2
+/* UART0 = USB console + GCS link (fixed).  Wire each device crossed:
+ * its TX -> UARTx RX, its RX -> UARTx TX. */
+#define BOARD_RC_UART        ((hal_uart_t)PORT_RC_UART)
+#define BOARD_GPS_UART       ((hal_uart_t)PORT_GPS_UART)
+#define BOARD_GPS_ENABLED    (PORT_GPS_UART != PORT_NONE)
+#define BOARD_ESP_UART       ((hal_uart_t)PORT_ESP_UART)        /* only if PORT_ESP_UART is set */
 
 /*
- * Bring up board GPIO and the sensor SPI buses.
+ * Bring up board GPIO and the sensor I2C and SPI buses.
  * Returns 0 on success, or the first negative HAL error.
  */
 int board_init(void);
