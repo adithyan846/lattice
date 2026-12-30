@@ -20,11 +20,13 @@
  * TIME
  * ========================================================================== */
 static uint64_t g_us;
+static uint32_t g_auto_us;
 
 void fake_time_set_us(uint64_t us)      { g_us = us; }
 void fake_time_advance_ms(uint32_t ms)  { g_us += (uint64_t)ms * 1000U; }
-uint32_t hal_time_us(void)              { return (uint32_t)g_us; }
-uint64_t hal_time_ms(void)              { return g_us / 1000U; }
+void fake_time_auto_us(uint32_t us)     { g_auto_us = us; }
+uint32_t hal_time_us(void)              { g_us += g_auto_us; return (uint32_t)g_us; }
+uint64_t hal_time_ms(void)              { g_us += g_auto_us; return g_us / 1000U; }
 int hal_timer_delay_us(uint32_t us)     { g_us += us; return 0; }
 int hal_timer_delay_ms(uint32_t ms)     { g_us += (uint64_t)ms * 1000U; return 0; }
 

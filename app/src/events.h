@@ -39,11 +39,10 @@ typedef enum
     EV_ARM_REFUSED,         /* aux: ev_arm_reason_t                                             */
     EV_RC_LOST,             /* aux: 0 not armed, 1 armed on the ground (disarmed),
                                2 flying (descending, see EV_FS_DESCENT).
-                               value: ms since the last good receiver frame. Positive: the
-                               receiver went silent. Negative: it sent a "signal lost" frame.
-                               0: older firmware, not measured                                  */
-    EV_RC_RESTORED,         /* aux: "signal lost" frames received during the dropout,
-                               value: ms between the last good frame and the return             */
+                               value: ms since the last good frame, + silence,
+                               - the receiver reported "no signal"                      */
+    EV_RC_RESTORED,         /* aux: losses since power-up, value: length of this loss in ms
+                               (from the last good frame), sign = cause as above            */
     EV_IMU_ERROR,           /* value: driver error code, aux: consecutive errors                */
     EV_IMU_FAILSAFE,        /* IMU lost: failsafe, motors stopped                               */
     EV_IMU_RECOVERED,

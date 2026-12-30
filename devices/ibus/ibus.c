@@ -44,7 +44,10 @@ typedef struct
     uint32_t      last_frame_ms;
     uint32_t      frame_count;
     uint32_t      bad_checksum;
-    bool          failsafe;       /* receiver is sending its failsafe frames */
+    bool          have_good;      /* a live frame has arrived since init */
+    bool          failsafe;       /* the newest frame was a failsafe frame */
+    bool          no_signal;      /* ... and they lasted IBUS_NO_SIGNAL_MS */
+    uint32_t      failsafe_since_ms;
     uint32_t      failsafe_frames;
 } ibus_t;
 
@@ -124,9 +127,14 @@ static bool win_frame_ok(void)
  *     low 12 bits = 1499 1501 1000 1500 1000 1044  (the failsafe values)
  * Used unmasked, throttle read 9192 (= full) and AUX1 62440 (= armed), so a
  * lost signal drove the motors to full power.  Values are masked to 12 bits,
- * and top bits on any stick channel (1..4) mark the frame as failsafe: the
- * link is then reported as lost.  Normal frames from the FS-iA6B never set
- * them (every channel < 4096).
+ * and top bits on any stick channel (1..4) mark the frame as failsafe.
+ * Normal frames from the FS-iA6B never set them (every channel < 4096).
+ *
+ * Failsafe frames must keep coming for IBUS_NO_SIGNAL_MS before the link is
+ * reported as lost.  Until then NOTHING in them is used, not even AUX1: the
+ * receiver fills in its own preset there (1000 = disarm above), not the
+ * pilot's switch.  A real switch-off arrives in a good frame and is used at
+ * once.  After that time the masked presets are stored, as before.
  */
 #define IBUS_VALUE_MASK         0x0FFFU
 #define IBUS_FLAG_MASK          0xF000U
@@ -137,6 +145,7 @@ static bool win_frame_ok(void)
 static void ibus_commit_frame(uint32_t now_ms)
 {
     bool failsafe = false;
+    uint16_t channel[IBUS_MAX_CHANNELS];
 
     for (uint32_t ch = 0; ch < IBUS_MAX_CHANNELS; ch++)
     {
@@ -153,17 +162,34 @@ static void ibus_commit_frame(uint32_t now_ms)
              value < IBUS_PLAUSIBLE_MIN_US || value > IBUS_PLAUSIBLE_MAX_US))
             failsafe = true;
 
-        g_ibus.channel[ch] = value;
+        channel[ch] = value;
     }
 
     g_ibus.frame_count++;
-    g_ibus.failsafe = failsafe;
     if (failsafe)
     {
         g_ibus.failsafe_frames++;
-        return;                 /* not a live frame: let the link time out */
+        if (!g_ibus.failsafe)
+            g_ibus.failsafe_since_ms = now_ms;
+        g_ibus.failsafe = true;
+
+        /* Nothing to hold on to: no good frame yet, or the last is too old. */
+        if (!g_ibus.have_good ||
+            (uint32_t)(now_ms - g_ibus.last_frame_ms) >= IBUS_LINK_TIMEOUT_MS ||
+            (uint32_t)(now_ms - g_ibus.failsafe_since_ms) >= IBUS_NO_SIGNAL_MS)
+            g_ibus.no_signal = true;
+
+        if (!g_ibus.no_signal)
+            return;             /* hold the last good values */
     }
-    g_ibus.last_frame_ms = now_ms;
+    else
+    {
+        g_ibus.have_good = true;
+        g_ibus.failsafe = false;
+        g_ibus.no_signal = false;
+        g_ibus.last_frame_ms = now_ms;
+    }
+    memcpy(g_ibus.channel, channel, sizeof(channel));
 }
 
 static void ibus_feed(uint8_t v, uint32_t now_ms)
@@ -226,7 +252,7 @@ uint16_t ibus_read_channel(uint8_t channel)
 
 bool ibus_link_ok(uint32_t now_ms)
 {
-    if (!g_ibus.ready || g_ibus.frame_count == 0 || g_ibus.failsafe)
+    if (!g_ibus.ready || !g_ibus.have_good || g_ibus.no_signal)
         return false;           /* receiver says: no transmitter signal */
 
     return (uint32_t)(now_ms - g_ibus.last_frame_ms) < IBUS_LINK_TIMEOUT_MS;
@@ -245,6 +271,11 @@ uint32_t ibus_frame_count(void)
 bool ibus_in_failsafe(void)
 {
     return g_ibus.failsafe;
+}
+
+bool ibus_no_signal(void)
+{
+    return g_ibus.no_signal;
 }
 
 uint32_t ibus_failsafe_frame_count(void)

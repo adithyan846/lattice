@@ -230,8 +230,9 @@ typedef struct
     bool baro_valid;
     bool rc_ok;          /* iBUS driver initialised on its UART   */
     bool rc_link;        /* a valid frame seen within the timeout */
-    uint32_t rc_good_ms;        /* last good frame, kept during a dropout  */
-    uint32_t rc_good_fs_frames; /* "signal lost" frames counted until then */
+    uint32_t rc_good_ms;     /* last good frame, kept during a loss   */
+    bool rc_lost_no_signal;  /* cause of the latest loss, see below   */
+    uint16_t rc_losses;      /* since power-up                        */
     bool gps_ok;         /* receiver found and configured          */
     bool compass_ok;     /* magnetometer found and configured      */
     bool compass_valid;  /* at least one sample received           */
@@ -1704,13 +1705,14 @@ static void rc_init(void)
     console_print("\r\n");
 }
 
-/* Why the link was lost, for the event log only (see EV_RC_LOST). */
-static int32_t rc_lost_cause(uint32_t now_ms)
+/* Time since the last good frame for EV_RC_LOST / EV_RC_RESTORED.  The sign is
+ * the cause: + the receiver went silent, - it reported "no signal". */
+static int32_t rc_loss_value(uint32_t now_ms)
 {
     int32_t ms = (int32_t)(now_ms - g_orch.rc_good_ms);
     if (ms < 1)
         ms = 1;                             /* 0 means "not measured" */
-    return ibus_in_failsafe() ? -ms : ms;
+    return g_orch.rc_lost_no_signal ? -ms : ms;
 }
 
 static void rc_service(uint32_t now)
@@ -1790,6 +1792,10 @@ static void rc_service(uint32_t now)
     }
     else if (g_orch.rc_link)
     {
+        g_orch.rc_lost_no_signal = ibus_no_signal();
+        if (g_orch.rc_losses < 0xFFFFU)
+            g_orch.rc_losses++;
+
         /* airborne only means "throttle was above 25%".  A light drone can fly
          * on less, so also ask the sensors. */
         if (g_orch.state == ORCH_STATE_ARMED &&
@@ -1797,7 +1803,7 @@ static void rc_service(uint32_t now)
         {
             /* Flying: level and descend instead of dropping.  A second loss
              * during a descent continues it with its own time limit. */
-            events_post(EV_CRITICAL, EV_RC_LOST, 2U, rc_lost_cause(now_ms));
+            events_post(EV_CRITICAL, EV_RC_LOST, 2U, rc_loss_value(now_ms));
             orchestrator_set_attitude_setpoint(0, 0, 0);
             if (!fs_descent_active(&g_orch.fs))
                 fs_start(now);
@@ -1809,7 +1815,7 @@ static void rc_service(uint32_t now)
             console_print("[ORCH] RC link lost, disarming\r\n");
             events_post(g_orch.state == ORCH_STATE_ARMED ? EV_CRITICAL : EV_WARNING,
                         EV_RC_LOST, g_orch.state == ORCH_STATE_ARMED ? 1U : 0U,
-                        rc_lost_cause(now_ms));
+                        rc_loss_value(now_ms));
             orchestrator_set_throttle(0);
             orchestrator_set_attitude_setpoint(0, 0, 0);
             orchestrator_request_arm(false);
@@ -1823,17 +1829,11 @@ static void rc_service(uint32_t now)
         g_orch.rc_alt_switch_prev = true;   /* alt hold needs a fresh flip */
     }
     else if (!g_orch.rc_link && g_orch.rc_seen)
-    {
-        uint32_t frames = ibus_failsafe_frame_count() - g_orch.rc_good_fs_frames;
-        events_post(EV_NOTICE, EV_RC_RESTORED,
-                    (uint16_t)(frames > 0xFFFFU ? 0xFFFFU : frames),
-                    (int32_t)(now_ms - g_orch.rc_good_ms));
-    }
+        events_post(EV_NOTICE, EV_RC_RESTORED, g_orch.rc_losses, rc_loss_value(now_ms));
     if (link)
     {
         g_orch.rc_seen = true;
         g_orch.rc_good_ms = ibus_last_frame_ms();
-        g_orch.rc_good_fs_frames = ibus_failsafe_frame_count();
     }
 
     g_orch.rc_link = link;

@@ -116,6 +116,90 @@ static void test_failsafe_frames(void)
     CHECK(ibus_link_ok(3000));
 }
 
+/* The receiver's own failsafe frame, as seen on hardware (see ibus.c). */
+static const uint16_t NO_SIGNAL[14] = { 0xC5DB, 0xB5DD, 0x23E8, 0xC5DC, 0xF3E8, 0x8414, 1500, 1500,
+                                        1500, 1500, 1500, 1500, 1500, 1500 };
+
+static void receive(const uint16_t ch[14], uint32_t at_ms)
+{
+    uint8_t f[32];
+    frame(f, ch);
+    fake_time_set_us((uint64_t)at_ms * 1000U);
+    fake_uart_push_rx(RC, f, 32);
+    ibus_update();
+}
+
+/* A good frame at t = 0 (armed, 60% throttle), then "no signal" frames every
+ * 7 ms from 7 ms for `ms`.  Returns the ms after the first of them at which the
+ * link was reported lost, or -1. */
+static int no_signal_for(uint32_t t0, uint32_t ms)
+{
+    uint16_t fly[14]; memcpy(fly, STICKS, sizeof(fly)); fly[2] = 1600; fly[4] = 2000;
+    receive(fly, t0);
+    CHECK(ibus_link_ok(t0));
+    for (uint32_t t = 0; t < ms; t += 7)
+    {
+        receive(NO_SIGNAL, t0 + 7 + t);
+        CHECK(ibus_in_failsafe());
+        if (!ibus_link_ok(t0 + 7 + t))
+            return (int)t;
+        CHECK_EQ(ibus_read_channel(IBUS_CH_THROTTLE), 1600);    /* held */
+        CHECK_EQ(ibus_read_channel(IBUS_CH_AUX1), 2000);
+    }
+    return -1;
+}
+
+static void test_one_no_signal_frame(void)
+{
+    CHECK_EQ(no_signal_for(10000, 1), -1);
+    CHECK(!ibus_no_signal());
+    receive(STICKS, 10014);
+    CHECK(ibus_link_ok(10014));
+    CHECK_EQ(ibus_read_channel(IBUS_CH_AUX1), 1000);     /* a good frame counts at once */
+}
+
+static void test_50_ms_no_signal(void)
+{
+    CHECK_EQ(no_signal_for(20000, 50), -1);
+    receive(STICKS, 20060);
+    CHECK_EQ(no_signal_for(20067, 60), -1);              /* the 100 ms start again */
+}
+
+static void test_200_ms_no_signal(void)
+{
+    int lost = no_signal_for(30000, 200);
+    CHECK(lost >= (int)IBUS_NO_SIGNAL_MS && lost < (int)IBUS_NO_SIGNAL_MS + 7);
+    CHECK(ibus_no_signal());
+    CHECK_EQ(ibus_read_channel(IBUS_CH_THROTTLE), 1000); /* the preset, not the held value */
+    CHECK_EQ(ibus_read_channel(IBUS_CH_AUX1), 1000);
+    receive(STICKS, 30300);
+    CHECK(ibus_link_ok(30300));
+    CHECK(!ibus_no_signal());
+}
+
+static void test_real_silence(void)
+{
+    receive(STICKS, 40000);
+    CHECK(ibus_link_ok(40000 + 499));
+    CHECK(!ibus_link_ok(40000 + 500));
+    CHECK(!ibus_no_signal());                            /* cause: silence */
+
+    /* one "no signal" frame and then silence: 500 ms from the last GOOD frame */
+    CHECK_EQ(no_signal_for(50000, 1), -1);
+    CHECK(ibus_link_ok(50000 + 499));
+    CHECK(!ibus_link_ok(50000 + 500));
+    CHECK(!ibus_no_signal());
+}
+
+/* Transmitter off from the start: never a link, whatever the receiver sends. */
+static void test_no_signal_before_any_good_frame(void)
+{
+    CHECK_EQ(ibus_init(RC), IBUS_OK);
+    receive(NO_SIGNAL, 60000);
+    CHECK(!ibus_link_ok(60000));
+    CHECK(ibus_no_signal());
+}
+
 int main(void)
 {
     RUN(test_not_ready);
@@ -124,5 +208,10 @@ int main(void)
     RUN(test_bad_checksum_rejected);
     RUN(test_link_timeout);
     RUN(test_failsafe_frames);
+    RUN(test_one_no_signal_frame);
+    RUN(test_50_ms_no_signal);
+    RUN(test_200_ms_no_signal);
+    RUN(test_real_silence);
+    RUN(test_no_signal_before_any_good_frame);
     TEST_MAIN_END();
 }
