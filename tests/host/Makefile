@@ -51,10 +51,16 @@ SRC_test_rc_loss     := $(ROOT)/app/src/orchestrator.c $(ROOT)/app/src/events.c 
                         $(ROOT)/control/gyro_cal.c $(ROOT)/control/mixer.c \
                         $(ROOT)/control/pid.c $(FAKE_HAL) $(CONTROL)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
+# the same loop with the real compass and blocking I2C code (i2c.c: included by the test)
+SRC_test_flight_compass := $(SRC_test_rc_loss) $(ROOT)/app/src/gcs_link.c \
+                        $(ROOT)/interfaces/compass/compass.c $(ROOT)/devices/ist8310/ist8310.c \
+                        $(ROOT)/interfaces/gps/gps.c $(ROOT)/devices/m10q/m10q.c
+DEF_test_flight_compass := -I$(ROOT)/devices/ist8310 -I$(ROOT)/devices/qmc5883l \
+                        -I$(ROOT)/devices/hmc5883l -I$(ROOT)/devices/lis3mdl
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
          test_preflight_uart2 test_esp_link test_flight_i2c \
-         test_pid test_attitude test_ibus test_rc_loss test_esc
+         test_pid test_attitude test_ibus test_rc_loss test_esc test_flight_compass
 
 .PHONY: all run clean
 all: run

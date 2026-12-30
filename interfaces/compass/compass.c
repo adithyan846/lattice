@@ -5,6 +5,7 @@
 #include "lis3mdl.h"
 #include "board.h"
 #include "fix16.h"
+#include "hal_i2c.h"
 
 #include <stddef.h>
 
@@ -21,6 +22,10 @@
  * The driver publishes the magnetic field in the chip's own axes; this file
  * maps it to the FRD body frame and derives a level magnetic heading.
  */
+
+/* A healthy read takes about 1.2 ms at 100 kHz (IST8310, 12 bytes).  A stuck bus
+ * may cost no more than this, so that a 2 ms loop pass can catch up. */
+#define COMPASS_READ_LIMIT_US   1500U
 
 static compass_data_t latest_data;
 static bool data_available = false;
@@ -171,7 +176,7 @@ int compass_init(void)
     return saw_device ? COMPASS_ERR_INIT : COMPASS_ERR_NOT_FOUND;
 }
 
-int compass_update(void)
+static int read_device(void)
 {
     switch (selected_device)
     {
@@ -190,6 +195,14 @@ int compass_update(void)
     default:
         return COMPASS_ERR_NOT_FOUND;
     }
+}
+
+int compass_update(void)
+{
+    hal_i2c_set_limit_us(COMPASS_READ_LIMIT_US);
+    int ret = read_device();
+    hal_i2c_set_limit_us(0);                /* the MPU6050 may share this bus */
+    return ret;
 }
 
 void compass_publish(const compass_data_t *data)

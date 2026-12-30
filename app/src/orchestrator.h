@@ -56,6 +56,7 @@ typedef struct
     bool rc_ok;          /* iBUS link up and inside its timeout */
     bool compass_ok;     /* magnetometer found and configured */
     bool compass_valid;  /* at least one magnetometer sample received */
+    bool compass_off_armed;  /* compass off while armed: values are from before */
 
     int32_t compass_heading_cdeg;      /* 0..35999, level magnetic heading */
     int32_t compass_mag_mg[3];         /* magnetic field, FRD, mG */

@@ -35,7 +35,7 @@ typedef enum
 {
     EV_BOOT = 1,            /* aux: protocol version, value: params loaded from flash (-1 none) */
     EV_SELFTEST_FAIL,       /* aux: fail mask (1 ESC, 2 IMU, 4 baro, 8 receiver)                */
-    EV_STATE,               /* aux: new orchestrator state                                      */
+    EV_STATE,               /* aux: new orchestrator state, value: 1 = compass off while armed  */
     EV_ARM_REFUSED,         /* aux: ev_arm_reason_t                                             */
     EV_RC_LOST,             /* aux: 1 if it happened while armed (forced disarm),
                                value: ms since the last good frame, + silence,

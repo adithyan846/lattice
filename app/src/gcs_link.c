@@ -487,14 +487,14 @@ static void send_periodic(uint32_t now_ms)
         ln_field_i(&l, st.baro_ok ? 1 : 0);
         ln_field_i(&l, ibus_link_ok(now_ms) ? 1 : 0);
         ln_field_i(&l, gps_alive(now_ms) ? 1 : 0);
-        ln_field_i(&l, st.compass_ok ? 1 : 0);
+        ln_field_i(&l, st.compass_off_armed ? 2 : st.compass_ok ? 1 : 0);
         ln_send(&l);
     }
 
     if (due(&g.last_mag, now_ms, GCS_MAG_PERIOD_MS))
     {
         compass_data_t m;
-        if (st.compass_valid && compass_get_latest(&m) && m.valid)
+        if (st.compass_valid && !st.compass_off_armed && compass_get_latest(&m) && m.valid)
         {
             ln_begin(&l, "MAG");
             ln_field_i(&l, m.heading_cdeg);

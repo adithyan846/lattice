@@ -131,3 +131,10 @@ def test_find_esp_falls_back_and_explains(monkeypatch):
     with pytest.raises(IOError) as e:
         tp.find_esp(force=True)
     assert "Lattice-Drone" in str(e.value) and tp.ESP_AP_IP in str(e.value)
+
+
+def test_armed_event_says_the_compass_is_off():
+    detail = tp.EVENT_TEXT[3][1]
+    armed = next(n for n, s in tp.STATE_NAMES.items() if s == "ARMED")
+    assert "compass off while armed" in detail(armed, 1)
+    assert "compass" not in detail(armed, 0)        # no compass fitted, or an older log

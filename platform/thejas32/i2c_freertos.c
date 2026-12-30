@@ -186,3 +186,9 @@ int hal_i2c_write_read(hal_i2c_bus_t bus, uint8_t addr_7bit,
 
     return ret == 0 ? 0 : -EIO;
 }
+
+/* Not needed here: this build has its own locks and the BSP driver. */
+void hal_i2c_set_limit_us(uint32_t us)
+{
+    (void)us;
+}
