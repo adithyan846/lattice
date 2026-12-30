@@ -37,11 +37,17 @@ SRC_test_preflight_uart2 := $(filter-out $(FAKE_ORCH),$(SRC_test_preflight_uart2
                         $(ROOT)/control/mixer.c $(ROOT)/control/pid.c
 SRC_test_attitude    := $(ROOT)/control/attitude.c $(CONTROL)
 SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
+# runs the real flight loop with a fake receiver
+SRC_test_rc_loss     := $(ROOT)/app/src/orchestrator.c $(ROOT)/app/src/events.c \
+                        $(ROOT)/devices/ibus/ibus.c $(ROOT)/devices/esc/esc.c \
+                        $(ROOT)/control/angle.c $(ROOT)/control/attitude.c \
+                        $(ROOT)/control/gyro_cal.c $(ROOT)/control/mixer.c \
+                        $(ROOT)/control/pid.c $(FAKE_HAL) $(CONTROL)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
          test_preflight_uart2 \
-         test_pid test_attitude test_ibus test_esc
+         test_pid test_attitude test_ibus test_rc_loss test_esc
 
 .PHONY: all run clean
 all: run

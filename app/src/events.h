@@ -37,8 +37,11 @@ typedef enum
     EV_SELFTEST_FAIL,       /* aux: fail mask (1 ESC, 2 IMU, 4 baro, 8 receiver)                */
     EV_STATE,               /* aux: new orchestrator state                                      */
     EV_ARM_REFUSED,         /* aux: ev_arm_reason_t                                             */
-    EV_RC_LOST,             /* aux: 1 if it happened while armed (forced disarm)                */
-    EV_RC_RESTORED,
+    EV_RC_LOST,             /* aux: 1 if it happened while armed (forced disarm),
+                               value: ms since the last good frame, + silence,
+                               - the receiver reported "no signal"                      */
+    EV_RC_RESTORED,         /* aux: losses since power-up, value: length of this loss in ms
+                               (from the last good frame), sign = cause as above            */
     EV_IMU_ERROR,           /* value: driver error code, aux: consecutive errors                */
     EV_IMU_FAILSAFE,        /* IMU lost: failsafe, motors stopped                               */
     EV_IMU_RECOVERED,

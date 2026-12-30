@@ -66,6 +66,17 @@ def test_event_and_text():
     assert t.text == "roll 1500" and t.redraw and not t.cont
 
 
+def test_signal_loss_event_text():
+    def text(code, aux=0, value=0):
+        title, detail = tp.EVENT_TEXT[code]
+        return f"{title}: {detail(aux, value)}"
+    assert "motors stopped" in text(5, 1) and "no signal" not in text(5, 1)    # older logs
+    assert "motors stopped" in text(5, 1, 501) and "no data, last good data 501 ms" in text(5, 1, 501)
+    assert "receiver reported no signal, last good data 107 ms" in text(5, 0, -107)
+    assert "after 640 ms (no data), loss number 2 " in text(6, 2, 640)
+    assert "after 210 ms (receiver reported no signal), loss number 1 " in text(6, 1, -210)
+
+
 def test_textlines_joins_continued_parts():
     j = tp.TextLines()
     assert j.feed(tp.Text("a" * 60, False, True)) is None
