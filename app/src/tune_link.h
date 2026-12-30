@@ -74,10 +74,10 @@
  *   0x8B STORE_GET                  -> STORE_STATUS 0x22: u8 saved, u32 seq,
  *                                      u8 slot, u16 loaded, u16 skipped,
  *                                      i16 last flash error
- *   0x90 FLASH_INFO (any state)     -> 0x20: i8 ret, u8 id[3], u32 size,
+ *   0x90 FLASH_INFO (not armed)     -> 0x20: i8 ret, u8 id[3], u32 size,
  *                                      u32 write window start, end
  *   0x91 FLASH_READ u32 addr, u8 n  -> 0x21: u32 addr, i8 ret, u8 n, data
- *        (n <= 48, read-only, any state)
+ *        (n <= 48, read-only); armed: both get ACK 2 instead
  *   0x87 LEVEL_CAL                  -> ACK id 0 (status 0 started, 2 armed,
  *                                      7 IMU not ready); about 1 s later ACK
  *                                      id 1 with the result (0 ok, 5 moved,

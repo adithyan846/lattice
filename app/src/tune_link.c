@@ -490,7 +490,13 @@ static void send_store_status(void)
 
 static void handle_frame(uint8_t type, const uint8_t *p, uint8_t len)
 {
-    /* Flash diagnostics are read-only: allowed in every state. */
+    /* Flash diagnostics are read-only, but the chip can keep them waiting for up
+     * to a second: never while armed.  Allowed in every other state. */
+    if ((type == TL_FLASH_INFO || type == TL_FLASH_READ) && orchestrator_is_armed())
+    {
+        (void)send_ack(type, (uint8_t)PARAM_ERR_ARMED, 0);
+        return;
+    }
     if (type == TL_FLASH_INFO) { flash_info(); return; }
     if (type == TL_FLASH_READ) { flash_read(p, len); return; }
 

@@ -289,6 +289,26 @@ static void test_usb_port(void)
     CHECK(!tune_link_usb_active());
 }
 
+/* Reading the flash can wait up to a second: refused while armed. */
+static void test_flash_read_refused_while_armed(void)
+{
+    static const uint8_t READ[5] = { 0, 0, 0, 0, 16 };
+    for (int armed = 1; armed >= 0; armed--)
+    {
+        g_fake_orch.state = armed ? ORCH_STATE_ARMED : ORCH_STATE_DISARMED;
+        (void)h_frames(UART_ESP, F, 400, NULL);
+        h_send(UART_ESP, 0x90, NULL, 0);
+        h_send(UART_ESP, 0x91, READ, 5);
+        h_pump(5);
+        int n = h_frames(UART_ESP, F, 400, NULL);
+        const frame_t *info = h_find_ack(F, n, 0x90), *read = h_find_ack(F, n, 0x91);
+        CHECK_EQ(info != NULL && info->p[1] == 2, armed);       /* 2 = disarm first */
+        CHECK_EQ(read != NULL && read->p[1] == 2, armed);
+        CHECK_EQ(h_find(F, n, 0x20) != NULL, !armed);
+        CHECK_EQ(h_find(F, n, 0x21) != NULL, !armed);
+    }
+}
+
 int main(void)
 {
     fake_uart_reset();
@@ -311,5 +331,6 @@ int main(void)
     RUN(test_save_over_link);
     RUN(test_events_replay);
     RUN(test_usb_port);
+    RUN(test_flash_read_refused_while_armed);
     TEST_MAIN_END();
 }
