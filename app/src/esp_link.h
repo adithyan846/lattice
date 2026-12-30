@@ -58,6 +58,9 @@ int esp_link_write(const uint8_t *data, uint32_t len);
 /* Bytes from the ESP32: 0..max, never waits. */
 int esp_link_read(uint8_t *data, uint32_t max);
 
+/* The ESP32 answers right now.  I2C only: a UART cannot tell, always false. */
+bool esp_link_up(void);
+
 /* For tests/esp32_link.c (I2C only, else 0): rounds that worked / failed. */
 uint32_t esp_link_rounds_ok(void);
 uint32_t esp_link_rounds_bad(void);

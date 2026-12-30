@@ -67,16 +67,22 @@ static struct
     uint8_t  reply[REPLY_LEN];
 } g;
 
+/* Four bits at a time: bit by bit, a full packet took 0.15 ms of a 2 ms loop. */
 static uint16_t crc16(const uint8_t *d, uint32_t n)
 {
-    uint16_t crc = 0xFFFFU;
+    static const uint16_t T[16] =
+    {
+        0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7,
+        0x8108, 0x9129, 0xA14A, 0xB16B, 0xC18C, 0xD1AD, 0xE1CE, 0xF1EF,
+    };
+    uint32_t crc = 0xFFFFU;
     while (n--)
     {
-        crc ^= (uint16_t)((uint16_t)*d++ << 8);
-        for (int i = 0; i < 8; i++)
-            crc = (crc & 0x8000U) ? (uint16_t)((crc << 1) ^ 0x1021U) : (uint16_t)(crc << 1);
+        uint32_t b = *d++;
+        crc = ((crc << 4) & 0xFFFFU) ^ T[(crc >> 12) ^ (b >> 4)];
+        crc = ((crc << 4) & 0xFFFFU) ^ T[(crc >> 12) ^ (b & 15U)];
     }
-    return crc;
+    return (uint16_t)crc;
 }
 
 static uint8_t next_seq(uint8_t s)
@@ -289,6 +295,7 @@ int esp_link_read(uint8_t *data, uint32_t max)
     return (int)n;
 }
 
+bool esp_link_up(void)              { return g.up; }
 uint32_t esp_link_rounds_ok(void)   { return g.ok; }
 uint32_t esp_link_rounds_bad(void)  { return g.bad; }
 
@@ -326,6 +333,7 @@ int esp_link_read(uint8_t *data, uint32_t max)
     return hal_uart_read(BOARD_ESP_UART, data, max, 0);
 }
 
+bool esp_link_up(void)              { return false; }
 uint32_t esp_link_rounds_ok(void)   { return 0; }
 uint32_t esp_link_rounds_bad(void)  { return 0; }
 
@@ -339,6 +347,7 @@ bool esp_link_service(uint32_t now_ms) { (void)now_ms; return false; }
 int esp_link_write_nb(const uint8_t *data, uint32_t len) { (void)data; (void)len; return -ENODEV; }
 int esp_link_write(const uint8_t *data, uint32_t len) { (void)data; (void)len; return -ENODEV; }
 int esp_link_read(uint8_t *data, uint32_t max) { (void)data; (void)max; return 0; }
+bool esp_link_up(void)              { return false; }
 uint32_t esp_link_rounds_ok(void)   { return 0; }
 uint32_t esp_link_rounds_bad(void)  { return 0; }
 

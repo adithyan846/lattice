@@ -29,6 +29,7 @@
 #include "m10q.h"
 #include "events.h"
 #include "tune_link.h"
+#include "esp_link.h"
 
 /* ============================================================================
  * SETTINGS
@@ -571,6 +572,42 @@ static preflight_status_t check_compass(void)
 }
 
 /* ============================================================================
+ * 3d. ESP32 LINK  (Wi-Fi + flight log; the drone flies without it)
+ * ========================================================================== */
+
+#define PF_ESP_WAIT_MS              2000U
+
+static preflight_status_t check_esp(void)
+{
+    pr("\r\n[3d] ESP32 link\r\n");
+
+    if (!ESP_LINK_FITTED)
+    {
+        pr_result("ESP32 off (no port in board/ports.h)", PREFLIGHT_SKIP, "");
+        return PREFLIGHT_SKIP;
+    }
+    if (PORT_ESP_I2C == PORT_NONE)
+    {
+        pr_result("ESP32 on UART" PORT_TEXT(PORT_ESP_UART), PREFLIGHT_SKIP,
+                  "port open; this check cannot tell if it answers");
+        return PREFLIGHT_SKIP;
+    }
+
+    uint32_t start = now_ms();
+    while (!esp_link_up() && !elapsed(start, PF_ESP_WAIT_MS))
+    {
+    }
+    if (!esp_link_up())
+    {
+        pr_result("ESP32 on I2C" PORT_TEXT(PORT_ESP_I2C), PREFLIGHT_WARN,
+                  "no answer: no Wi-Fi data and no flight log (check SDA, SCL, power, GND)");
+        return PREFLIGHT_WARN;
+    }
+    pr_result("ESP32 on I2C" PORT_TEXT(PORT_ESP_I2C), PREFLIGHT_PASS, "connected");
+    return PREFLIGHT_PASS;
+}
+
+/* ============================================================================
  * 4. RECEIVER
  * ========================================================================== */
 
@@ -968,6 +1005,7 @@ void preflight_print_summary(const preflight_result_t *r)
     pr_result("Barometer  ", r->baro, "");
     pr_result("GPS        ", r->gps, "");
     pr_result("Compass    ", r->compass, "");
+    pr_result("ESP32 link ", r->esp, "");
     pr_result("Receiver   ", r->rc, "");
     pr_result("Sticks     ", r->sticks, "");
     pr_result("Motor test ", r->motors, "");
@@ -1025,6 +1063,7 @@ void preflight_run(preflight_result_t *r)
     r->baro = check_baro();
     r->gps  = check_gps();
     r->compass = check_compass();
+    r->esp  = check_esp();
     report(3U, r->baro, EV_INFO);   /* does not block flight: WARN/FAIL -> warning */
 
     step(4U, r);
