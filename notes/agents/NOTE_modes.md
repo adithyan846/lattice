@@ -84,7 +84,9 @@ Sticks centred: roll and pitch within 3 deg. Without radio they count as centred
 
 | Event | Result |
 |---|---|
-| CH8 on | RTL. Off again: MISSION if CH7 is on, else CH6 |
+| CH8 on | RTL |
+| CH8 off while RTL flies | CH6. **Never the mission:** CH7 still on is **used up**, warning `LEFT_ON` |
+| ... and the CH6 mode is not available | POS_HOLD; touching the ground: LAND, to finish the landing. Warning `REFUSED` |
 | CH7 on | MISSION. Off again: CH6 |
 | CH6 moved while CH7 or CH8 flies | nothing: they are above it. A **stick** gives STABILISE at once |
 | Mode not available | stays in the present mode, warning `REFUSED`; the switch is **used up** |
@@ -93,6 +95,7 @@ Sticks centred: roll and pitch within 3 deg. Without radio they count as centred
 
 **Used up** means: it counts as off until it really was off for 0.1 s. Until then the lower
 switches work, and the warning is `LEFT_ON`. So a mission never restarts by itself.
+If RTL was refused, the mission was never interrupted and goes on when CH8 goes off.
 RTL is an exception in one point: while RTL flies and CH8 is on, CH6 and CH7 stay below it.
 If a switch waits for centred sticks and is refused after all, a lower switch that was moved
 meanwhile gets its turn.
@@ -126,16 +129,18 @@ The **warning** is always on. Switch the action on only after logs show no false
 2. **Radio or GPS lost while landing: it goes on landing.**
 3. **Abort without a barometer: FAILSAFE_DESCENT.** That blind descent is being changed on
    `agent/rc-failsafe` so that it must not climb, see section 7. A stick takes over.
+4. **RTL switched off with CH7 still on: no mission.** CH6 decides. CH7 must go off and on.
 
 **Mine, please check:**
-4. **GPS lost in RTL with the radio back, nobody at the sticks: ALT_HOLD**, as you wrote. It
+5. **GPS lost in RTL with the radio back, nobody at the sticks: ALT_HOLD**, as you wrote. It
    then hovers and drifts until somebody acts (warning `TAKE_OVER`).
-5. **0.5 s wait** for a returned radio, against switching back and forth on a bad link.
-6. A stick gives STABILISE, not ALT_HOLD, as in nav. The pilot then also has the height.
-7. **RTL switched off with CH7 still on: the mission goes on**, as your priority says. Not after
-   a failsafe.
-8. **RTL by switch also works out of LAND and FAILSAFE_DESCENT.** A command from the ground cannot.
-9. Switches moved while the radio was away: CH6, and CH7 or CH8 switched *off*, count 0.5 s after
+6. **0.5 s wait** for a returned radio, against switching back and forth on a bad link.
+7. A stick gives STABILISE, not ALT_HOLD, as in nav. The pilot then also has the height.
+8. **RTL switched off and the CH6 mode not available:** what is safest? RTL needs position and
+   height, so POS_HOLD is possible in the air. Only ground contact rules it out; then LAND, not
+   STABILISE, which would give the pilot the throttle while the drone touches the ground.
+9. **RTL by switch also works out of LAND and FAILSAFE_DESCENT.** A command from the ground cannot.
+10. Switches moved while the radio was away: CH6, and CH7 or CH8 switched *off*, count 0.5 s after
    it returns. Switched *on* does not count.
 
 ## 4. The three most important lines of code
@@ -161,14 +166,15 @@ Only a *new* command counts. Otherwise a stuck abort button would lock the pilot
 - Switches, found by the tests: a stick moved within the first 0.1 s of a flip used the switch
   up, and RTL never came. Found by reading: CH6 and CH7 moved together, MISSION refused, and
   the move of CH6 was lost, even to STABILISE.
+- My first version went on with the mission when RTL was switched off. You did not want that.
 - Of 46 bugs planted in the switch module 6 were not noticed at first: 2 were in code that did
   nothing (removed), for 4 I added tests.
 
 ## 6. Tested (laptop only)
 `make clean && make && make test-host` (run as parallel jobs): all pass. 35 warnings before and
 after, none in the new files. RAM 168,544 B before **and** after: nothing calls the module, so the
-linker drops it. Connected: about 4.7 KB for the modes and
-2.8 KB for the switches, and 208 B of state. No float, no division.
+linker drops it. Connected: about 4.8 KB for the modes and
+2.9 KB for the switches, and 208 B of state. No float, no division.
 
 `test_modes`, 7 s, with the memory and overflow checks on:
 - **Every input in every situation: 157,286,400 single steps, 0 rule broken.** All 12 on/off
@@ -183,20 +189,21 @@ linker drops it. Connected: about 4.7 KB for the modes and
   flight. The radio flickering as well: at most 3 in any second.
 - The complete list of mode changes is compared with a table: none extra, none missing.
 - 54 deliberate bugs in `modes.c`: all noticed (before RTL became a switch position; not repeated,
-  4 new ones for that change were).
+  8 new ones for the changes since then were).
 
 `test_mode_switch`, 7 s: channel values in, flight mode out, both real modules together.
 - **Any three switch moves in a row:** 27,648 sequences: all 12 positions of CH6, CH7, CH8, with
   altitude, position, home and mission each there or not. The mode is the expected one every time.
 - **Failsafe:** 5,184 cases: all positions before, during and after losing radio, GPS or barometer.
   No mission starts without CH7 off and on again.
+- **RTL switched off with CH7 on:** every CH6 position, CH7 switched on before RTL or during it.
 - **Arming:** all 24 positions with CH5, for 8 channels, 6 channels and a 2-position CH6.
 - Channel values from 0 to 4095, other channels and directions, 15 wrong settings refused.
 - **Motor test:** for every setting tried that is accepted, arming is only possible with CH6 at or
   below 1500.
-- 100 random flights of 100 s with noise, bad values and failing sensors: 136 missions, all
+- 100 random flights of 100 s with noise, bad values and failing sensors: 116 missions, all
   asked for.
-- 45 deliberate bugs: all noticed.
+- 52 deliberate bugs: all noticed.
 
 What the proof does **not** cover: whether the inputs are true, whether the part that flies the
 mode does it well, and the wiring. Tilt, LOW and UNKNOWN battery and the two optional rules have single tests.
