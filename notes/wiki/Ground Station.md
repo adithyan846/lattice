@@ -15,7 +15,7 @@ created: 2026-12-18
 ```mermaid
 flowchart LR
   subgraph Drone
-    ARIES[ARIES v3<br/>tune_link] -- UART2 250000 --> ESP[ESP32<br/>Wi-Fi AP + logger]
+    ARIES[ARIES v3<br/>tune_link] -- I2C1 400 kHz --> ESP[ESP32<br/>Wi-Fi AP + logger]
     ARIES -- SPI3 --> FL[(AT25SF161<br/>params A/B)]
     ESP --> FS[(LittleFS<br/>.ltl logs)]
   end
@@ -25,10 +25,15 @@ flowchart LR
 ```
 
 - **tune_link** (`app/src/tune_link.c`, protocol v2 in `tune_link.h`) serves
-  two ports at once: UART2 (ESP32) always gets heartbeats + events, UART0
+  two ports at once: the ESP32 always gets heartbeats + events, UART0
   (USB) only while the app talks there. Replies go to the asking port; each
   port has its own sample rate (USB ≤ 100 Hz).
-- **ESP32** (`tools/tuner/lattice_esp32`, v1.1): at power-on joins the user's
+- **esp_link** (`app/src/esp_link.c`, packets in `esp_link.h`) carries those
+  bytes to the ESP32 over the port set in `board/ports.h`. On I2C the ARIES is
+  the master and the transfer runs in the loop's idle time
+  (`platform/thejas32/i2c_async.c`). Packets have a CRC and are repeated until
+  acknowledged, because the ESP32 hears nothing while it writes its flash.
+- **ESP32** (`tools/tuner/lattice_esp32`, v1.3): at power-on joins the user's
   2.4 GHz Wi-Fi/phone hotspot from the uncommitted `wifi_secrets.h` (station
   mode, mDNS name `lattice-drone.local`), so the laptop keeps internet. If that
   network is absent for 15 s it falls back to its own AP `Lattice-Drone`
