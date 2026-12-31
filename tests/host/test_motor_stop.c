@@ -106,7 +106,7 @@ static imu_mode_t imu_mode;
 static uint32_t   hangs, driven_max_ms;
 static uint32_t   hangs_left;                   /* then the IMU is good again */
 static bool       hang_ends_well;               /* the hung read succeeds late */
-static bool       stale_off;                    /* the frame kept says switch OFF */
+static bool       stale_off;                    /* the frames kept say switch OFF */
 static uint16_t   g_throttle = 1000, g_aux1 = 1000;
 
 static void send_rc(void);
@@ -128,10 +128,11 @@ int imu_update(void)
         fake_time_advance_ms(1);
     }
     pw_locked = true;
-    uint16_t aux1 = g_aux1;                     /* the ring buffer kept an old frame */
+    uint16_t aux1 = g_aux1;                     /* the ring buffer kept old frames */
     if (stale_off)
         g_aux1 = 1000;
-    send_rc();
+    for (int i = 0; i < 8; i++)                 /* 256 bytes: read over several passes */
+        send_rc();
     g_aux1 = aux1;
     if (--hangs_left == 0U)
         imu_mode = IMU_GOOD;
@@ -313,8 +314,8 @@ static void hang(uint32_t reads)
  * throttle at the bottom, a direct motor command, or a flip with throttle up. */
 static void check_stays_off(void)
 {
-    static const uint16_t THR[2] = { 1300, 1000 };
-    for (int i = 0; i < 2; i++)
+    static const uint16_t THR[3] = { 1000, 1300, 1000 };
+    for (int i = 0; i < 3; i++)
     {
         g_throttle = THR[i];
         fly(3500, true);                        /* a failsafe has recovered by then */
