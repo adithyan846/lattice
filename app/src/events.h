@@ -92,8 +92,8 @@ typedef enum
     EV_ARM_NO_IMU,
     EV_ARM_ESC,
     EV_ARM_OTHER,
-    /* 7 is used on another branch */
-    EV_ARM_UNSETTLED = 8,   /* estimate over 3 deg from the accelerometer angle */
+    EV_ARM_NO_BARO,         /* 7, see ORCH_ARM_NEEDS_BARO                       */
+    EV_ARM_UNSETTLED,       /* estimate over 3 deg from the accelerometer angle */
     EV_ARM_NOT_1G,          /* accelerometer not near 1 g                       */
     EV_ARM_GYRO_CAL,        /* gyro calibration failed: keep still and restart  */
 } ev_arm_reason_t;

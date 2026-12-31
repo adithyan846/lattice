@@ -202,6 +202,7 @@ SEVERITY = ["info", "notice", "warning", "error", "CRITICAL"]
 ARM_REASON = {1: "not ready (calibrating or failsafe)", 2: "throttle not at zero",
               3: "tilted more than 25°, put it on level ground", 4: "IMU not ready",
               5: "ESC not ready", 6: "other",
+              7: "barometer not working: fix it, then arm switch OFF and ON",
               8: "roll/pitch estimate over 3° from the accelerometer - keep still 10 s, then try again",
               9: "accelerometer not near 1 g - keep still; if it stays, check the IMU",
               10: "gyro calibration failed - keep still and restart"}

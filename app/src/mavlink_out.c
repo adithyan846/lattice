@@ -182,7 +182,8 @@ static void event_text(const event_t *e, text_t *t)
         { "Starting", "Calibrating gyro", "Disarmed", "ARMED", "FAILSAFE: motors stopped" };
     static const char *const refused[] =
         { NULL, "not disarmed", "throttle not at zero", "tilted", "IMU not ready",
-          "ESC not ready", "other" };
+          "ESC not ready", "other", "barometer not working",
+          "attitude not settled", "not near 1 g", "gyro calibration failed" };
     static const char *const check[] =
         { NULL, "ESC", "IMU", "barometer", "receiver", "sticks", "motors" };
     static const char *const result[] = { "skipped", "pass", "WARN", "FAIL" };

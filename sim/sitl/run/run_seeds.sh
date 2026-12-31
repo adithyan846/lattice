@@ -7,7 +7,7 @@
 n=${1:-50}
 jobs=$(( ($(nproc) + 1) / 2 ))
 for s in linklost linklost_baro linkback_on linkback_off linklost_fsframes \
-         linklost_stuckbaro linklost_tilted linklost_climb linklost_climb_baro \
+         linklost_stuckbaro linklost_tilted linklost_tilt30 linklost_climb linklost_climb_baro \
          linklost_althold linklost_twice linklost_imu \
          linklost_turn10_right linklost_turn10_left \
          linklost_turn30_right linklost_turn30_left; do

@@ -183,7 +183,8 @@ freertos-thejas32/  VEGA BSP and FreeRTOS port (git submodule)
 
 Tracked on GitHub: <https://github.com/adithyan846/lattice/issues>. The main ones for v1:
 
-- Receiver loss in flight now starts a level, controlled descent instead of a fall. This is **tested in the simulator only, not yet flown**; without a working barometer the landing is hard ([#5](https://github.com/adithyan846/lattice/issues/5))
+- Receiver loss in flight now starts a level, controlled descent instead of a fall. This is **tested in the simulator only, not yet flown**; if the barometer fails in flight the landing is hard: about 6 m/s from 5 m ([#5](https://github.com/adithyan846/lattice/issues/5))
+- The drone **refuses to arm without a working barometer**. The app and the console say why; the transmitter shows nothing. To allow it anyway: `make clean && make EXTRA_CFLAGS=-DORCH_ARM_NEEDS_BARO=0`
 - Flight logs can have 2–3 s gaps; the ESP32's log storage fills up ([#2](https://github.com/adithyan846/lattice/issues/2), [#3](https://github.com/adithyan846/lattice/issues/3))
 - No authentication on the Wi-Fi tuning commands ([#6](https://github.com/adithyan846/lattice/issues/6))
 - The barometer is read but not used for control (no altitude hold)

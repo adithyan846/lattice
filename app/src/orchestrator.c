@@ -626,6 +626,8 @@ static void set_state(orchestrator_state_t state)
         console_print("[ORCH] ERROR: ESC disarm failed\r\n");
 }
 
+static bool alt_hold_baro_fresh(uint32_t now);
+
 static void arm_refused(ev_arm_reason_t reason, const char *why)
 {
     g_orch.arm_request = false;
@@ -697,6 +699,12 @@ void orchestrator_request_arm(bool arm)
     if (roll > ORCH_ARM_MAX_TILT_DEG || pitch > ORCH_ARM_MAX_TILT_DEG)
     {
         arm_refused(EV_ARM_TILTED, "tilted more than 25 deg - put it on level ground");
+        return;
+    }
+
+    if (ORCH_ARM_NEEDS_BARO && !alt_hold_baro_fresh(hal_time_us()))
+    {
+        arm_refused(EV_ARM_NO_BARO, "barometer not working - fix it, then switch OFF and ON");
         return;
     }
 
@@ -1551,6 +1559,7 @@ static void fs_service(uint32_t now)
         .vel_i = g_orch.alt_hold_cfg.vel_i,
         .roll_deg = level_roll(),
         .pitch_deg = level_pitch(),
+        .accel_is_body = true,
         .throttle = g_orch.state == ORCH_STATE_ARMED ? throttle_in_use() : 0,
         .altitude_cm = alt_hold_altitude_cm(&g_orch.alt_hold),
     };

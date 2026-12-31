@@ -47,11 +47,17 @@ bool imu_get_latest(imu_data_t *d)
     d->valid = true;
     return true;
 }
-int barometer_init(void)                        { return -1; }
-int barometer_update(void)                      { return -1; }
-int barometer_start_continuous(void)            { return -1; }
-int barometer_poll(void)                        { return -1; }
-bool barometer_get_latest(barometer_data_t *d)  { (void)d; return false; }
+int barometer_init(void)                        { return 0; }     /* no arming without one */
+int barometer_update(void)                      { return 0; }
+int barometer_start_continuous(void)            { return 0; }
+int barometer_poll(void)                        { return 0; }
+bool barometer_get_latest(barometer_data_t *d)
+{
+    memset(d, 0, sizeof(*d));
+    d->timestamp_ms = (uint32_t)hal_time_ms();
+    d->valid = true;
+    return true;
+}
 uint8_t bmp280_last_chip_id(void)               { return 0; }
 bool bmp280_is_bme280(void)                     { return false; }
 int compass_init(void)                          { return COMPASS_ERR_NOT_FOUND; }

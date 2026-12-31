@@ -58,12 +58,24 @@ def test_althold_event_text():
     assert "aborted" in aborted.text() and "barometer" in aborted.text().lower()
 
 
+def test_arm_refused_event_text():
+    def text(aux):
+        return tp.decode(tp.EVENT, ls.event(1000, 1, 2, 4, aux, 0)[4:-2]).text()
+    assert text(7).startswith("Arming refused") and "barometer" in text(7)
+    assert all(tp.ARM_REASON[i] in text(i) for i in range(1, 8))    # every reason has words
+
+
 def test_signal_loss_event_text():
     def text(code, aux, value=0):
         return tp.decode(tp.EVENT, ls.event(1000, 1, 2, code, aux, value)[4:-2]).text()
     assert "motors stopped" in text(5, 1)
     assert "descending" in text(5, 2) and "stopped" not in text(5, 2)
     assert "touchdown" in text(27, 5, 12) and "12 cm" in text(27, 5, 12)
+    assert "no data, last good data 501 ms" in text(5, 2, 501)
+    assert "receiver reported no signal, last good data 107 ms" in text(5, 2, -107)
+    assert text(5, 2).endswith("descending") and text(6, 0).endswith("back")    # older logs
+    assert "after 640 ms (no data), loss number 2 " in text(6, 2, 640)
+    assert "after 210 ms (receiver reported no signal), loss number 1 " in text(6, 1, -210)
     assert all("aux" not in text(27, aux) for aux in range(9))    # every code has words
 
 

@@ -34,6 +34,14 @@ typedef enum
     ORCH_STATE_FAILSAFE,       /* sensor failure, motors at 1000 us      */
 } orchestrator_state_t;
 
+/* 1: refuse to arm without fresh barometer data, because after a lost radio link
+ * the drone would come down blind and hit the ground hard.
+ * 0: allow it.  Build with:  make clean && make EXTRA_CFLAGS=-DORCH_ARM_NEEDS_BARO=0
+ * Checked only when arming; it never stops a drone that is flying. */
+#ifndef ORCH_ARM_NEEDS_BARO
+#define ORCH_ARM_NEEDS_BARO     1
+#endif
+
 /*
  * Initialise every subsystem.  ESC outputs are driven to 1000 us before any
  * slow sensor work.  Sensor failures are logged and retried by the loop; the
