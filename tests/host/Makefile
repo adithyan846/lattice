@@ -50,6 +50,8 @@ SRC_test_rc_loss     := $(ROOT)/app/src/orchestrator.c $(ROOT)/app/src/events.c 
                         $(ROOT)/control/angle.c $(ROOT)/control/attitude.c \
                         $(ROOT)/control/gyro_cal.c $(ROOT)/control/mixer.c \
                         $(ROOT)/control/pid.c $(FAKE_HAL) $(CONTROL)
+# when arming and level calibration are refused, same loop with a movable IMU
+SRC_test_arm_checks  := $(SRC_test_rc_loss)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
 # motors against prints and a hung IMU; esc.c and pwm.c are included by the test
 SRC_test_motor_stop  := $(filter-out %/esc.c,$(SRC_test_rc_loss))
@@ -63,7 +65,8 @@ DEF_test_flight_compass := -I$(ROOT)/devices/ist8310 -I$(ROOT)/devices/qmc5883l 
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
          test_preflight_uart2 test_esp_link test_flight_i2c \
-         test_pid test_attitude test_ibus test_rc_loss test_esc test_flight_compass test_motor_stop
+         test_pid test_attitude test_ibus test_rc_loss test_esc test_flight_compass test_motor_stop \
+         test_arm_checks
 
 .PHONY: all run clean
 all: run

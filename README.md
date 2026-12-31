@@ -29,7 +29,7 @@ Lattice flies an F450 quadcopter from an ARIES v3 board: a fixed-rate 500 Hz con
 - Fixed-point maths throughout (Q16.16, Q4.28 gains); no floating point in the loop
 - I-term hold until takeoff throttle, gyro and D-term low-pass filters, level trim and level calibration
 - Pre-flight self test on every power-up: ESC outputs, IMU, barometer, receiver, stick check, optional motor test
-- Arming only by an off → on switch flip, disarmed, throttle at zero, tilt under 25°
+- Arming only by an off → on switch flip, disarmed, throttle at zero, tilt under 25°, gyro calibrated, and roll/pitch estimate within 3° of an accelerometer reading near 1 g
 - ESC hang guard: if the firmware stops writing, the PWM pulses end within ~200 ms and the ESCs stop the motors. The motors then stay off: the drone disarms, and only the arm switch moved off and then on again, with throttle at zero and the other arming checks passing, starts them again ("motor guard" event)
 - FlySky iBUS receiver with failsafe-frame detection (lost signal never reads as throttle up or armed)
 - Parameters saved in the last 8 KB of the boot flash: two copies, CRC-32, power-cut safe, writes outside that area refused by the driver

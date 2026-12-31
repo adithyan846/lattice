@@ -56,7 +56,7 @@ typedef enum
     EV_PARAMS_LOADED,       /* value: values loaded, aux: names skipped                         */
     EV_PARAMS_ERASED,
     EV_PARAMS_RESET,        /* back to firmware defaults (RAM)                                  */
-    EV_LEVEL_CAL,           /* aux: 0 ok, 5 moved, 6 tilted, 8 aborted                          */
+    EV_LEVEL_CAL,           /* aux: 0 ok, 5 moved, 6 tilted, 8 aborted, or ev_level_refused_t   */
     EV_LINK_DROPS,          /* value: samples the link could not send (max 1 per 5 s)           */
     EV_GYRO_CAL,            /* aux: 1 if noisy (bias left at 0)                                 */
     EV_SAVE_FAILED,         /* value: flash error                                               */
@@ -75,7 +75,18 @@ typedef enum
     EV_ARM_NO_IMU,
     EV_ARM_ESC,
     EV_ARM_OTHER,
+    /* 7 is used on another branch */
+    EV_ARM_UNSETTLED = 8,   /* estimate over 3 deg from the accelerometer angle */
+    EV_ARM_NOT_1G,          /* accelerometer not near 1 g                       */
+    EV_ARM_GYRO_CAL,        /* gyro calibration failed: keep still and restart  */
 } ev_arm_reason_t;
+
+/* Level calibration not started; also the ACK status of LEVEL_CAL (tune_link.h) */
+typedef enum
+{
+    EV_LEVEL_UNSETTLED = 12,
+    EV_LEVEL_NOT_1G,
+} ev_level_refused_t;
 
 typedef struct
 {

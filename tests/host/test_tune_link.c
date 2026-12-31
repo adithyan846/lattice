@@ -209,6 +209,23 @@ static void test_param_set_and_event(void)
     g_fake_orch.state = ORCH_STATE_DISARMED;
 }
 
+/* Why a level calibration did not start reaches the app as the ACK status. */
+static void test_level_refusals(void)
+{
+    static const int RET[4]        = { 0, -2, -3, -4 };
+    static const uint8_t STATUS[4] = { 0, 7, 12, 13 };
+    for (int i = 0; i < 4; i++)
+    {
+        g_fake_orch.level_refusal = RET[i];
+        h_send(UART_ESP, C_LEVEL, NULL, 0);
+        h_pump(5);
+        int n = h_frames(UART_ESP, F, 400, NULL);
+        const frame_t *a = h_find_ack(F, n, C_LEVEL);
+        CHECK(a && a->p[1] == STATUS[i]);
+    }
+    g_fake_orch.level_refusal = 0;
+}
+
 static void test_bad_frame_ignored(void)
 {
     uint8_t f[16];
@@ -326,6 +343,7 @@ int main(void)
     RUN(test_running_heartbeat);
     RUN(test_param_list);
     RUN(test_param_set_and_event);
+    RUN(test_level_refusals);
     RUN(test_bad_frame_ignored);
     RUN(test_stream);
     RUN(test_save_over_link);

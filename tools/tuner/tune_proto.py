@@ -53,7 +53,9 @@ ACK_STATUS = {0: "ok", 1: "unknown param", 2: "disarm first",
               0xFF: "bad value"}
 LEVEL_STATUS = {0: "done", 2: "disarm first", 4: ACK_STATUS[4],
                 5: "the drone moved - keep it still", 6: "tilted more than 10° - not a level surface",
-                7: "IMU not ready", 8: "stopped: the drone was armed"}
+                7: "IMU not ready", 8: "stopped: the drone was armed",
+                12: "roll/pitch estimate not settled - keep still 10 s, then try again",
+                13: "accelerometer not near 1 g - keep still; if it stays, check the IMU"}
 SELFTEST_FAILS = [(0x01, "ESC"), (0x02, "IMU"), (0x04, "Barometer"), (0x08, "Receiver")]
 PARAM_F_ARMED_OK = 0x01
 
@@ -198,10 +200,13 @@ class Param:
 SEVERITY = ["info", "notice", "warning", "error", "CRITICAL"]
 ARM_REASON = {1: "not ready (calibrating or failsafe)", 2: "throttle not at zero",
               3: "tilted more than 25°, put it on level ground", 4: "IMU not ready",
-              5: "ESC not ready", 6: "other"}
+              5: "ESC not ready", 6: "other",
+              8: "roll/pitch estimate over 3° from the accelerometer - keep still 10 s, then try again",
+              9: "accelerometer not near 1 g - keep still; if it stays, check the IMU",
+              10: "gyro calibration failed - keep still and restart"}
 STATE_NAMES = {i: n for i, n in enumerate(STATES)}
 LEVEL_RESULT = {0: "done", 5: "failed: the drone moved", 6: "failed: tilted more than 10°",
-                8: "stopped: armed"}
+                8: "stopped: armed", 12: f"refused: {LEVEL_STATUS[12]}", 13: f"refused: {LEVEL_STATUS[13]}"}
 
 
 def _fails(mask):

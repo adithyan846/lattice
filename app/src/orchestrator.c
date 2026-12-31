@@ -135,6 +135,12 @@
  * makes the angle loop lean the drone into the take-off. */
 #define ORCH_ARM_MAX_TILT_DEG       F16(25.0)
 
+/* Refuse to arm, and to start a level calibration, while the estimated roll or
+ * pitch is further than this from the accelerometer angle.  The estimate follows
+ * the accelerometer slowly (ORCH_ATT_ALPHA, 4 s), so it can still be wrong for
+ * some seconds after the drone was moved or the IMU restarted. */
+#define ORCH_ATT_MAX_ERROR_DEG      F16(3.0)
+
 #define ORCH_YAW_KP                 PID_GAIN(0.0016)
 #define ORCH_YAW_KI                 PID_GAIN(0.00016)
 #define ORCH_YAW_KD                 PID_GAIN(0.0)
@@ -157,8 +163,8 @@
  * 0.20 at 19% throttle.  The I-terms stay at zero until the throttle first
  * reaches this level after arming (or after dropping below
  * ORCH_LOW_THROTTLE, e.g. on landing).  Must stay below hover throttle.
- * Tunable: ITERM_TAKEOFF. */
-#define ORCH_ITERM_TAKEOFF_THR      F16(0.25)
+ * Was 0.25.  Tunable: ITERM_TAKEOFF - a value saved on the board wins. */
+#define ORCH_ITERM_TAKEOFF_THR      F16(0.50)
 
 /* Level trim: subtracted from the estimated roll/pitch everywhere (angle loop,
  * arm tilt check, telemetry).  Measured by the level calibration below, or
@@ -424,9 +430,21 @@ static void reset_pids(void);
 static fix16_t level_roll(void);
 static fix16_t level_pitch(void);
 
+typedef enum { ATT_OK = 0, ATT_UNSETTLED, ATT_NOT_1G } att_check_t;
+static att_check_t attitude_check(void);
+
+#define ATT_UNSETTLED_TEXT  "roll/pitch estimate not settled (over 3 deg from the accelerometer)" \
+                            " - keep still 10 s, then try again"
+#define ATT_NOT_1G_TEXT     "accelerometer not near 1 g - keep still; if it stays, check the IMU"
+
 static bool time_reached(uint32_t now, uint32_t deadline)
 {
     return (int32_t)(now - deadline) >= 0;
+}
+
+static fix16_t abs_fix16(fix16_t v)
+{
+    return v < 0 ? -v : v;
 }
 
 static fix16_t clamp_fix16(fix16_t value, fix16_t minimum, fix16_t maximum)
@@ -606,9 +624,26 @@ void orchestrator_request_arm(bool arm)
         return;
     }
 
+    if (g_orch.gyro_cal[0].failed || g_orch.gyro_cal[1].failed || g_orch.gyro_cal[2].failed)
+    {
+        arm_refused(EV_ARM_GYRO_CAL, "gyro calibration failed - keep still and restart");
+        return;
+    }
+
     if (g_orch.throttle > 0)
     {
         arm_refused(EV_ARM_THROTTLE_UP, "throttle must be zero");
+        return;
+    }
+
+    /* Before the tilt check, which relies on the estimate. */
+    att_check_t att = attitude_check();
+    if (att != ATT_OK)
+    {
+        if (att == ATT_NOT_1G)
+            arm_refused(EV_ARM_NOT_1G, ATT_NOT_1G_TEXT);
+        else
+            arm_refused(EV_ARM_UNSETTLED, ATT_UNSETTLED_TEXT);
         return;
     }
 
@@ -699,6 +734,31 @@ static fix16_t level_roll(void)
 static fix16_t level_pitch(void)
 {
     return fix16_sub(g_orch.attitude.pitch, g_orch.trim_pitch);
+}
+
+/* Can the attitude estimate be trusted?  Compares it (without level trim) with
+ * the angle of the filtered accelerometer, same formulas as attitude_update().
+ * "Near 1 g" is that filter's own window, 0.9 to 1.1 g. */
+static att_check_t attitude_check(void)
+{
+    const attitude_t *a = &g_orch.attitude;
+
+    if (!a->acc_lpf_primed)
+        return ATT_UNSETTLED;               /* no control update yet */
+    if (!a->acc_used)
+        return ATT_NOT_1G;
+
+    fix16_t ax = a->acc_lpf[0].state;
+    fix16_t ay = a->acc_lpf[1].state;
+    fix16_t az = a->acc_lpf[2].state;
+    fix16_t yz = fix16_sqrt(fix16_add(fix16_mul(ay, ay), fix16_mul(az, az)));
+    fix16_t roll_acc  = fix16_atan2(fix16_sub(0, ay), fix16_sub(0, az));
+    fix16_t pitch_acc = fix16_atan2(ax, yz);
+
+    if (abs_fix16(fix16_sub(a->roll,  roll_acc))  > ORCH_ATT_MAX_ERROR_DEG ||
+        abs_fix16(fix16_sub(a->pitch, pitch_acc)) > ORCH_ATT_MAX_ERROR_DEG)
+        return ATT_UNSETTLED;
+    return ATT_OK;
 }
 
 static pid_ctrl_t *rate_pid(orch_axis_t axis)
@@ -817,11 +877,6 @@ static void gyro_calibration_feed(void)
 /* ============================================================================
  * LEVEL CALIBRATION
  * ========================================================================== */
-
-static fix16_t abs_fix16(fix16_t v)
-{
-    return v < 0 ? -v : v;
-}
 
 static void level_cal_finish(orchestrator_level_result_t result)
 {
@@ -1968,6 +2023,19 @@ int orchestrator_level_cal_start(void)
         return -1;
     if (!g_orch.imu_ok)
         return -2;
+
+    /* The event tells a pilot who used the sticks; the app also gets the ACK. */
+    att_check_t att = attitude_check();
+    if (att != ATT_OK)
+    {
+        bool not_1g = att == ATT_NOT_1G;
+        events_post(EV_WARNING, EV_LEVEL_CAL,
+                    not_1g ? EV_LEVEL_NOT_1G : EV_LEVEL_UNSETTLED, 0);
+        console_print("[ORCH] level calibration refused: ");
+        console_print(not_1g ? ATT_NOT_1G_TEXT : ATT_UNSETTLED_TEXT);
+        console_print("\r\n");
+        return not_1g ? -4 : -3;
+    }
 
     g_orch.level_active = true;
     g_orch.level_n = 0;

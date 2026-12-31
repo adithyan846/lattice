@@ -27,6 +27,7 @@
 #define C_LIST      0x82
 #define C_SET       0x84
 #define C_STREAM    0x85
+#define C_LEVEL     0x87
 #define C_SAVE      0x88
 #define C_STORE_GET 0x8B
 #define C_EVENTS    0x8C

@@ -79,7 +79,9 @@
  *   0x91 FLASH_READ u32 addr, u8 n  -> 0x21: u32 addr, i8 ret, u8 n, data
  *        (n <= 48, read-only); armed: both get ACK 2 instead
  *   0x87 LEVEL_CAL                  -> ACK id 0 (status 0 started, 2 armed,
- *                                      7 IMU not ready); about 1 s later ACK
+ *                                      7 IMU not ready, 12 attitude not
+ *                                      settled, 13 accelerometer not near
+ *                                      1 g); about 1 s later ACK
  *                                      id 1 with the result (0 ok, 5 moved,
  *                                      6 tilted > 10 deg, 8 aborted) and, if
  *                                      ok, PARAM ACC_TRIM_ROLL / _PITCH.

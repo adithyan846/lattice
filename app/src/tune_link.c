@@ -634,7 +634,11 @@ static void handle_frame(uint8_t type, const uint8_t *p, uint8_t len)
         int r = orchestrator_level_cal_start();
         if (r == 0)
             g.level_port = g.reply;
-        (void)send_ack(type, r == 0 ? 0U : (r == -1 ? (uint8_t)PARAM_ERR_ARMED : TL_LEVEL_NO_IMU), 0);
+        uint8_t status = (r == 0)  ? 0U :
+                         (r == -1) ? (uint8_t)PARAM_ERR_ARMED :
+                         (r == -3) ? (uint8_t)EV_LEVEL_UNSETTLED :
+                         (r == -4) ? (uint8_t)EV_LEVEL_NOT_1G : TL_LEVEL_NO_IMU;
+        (void)send_ack(type, status, 0);
         break;
     }
 

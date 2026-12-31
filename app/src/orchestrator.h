@@ -165,7 +165,8 @@ typedef enum
 } orchestrator_level_result_t;
 
 /* Level calibration: 1 s average of the attitude, disarmed, still, within
- * 10 deg of level.  0 = started, -1 = not disarmed, -2 = IMU not ready.
+ * 10 deg of level.  0 = started, -1 = not disarmed, -2 = IMU not ready,
+ * -3 = attitude estimate not settled, -4 = accelerometer not near 1 g.
  * Also started by the sticks (see orchestrator.c). */
 int  orchestrator_level_cal_start(void);
 bool orchestrator_level_cal_active(void);
