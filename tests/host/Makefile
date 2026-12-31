@@ -21,7 +21,8 @@ CONTROL   := $(ROOT)/control/fix16.c $(ROOT)/control/filter.c
 FLIGHT    := $(ROOT)/app/src/orchestrator.c $(ROOT)/control/angle.c \
              $(ROOT)/control/attitude.c $(ROOT)/control/gyro_cal.c \
              $(ROOT)/control/mixer.c $(ROOT)/control/pid.c \
-             $(ROOT)/control/alt_hold.c $(ROOT)/control/fs_descent.c
+             $(ROOT)/control/alt_hold.c $(ROOT)/control/fs_descent.c \
+             $(ROOT)/control/heading.c
 
 # test name -> sources under test (+ fakes)
 SRC_test_events      := $(ROOT)/app/src/events.c $(FAKE_HAL)
@@ -50,6 +51,7 @@ SRC_test_flight_i2c  := $(SRC_test_preflight_uart2)
 SRC_test_attitude    := $(ROOT)/control/attitude.c $(CONTROL)
 SRC_test_alt_hold    := $(ROOT)/control/alt_hold.c $(CONTROL)
 SRC_test_fs_descent  := $(ROOT)/control/fs_descent.c $(CONTROL)
+SRC_test_heading     := $(ROOT)/control/heading.c $(CONTROL)
 SRC_test_pos_est     := $(ROOT)/control/pos_est.c $(ROOT)/control/attitude.c $(CONTROL)
 SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
 # runs the real flight loop with a fake receiver
@@ -71,7 +73,7 @@ DEF_test_flight_compass := -I$(ROOT)/devices/ist8310 -I$(ROOT)/devices/qmc5883l 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe \
          test_preflight_uart2 test_esp_link test_flight_i2c \
          test_pid test_attitude test_ibus test_rc_loss test_esc test_flight_compass test_motor_stop \
-         test_arm_checks test_alt_hold test_fs_descent test_mavlink test_pos_est
+         test_arm_checks test_alt_hold test_fs_descent test_mavlink test_pos_est test_heading
 
 .PHONY: all build run run-parallel clean
 all: run

@@ -61,6 +61,9 @@ bool barometer_get_latest(barometer_data_t *d)
 }
 int compass_init(void)                          { return COMPASS_ERR_NOT_FOUND; }
 int compass_update(void)                        { return COMPASS_ERR_BUS; }
+bool compass_can_background(void)               { return false; }
+int compass_bg_start(void)                      { return COMPASS_ERR_BUS; }
+int compass_bg_poll(void)                       { return COMPASS_ERR_BUS; }
 bool compass_get_latest(compass_data_t *d)      { (void)d; return false; }
 const char *compass_device_name(void)           { return "none"; }
 bool gps_enabled(void)                          { return false; }

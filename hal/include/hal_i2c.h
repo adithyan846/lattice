@@ -26,11 +26,11 @@ void hal_i2c_set_limit_us(uint32_t us);
 
 /* Background transfer: returns at once, the platform moves the bytes during its
  * busy waits.  Give tx to write or rx to read (at most 16 bytes), the other one
- * NULL; the buffer must stay valid until the end.  One transfer at a time, and
- * do not use the blocking calls above on the same bus meanwhile.
+ * NULL; the buffer must stay valid until the end.  One transfer at a time per bus;
+ * the blocking calls above return -EAGAIN on that bus meanwhile.
  *   start:  0 = started, -EAGAIN = the last one is still running
  *   result: -EAGAIN = running, 0 = done, -ENXIO = no device, -EIO = data
  *           refused, -ETIMEDOUT = bus stuck */
 int hal_i2c_xfer_start(hal_i2c_bus_t bus, uint8_t addr_7bit,
                        const uint8_t *tx, uint8_t *rx, uint32_t len);
-int hal_i2c_xfer_result(void);
+int hal_i2c_xfer_result(hal_i2c_bus_t bus);

@@ -62,6 +62,9 @@ uint8_t bmp280_last_chip_id(void)               { return 0; }
 bool bmp280_is_bme280(void)                     { return false; }
 int compass_init(void)                          { return COMPASS_ERR_NOT_FOUND; }
 int compass_update(void)                        { return COMPASS_ERR_BUS; }
+bool compass_can_background(void)               { return false; }
+int compass_bg_start(void)                      { return COMPASS_ERR_BUS; }
+int compass_bg_poll(void)                       { return COMPASS_ERR_BUS; }
 bool compass_get_latest(compass_data_t *d)      { (void)d; return false; }
 const char *compass_device_name(void)           { return "none"; }
 uint8_t compass_last_device_id(void)            { return 0; }

@@ -9,7 +9,9 @@
 #ifndef THEJAS32_UART_POLL_H
 #define THEJAS32_UART_POLL_H
 
+#include <stdbool.h>
 #include <stdint.h>
+#include "hal_i2c.h"
 #include "hal_uart.h"
 
 void     thejas32_uart_poll(void);
@@ -19,5 +21,8 @@ uint32_t thejas32_uart_rx_dropped(hal_uart_t uart);
 
 /* One step of the background I2C transfer (i2c_async.c); called by the above. */
 void     thejas32_i2c_async_poll(void);
+
+/* A background transfer runs on this bus: the blocking calls leave it alone. */
+bool     thejas32_i2c_async_busy(hal_i2c_bus_t bus);
 
 #endif

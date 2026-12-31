@@ -143,6 +143,9 @@ uint8_t mpu6050_last_who_am_i(void) { return 0xFF; }
 int hal_i2c_init(hal_i2c_bus_t b, uint32_t f) { (void)b; (void)f; return 0; }
 int hal_i2c_deinit(hal_i2c_bus_t b) { (void)b; return 0; }
 void hal_i2c_set_limit_us(uint32_t us) { (void)us; }
+int hal_i2c_xfer_start(hal_i2c_bus_t b, uint8_t a, const uint8_t *t, uint8_t *r, uint32_t n)
+{ (void)b; (void)a; (void)t; (void)r; (void)n; return -1; }
+int hal_i2c_xfer_result(hal_i2c_bus_t b) { (void)b; return -1; }
 int hal_i2c_write(hal_i2c_bus_t b, uint8_t a, const uint8_t *d, uint32_t n)
 { (void)b; (void)a; (void)d; (void)n; return -1; }
 int hal_i2c_read(hal_i2c_bus_t b, uint8_t a, uint8_t *d, uint32_t n)

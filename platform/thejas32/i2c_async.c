@@ -56,7 +56,7 @@ typedef enum
     X_STOP,             /* wait for the stop condition, then finished        */
 } xstate_t;
 
-static struct
+typedef struct
 {
     xstate_t       state;
     hal_i2c_bus_t  bus;
@@ -67,16 +67,19 @@ static struct
     uint32_t       pos;
     uint32_t       since;       /* mcycle when this state began */
     int            result;
-} x;
+} xfer_t;
+
+static xfer_t  xs[HAL_I2C_BUS_COUNT];    /* the two buses run independently */
+static xfer_t *x = &xs[0];              /* the one being worked on         */
 
 #ifndef I2C_ASYNC_FAKE_REGS         /* tests/host/test_i2c_async.c brings its own */
 #define REG(bus, off)   (*(volatile uint8_t *)(0x10000800UL + 0x100UL * (bus) + (off)))
 
-static uint8_t rd(uint32_t off) { return REG(x.bus, off); }
+static uint8_t rd(uint32_t off) { return REG(x->bus, off); }
 
 static void wr(uint32_t off, uint8_t v)
 {
-    REG(x.bus, off) = v;
+    REG(x->bus, off) = v;
     __asm__ __volatile__ ("fence");
 }
 
@@ -90,22 +93,22 @@ static uint32_t cycles(void)
 
 static void go(xstate_t s)
 {
-    x.state = s;
-    x.since = cycles();
+    x->state = s;
+    x->since = cycles();
 }
 
 static void finish(int result)
 {
-    x.result = result;
-    x.state = X_IDLE;
+    x->result = result;
+    x->state = X_IDLE;
 }
 
 /* Next data byte, or STOP after the last one. */
 static void send_next(void)
 {
-    if (x.pos < x.len)
+    if (x->pos < x->len)
     {
-        wr(REG_TXFF, x.tx[x.pos++]);
+        wr(REG_TXFF, x->tx[x->pos++]);
         go(X_BYTE_SENT);
     }
     else
@@ -120,7 +123,7 @@ static bool step(void)
 {
     uint8_t sr0 = rd(REG_SR0);
 
-    switch (x.state)
+    switch (x->state)
     {
     case X_CLEAR:
         if ((sr0 & (SR0_TXFFE | SR0_TXC)) != (SR0_TXFFE | SR0_TXC))
@@ -138,7 +141,7 @@ static bool step(void)
     case X_ADDR:
         if ((sr0 & SR0_TXFFF) != 0U)
             break;
-        wr(REG_TXFF, (uint8_t)((x.addr << 1) | (x.rx != NULL ? 1U : 0U)));
+        wr(REG_TXFF, (uint8_t)((x->addr << 1) | (x->rx != NULL ? 1U : 0U)));
         go(X_ADDR_SENT);
         return true;
 
@@ -149,14 +152,14 @@ static bool step(void)
         return true;
 
     case X_ADDR_ACK:
-        if ((uint32_t)(cycles() - x.since) < ACK_DELAY)
+        if ((uint32_t)(cycles() - x->since) < ACK_DELAY)
             return false;
         if ((rd(REG_SR1) & SR1_NACK) != 0U)
         {
             finish(-ENXIO);             /* nobody there; the hardware sends STOP */
             return true;
         }
-        if (x.rx != NULL)
+        if (x->rx != NULL)
             go(X_RX_DONE);
         else
             send_next();
@@ -176,9 +179,9 @@ static bool step(void)
     case X_RX_DONE:
         if ((sr0 & SR0_RXC) == 0U)
             break;
-        while (x.pos < x.len && (rd(REG_SR0) & SR0_RXFFE) == 0U)
-            x.rx[x.pos++] = rd(REG_RXFF);
-        if (x.pos < x.len)
+        while (x->pos < x->len && (rd(REG_SR0) & SR0_RXFFE) == 0U)
+            x->rx[x->pos++] = rd(REG_RXFF);
+        if (x->pos < x->len)
             break;
         go(X_RX_STOP);
         return true;
@@ -201,7 +204,7 @@ static bool step(void)
     }
 
     /* Still waiting.  A stuck bus (SDA or SCL held low) ends here. */
-    if ((uint32_t)(cycles() - x.since) > STEP_TIMEOUT)
+    if ((uint32_t)(cycles() - x->since) > STEP_TIMEOUT)
     {
         wr(REG_CR, CR_STOP);
         wr(REG_TXCLR, 0xFF);
@@ -212,9 +215,18 @@ static bool step(void)
 
 void thejas32_i2c_async_poll(void)
 {
-    for (uint32_t i = 0; x.state != X_IDLE && i < STEPS_PER_POLL; i++)
-        if (!step())
-            break;
+    for (uint32_t bus = 0; bus < HAL_I2C_BUS_COUNT; bus++)
+    {
+        x = &xs[bus];
+        for (uint32_t i = 0; x->state != X_IDLE && i < STEPS_PER_POLL; i++)
+            if (!step())
+                break;
+    }
+}
+
+bool thejas32_i2c_async_busy(hal_i2c_bus_t bus)
+{
+    return xs[bus].state != X_IDLE;
 }
 
 int hal_i2c_xfer_start(hal_i2c_bus_t bus, uint8_t addr_7bit,
@@ -223,16 +235,17 @@ int hal_i2c_xfer_start(hal_i2c_bus_t bus, uint8_t addr_7bit,
     if (bus >= HAL_I2C_BUS_COUNT || (tx == NULL) == (rx == NULL) || len == 0U ||
         (rx != NULL && len > MAX_READ))
         return -EINVAL;
-    if (x.state != X_IDLE)
+    x = &xs[bus];
+    if (x->state != X_IDLE)
         return -EAGAIN;
 
-    x.bus = bus;
-    x.addr = addr_7bit;
-    x.tx = tx;
-    x.rx = rx;
-    x.len = len;
-    x.pos = 0;
-    x.result = 0;
+    x->bus = bus;
+    x->addr = addr_7bit;
+    x->tx = tx;
+    x->rx = rx;
+    x->len = len;
+    x->pos = 0;
+    x->result = 0;
 
     if (rx != NULL)
     {
@@ -249,7 +262,9 @@ int hal_i2c_xfer_start(hal_i2c_bus_t bus, uint8_t addr_7bit,
     return 0;
 }
 
-int hal_i2c_xfer_result(void)
+int hal_i2c_xfer_result(hal_i2c_bus_t bus)
 {
-    return x.state != X_IDLE ? -EAGAIN : x.result;
+    if (bus >= HAL_I2C_BUS_COUNT)
+        return -EINVAL;
+    return xs[bus].state != X_IDLE ? -EAGAIN : xs[bus].result;
 }

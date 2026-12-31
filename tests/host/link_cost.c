@@ -14,7 +14,7 @@ int hal_timer_delay_us(uint32_t us) { clock_us += us; return 0; }
 int hal_i2c_init(hal_i2c_bus_t b, uint32_t f) { (void)b; (void)f; return 0; }
 int hal_i2c_xfer_start(hal_i2c_bus_t b, uint8_t a, const uint8_t *t, uint8_t *r, uint32_t n)
 { (void)b; (void)a; (void)t; (void)n; reply_to = r; xfer = 0; return 0; }
-int hal_i2c_xfer_result(void)       { return xfer; }
+int hal_i2c_xfer_result(hal_i2c_bus_t b) { (void)b; return xfer; }
 
 /* link_cost.sh counts the traced instructions between these two. */
 void __attribute__((noinline)) mark_on(void)  { __asm__ __volatile__ ("nop"); }

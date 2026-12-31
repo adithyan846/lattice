@@ -33,6 +33,7 @@
 #include "barometer.h"
 #include "bmp280.h"
 #include "compass.h"
+#include "heading.h"
 #include "esc.h"
 #include "gps.h"
 #include "ibus.h"
@@ -70,6 +71,24 @@
 #define ORCH_IMU_RETRY_US           3000000U
 #define ORCH_COMPASS_PERIOD_US      50000U      /* 20 Hz magnetometer          */
 #define ORCH_COMPASS_RETRY_US       3000000U
+#define ORCH_COMPASS_LOST_READS     10U         /* failed reads in a row: 0.5 s */
+
+/* Compass calibration.  1 only with the numbers that tests/heading_bench.c printed
+ * for THIS drone, after its axis check said PASS (notes/agents/NOTE_heading.md,
+ * section 7).  With 0 the heading is never valid, so nothing navigates by it. */
+#ifndef ORCH_COMPASS_CALIBRATED
+#define ORCH_COMPASS_CALIBRATED     0
+#endif
+static const heading_cfg_t ORCH_HEADING_CFG =
+{
+    .calibrated      = ORCH_COMPASS_CALIBRATED,
+    .hard_iron_mg    = { 0, 0, 0 },
+    .soft_iron       = { F16(1.0), F16(1.0), F16(1.0) },
+    .field_mg        = 410,                     /* Kottayam, WMM2025 */
+    .dip_deg         = F16(6.7),
+    .declination_deg = F16(-1.57),
+    .mag_delay_ms    = HEADING_IST8310_DELAY_MS,
+};
 
 #define ORCH_IMU_ERROR_LIMIT        5U
 #define ORCH_DT_MIN_US              500U
@@ -243,6 +262,10 @@ typedef struct
     bool compass_found;  /* magnetometer found at start-up         */
     bool compass_ok;     /* ... and its last read worked           */
     bool compass_valid;  /* at least one sample received           */
+    bool compass_bg;     /* read in the background, also armed      */
+    bool compass_busy;   /* ... and such a read is running          */
+    uint32_t compass_fails; /* failed reads in a row                */
+    heading_t heading;   /* nose from true north                    */
 
     orchestrator_state_t state;
 
@@ -590,7 +613,7 @@ static void set_state(orchestrator_state_t state)
     events_post(state == ORCH_STATE_FAILSAFE ? EV_ERROR :
                 state == ORCH_STATE_ARMED    ? EV_NOTICE : EV_INFO,
                 EV_STATE, (uint16_t)state,
-                state == ORCH_STATE_ARMED && g_orch.compass_found ? 1 : 0);
+                state == ORCH_STATE_ARMED && g_orch.compass_found && !g_orch.compass_bg ? 1 : 0);
 
     if (state == ORCH_STATE_ARMED)
     {
@@ -888,6 +911,7 @@ static void control_init(void)
     g_orch.gyro_lpf_primed = false;
 
     alt_hold_init(&g_orch.alt_hold, &g_orch.alt_hold_cfg);
+    (void)heading_init(&g_orch.heading, &ORCH_HEADING_CFG);
     reset_pids();
 }
 
@@ -1046,6 +1070,7 @@ static void level_stick_check(bool arm_switch, uint32_t now_ms)
 
 static void control_update(uint32_t dt_us)
 {
+    uint32_t real_dt_us = dt_us;
     if (dt_us < ORCH_DT_MIN_US)
         dt_us = ORCH_DT_MIN_US;
     if (dt_us > ORCH_DT_MAX_US)
@@ -1081,6 +1106,16 @@ static void control_update(uint32_t dt_us)
     fix16_t az = milli_to_fix16(g_orch.imu.accel_mg[2]);
 
     attitude_update(&g_orch.attitude, gx, gy, gz, ax, ay, az, dt);
+
+    heading_input_t hin =
+    {
+        .gyro_dps  = { gx, gy, gz },
+        .roll_deg  = g_orch.attitude.roll,      /* not level_roll() */
+        .pitch_deg = g_orch.attitude.pitch,
+        .att_valid = g_orch.attitude.initialised != 0,
+        .on_ground = g_orch.state != ORCH_STATE_ARMED,
+    };
+    heading_update(&g_orch.heading, &hin, real_dt_us, (uint32_t)hal_time_ms());
 
     g_orch.roll_rate_sp =
         angle_update(&g_orch.angle_roll,
@@ -1642,16 +1677,83 @@ static bool compass_try_init(void)
         console_print(")\r\n");
     }
     g_orch.compass_found = g_orch.compass_ok;
+    g_orch.compass_fails = 0;
+    g_orch.compass_busy = false;
+    /* An MPU6050 on the same bus is read with blocking calls. */
+    g_orch.compass_bg = g_orch.compass_ok && compass_can_background() &&
+                        !(PORT_IMU_I2C == PORT_COMPASS_I2C &&
+                          imu_device_selected() == IMU_DEVICE_MPU6050);
     return g_orch.compass_ok;
 }
 
-/* NEVER touches the compass bus while armed: a stuck bus must not hold up the
- * control loop.  Disarmed, compass_update() waits at most 1.5 ms.  The search
- * takes far longer, so it runs only at start-up: a compass plugged in later is
- * found at the next power-on, like the GPS. */
+static void compass_sample(void)
+{
+    if (!compass_get_latest(&g_orch.compass) || !g_orch.compass.valid)
+        return;
+    g_orch.compass_valid = true;
+    (void)heading_mag(&g_orch.heading, g_orch.compass.mag_mg,
+                      g_orch.compass.timestamp_ms, (uint32_t)hal_time_ms());
+}
+
+static void compass_lost(void)
+{
+    if (g_orch.compass_ok)                  /* once, not at every retry */
+        console_queue("[ORCH] compass lost: reads fail\r\n");
+    g_orch.compass_ok = false;
+    g_orch.compass_valid = false;
+}
+
+/* Never waits, so it also runs while armed.  One failed read changes nothing;
+ * several in a row mean lost, and it goes on trying at the same pace. */
+static void compass_service_bg(uint32_t now)
+{
+    int ret;
+
+    if (g_orch.compass_busy)
+        ret = compass_bg_poll();
+    else if (time_reached(now, g_orch.last_compass_us + ORCH_COMPASS_PERIOD_US))
+    {
+        g_orch.last_compass_us += ORCH_COMPASS_PERIOD_US;   /* on time: see mag_delay_ms */
+        if (time_reached(now, g_orch.last_compass_us + ORCH_COMPASS_PERIOD_US))
+            g_orch.last_compass_us = now;                   /* after a pause */
+        ret = compass_bg_start() == COMPASS_OK ? COMPASS_BUSY : COMPASS_ERR_BUS;
+    }
+    else
+        return;
+
+    g_orch.compass_busy = ret == COMPASS_BUSY;
+    if (g_orch.compass_busy)
+        return;
+
+    if (ret < 0)
+    {
+        if (g_orch.compass_fails < ORCH_COMPASS_LOST_READS)
+            g_orch.compass_fails++;
+        if (g_orch.compass_fails >= ORCH_COMPASS_LOST_READS)
+            compass_lost();
+        return;
+    }
+
+    g_orch.compass_fails = 0;
+    g_orch.compass_ok = true;
+    if (ret == 0)
+        compass_sample();
+}
+
+/* The search takes long, so compass_init() runs only at start-up: a compass
+ * plugged in later is found at the next power-on, like the GPS.  A chip that can
+ * not be read in the background is left alone while armed; disarmed,
+ * compass_update() waits at most 1.5 ms. */
 static void compass_service(uint32_t now)
 {
-    if (g_orch.state == ORCH_STATE_ARMED || !g_orch.compass_found)
+    if (!g_orch.compass_found)
+        return;
+    if (g_orch.compass_bg)
+    {
+        compass_service_bg(now);
+        return;
+    }
+    if (g_orch.state == ORCH_STATE_ARMED)
         return;
 
     if (!time_reached(now, g_orch.last_compass_us + (g_orch.compass_ok
@@ -1663,20 +1765,13 @@ static void compass_service(uint32_t now)
     if (ret < 0)
     {
         g_orch.slow_ran = true;             /* a stuck bus: not an overrun */
-        if (g_orch.compass_ok)              /* once, not at every retry */
-        {
-            console_print("[ORCH] compass read failed (code ");
-            console_i32(ret);
-            console_print(")\r\n");
-        }
-        g_orch.compass_ok = false;
-        g_orch.compass_valid = false;
+        compass_lost();
         return;
     }
 
     g_orch.compass_ok = true;
-    if (ret == 0 && compass_get_latest(&g_orch.compass) && g_orch.compass.valid)
-        g_orch.compass_valid = true;
+    if (ret == 0)
+        compass_sample();
 }
 
 /* ============================================================================
@@ -2271,7 +2366,7 @@ void orchestrator_get_status(orchestrator_status_t *status)
     status->baro_ok = g_orch.baro_ok;
     status->rc_ok = g_orch.rc_link;
     status->compass_ok = g_orch.compass_ok;
-    status->compass_off_armed = g_orch.compass_found && g_orch.state == ORCH_STATE_ARMED;
+    status->compass_off_armed = g_orch.compass_found && !g_orch.compass_bg && g_orch.state == ORCH_STATE_ARMED;
     status->compass_valid = g_orch.compass_valid;
     status->compass_heading_cdeg = g_orch.compass.heading_cdeg;
     for (uint32_t axis = 0; axis < 3; axis++)

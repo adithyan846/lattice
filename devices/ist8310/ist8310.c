@@ -1,5 +1,6 @@
 #include "ist8310.h"
 #include "compass.h"
+#include "hal_errno.h"
 #include "hal_timer.h"
 #include <stddef.h>
 
@@ -46,6 +47,13 @@ static struct
     uint8_t addr;
     bool ready;
     uint8_t who_am_i;
+
+    /* background read; the buffers must live until a transfer ends */
+    enum { BG_IDLE, BG_POINTER, BG_DATA, BG_CONVERT } bg;
+    bool    old_data;           /* the last read failed: no conversion since */
+    bool    fresh;
+    uint8_t tx[2];
+    uint8_t rx[6];
 } ist;
 
 static int ist_write_reg(uint8_t reg, uint8_t value)
@@ -70,6 +78,8 @@ int ist8310_init(hal_i2c_bus_t bus, uint8_t addr_7bit)
     ist.addr = addr_7bit;
     ist.ready = false;
     ist.who_am_i = 0;
+    ist.bg = BG_IDLE;
+    ist.old_data = false;
 
     /* Address-only probe: 0 = ACK. */
     if (hal_i2c_write(bus, addr_7bit, NULL, 0) != 0)
@@ -109,6 +119,8 @@ int ist8310_init(hal_i2c_bus_t bus, uint8_t addr_7bit)
     return IST8310_OK;
 }
 
+static void publish(const uint8_t buf[6]);
+
 int ist8310_update(void)
 {
     if (!ist.ready)
@@ -122,6 +134,70 @@ int ist8310_update(void)
     if (ist_start_conversion() != 0)
         return IST8310_ERR_BUS;
 
+    publish(buf);
+    return 0;
+}
+
+static int bg_failed(void)
+{
+    ist.bg = BG_IDLE;
+    ist.old_data = true;
+    return IST8310_ERR_BUS;
+}
+
+int ist8310_bg_start(void)
+{
+    if (!ist.ready || ist.bg != BG_IDLE)
+        return IST8310_ERR_NOT_READY;
+
+    ist.tx[0] = IST_REG_DATA_X_L;
+    if (hal_i2c_xfer_start(ist.bus, ist.addr, ist.tx, NULL, 1) != 0)
+        return bg_failed();
+    ist.bg = BG_POINTER;
+    return 0;
+}
+
+int ist8310_bg_poll(void)
+{
+    if (ist.bg == BG_IDLE)
+        return IST8310_ERR_NOT_READY;
+
+    int ret = hal_i2c_xfer_result(ist.bus);
+    if (ret == -EAGAIN)
+        return IST8310_BUSY;
+    if (ret != 0)
+        return bg_failed();
+
+    switch (ist.bg)
+    {
+    case BG_POINTER:
+        if (hal_i2c_xfer_start(ist.bus, ist.addr, NULL, ist.rx, sizeof(ist.rx)) != 0)
+            return bg_failed();
+        ist.bg = BG_DATA;
+        return IST8310_BUSY;
+
+    case BG_DATA:
+        ist.tx[0] = IST_REG_CNTL1;
+        ist.tx[1] = IST_CNTL1_SINGLE;
+        if (hal_i2c_xfer_start(ist.bus, ist.addr, ist.tx, NULL, 2) != 0)
+            return bg_failed();
+        ist.bg = BG_CONVERT;
+        /* Stamped here, where the next conversion starts, so that a sample is
+         * always one period old (heading.h relies on it). */
+        ist.fresh = !ist.old_data;
+        if (ist.fresh)
+            publish(ist.rx);
+        return IST8310_BUSY;
+
+    default:
+        ist.bg = BG_IDLE;
+        ist.old_data = false;
+        return ist.fresh ? 0 : 1;
+    }
+}
+
+static void publish(const uint8_t buf[6])
+{
     int16_t raw_x = (int16_t)((uint16_t)buf[0] | ((uint16_t)buf[1] << 8));
     int16_t raw_y = (int16_t)((uint16_t)buf[2] | ((uint16_t)buf[3] << 8));
     int16_t raw_z = (int16_t)((uint16_t)buf[4] | ((uint16_t)buf[5] << 8));
@@ -138,7 +214,6 @@ int ist8310_update(void)
     d.valid = true;
 
     compass_publish(&d);
-    return 0;
 }
 
 uint8_t ist8310_last_id(void)

@@ -285,6 +285,8 @@ int hal_i2c_write(hal_i2c_bus_t bus, uint8_t addr_7bit,
 {
     if (bus >= HAL_I2C_BUS_COUNT || !g_bus_initialized[bus])
         return -ENODEV;
+    if (thejas32_i2c_async_busy(bus))
+        return -EAGAIN;
     if (!data && len > 0)
         return -EINVAL;
     if (len > 255)
@@ -305,6 +307,8 @@ int hal_i2c_read(hal_i2c_bus_t bus, uint8_t addr_7bit,
 {
     if (bus >= HAL_I2C_BUS_COUNT || !g_bus_initialized[bus])
         return -ENODEV;
+    if (thejas32_i2c_async_busy(bus))
+        return -EAGAIN;
     if (!data)
         return -EINVAL;
     if (len == 0)
@@ -323,6 +327,8 @@ int hal_i2c_write_read(hal_i2c_bus_t bus, uint8_t addr_7bit,
 {
     if (bus >= HAL_I2C_BUS_COUNT || !g_bus_initialized[bus])
         return -ENODEV;
+    if (thejas32_i2c_async_busy(bus))
+        return -EAGAIN;
     if (!write_data && write_len > 0)
         return -EINVAL;
     if (write_len > 255)

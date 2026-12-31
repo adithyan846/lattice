@@ -1,11 +1,13 @@
 /***********************************************************************************
  * FILE ID         : test_flight_compass.c
  * PROJECT         : LATTICE - ARIES V3
- * DESCRIPTION     : Host test: a stuck compass bus never costs the 500 Hz loop a
- *                   pass, and the bus is not touched at all while armed.
+ * DESCRIPTION     : Host test: the compass is read in the background, also while
+ *                   armed, and neither a failed read nor a stuck bus costs the
+ *                   500 Hz loop a pass.  A compass that shares its bus with the
+ *                   MPU6050 is read with waits, so it is off while armed.
  *
  * Runs the real orchestrator.c, gcs_link.c, compass.c, ist8310.c and the register
- * code of i2c.c against a pretend I2C controller with an IST8310 behind it.  The
+ * code of i2c.c and i2c_async.c against a pretend I2C controller with an IST8310 behind it.  The
  * bus jams at any moment: between reads, in the middle of one, before arming, in
  * the pass that arms, or before power-on.
  *
@@ -51,7 +53,8 @@ int imu_update(void)
     return 0;
 }
 int imu_calibrate(void)                         { return 0; }
-imu_device_t imu_device_selected(void)          { return IMU_DEVICE_LSM6DSO; }
+static imu_device_t imu_dev = IMU_DEVICE_LSM6DSO;
+imu_device_t imu_device_selected(void)          { return imu_dev; }
 const char *imu_device_name(void)               { return "fake"; }
 uint8_t imu_last_device_id(void)                { return 0; }
 bool imu_get_latest(imu_data_t *d)
@@ -96,6 +99,7 @@ uint8_t lis3mdl_last_id(void)                   { return 0; }
 static bool     jammed;
 static int32_t  jam_at = -1;                    /* jam at this register access, -1 = no */
 static uint32_t accesses;
+static uint32_t nacks, addresses;                /* the chip does not answer this often */
 
 static struct
 {
@@ -111,25 +115,36 @@ static uint8_t chip_reg(uint8_t r)
     return r == 0x00U ? 0x10U : r == 0x03U ? 100U : r == 0x07U ? 120U : 0U;
 }
 
+static int in_i2c;                              /* no background step inside another */
+static uint32_t now_us(void)
+{
+    in_i2c++;
+    uint32_t t = hal_time_us();
+    in_i2c--;
+    return t;
+}
+
 static void access_bus(void)
 {
     accesses++;
     if (jam_at >= 0 && jam_at-- == 0)
         jammed = true;
+    in_i2c++;
     (void)hal_timer_delay_us(1);
+    in_i2c--;
 }
 
 static void soon(int slot, uint8_t bits, uint32_t us)
 {
     c.soon[slot].bits = bits;
-    c.soon[slot].at = hal_time_us() + us;
+    c.soon[slot].at = now_us() + us;
 }
 
 static uint8_t fake_rd(uint32_t off)
 {
     access_bus();
     for (int i = 0; i < 2 && !jammed; i++)
-        if (c.soon[i].bits != 0U && (int32_t)(hal_time_us() - c.soon[i].at) >= 0)
+        if (c.soon[i].bits != 0U && (int32_t)(now_us() - c.soon[i].at) >= 0)
         {
             c.sr0 |= c.soon[i].bits;
             c.soon[i].bits = 0;
@@ -165,7 +180,12 @@ static void fake_wr(uint32_t off, uint8_t v)
     {
         c.sr0 &= (uint8_t)~0x18U;
         if (c.n == 0U)
-            c.addressed = (v >> 1) == 0x0CU;
+        {
+            addresses++;
+            c.addressed = (v >> 1) == 0x0CU && nacks == 0U;
+            if (nacks > 0U)
+                nacks--;
+        }
         else if (c.n == 1U)
             c.reg = v;
         c.n++;
@@ -186,17 +206,34 @@ static void fake_wr(uint32_t off, uint8_t v)
 #define I2C_FAKE_REGS
 #define REG(bus, off)       ((void)(bus), fake_rd(off))
 #define wr(bus, off, v)     fake_wr(off, v)
-#define cycles()            (hal_time_us() * 100U)
+#define cycles()            (now_us() * 100U)
 #include "../../platform/thejas32/i2c.c"
 #undef REG
 #undef wr
+#define I2C_ASYNC_FAKE_REGS
+#define rd(off)             fake_rd(off)
+#define wr(off, v)          fake_wr(off, v)
+#include "../../platform/thejas32/i2c_async.c"
+#undef rd
+#undef wr
 #undef cycles
+
+/* As on the board: every clock read moves the background transfer on. */
+static void on_clock_read(void)
+{
+    if (in_i2c)
+        return;
+    in_i2c++;
+    thejas32_i2c_async_poll();
+    in_i2c--;
+}
 
 /* ============================================================================
  * THE FLIGHT LOOP
  * ========================================================================== */
 static uint16_t g_aux1 = 1000;
-static uint32_t bus_while_armed;
+static uint32_t bus_while_armed;                /* counted only when it must stay 0 */
+static bool     background = true;
 
 static void send_rc(void)
 {
@@ -227,7 +264,7 @@ static void fly(uint32_t n)
         uint32_t before = accesses;
         orchestrator_step();
         gcs_link_service();
-        if (was_armed && orchestrator_is_armed())
+        if (!background && was_armed && orchestrator_is_armed())
             bus_while_armed += accesses - before;
     }
 }
@@ -285,19 +322,50 @@ static void bus_ok(void)
     c.soon[0].bits = c.soon[1].bits = 0;
 }
 
+/* New samples that arrive during n passes. */
+static uint32_t samples(uint32_t n)
+{
+    uint32_t count = 0, last = 0;
+    compass_data_t d;
+    if (compass_get_latest(&d))
+        last = d.timestamp_ms;
+    while (n-- > 0U)
+    {
+        fly(1);
+        if (compass_get_latest(&d) && d.timestamp_ms != last)
+        {
+            last = d.timestamp_ms;
+            count++;
+        }
+    }
+    return count;
+}
+
+static bool compass_good(void) { return status().compass_ok && status().compass_valid; }
+
 /* ============================================================================
  * TESTS
  * ========================================================================== */
-static void test_healthy(void)
+static void start(imu_device_t imu)
 {
+    bus_ok();
+    for (int i = 0; i < 100; i++)               /* a running transfer ends */
+        (void)hal_timer_delay_us(100), (void)hal_time_us();
+    background = imu != IMU_DEVICE_MPU6050;
+    imu_dev = imu;
+    g_aux1 = 1000;
     (void)orchestrator_init();
     gcs_link_init();
     fly(3000);                                  /* gyro calibration */
+}
+
+static void test_healthy(void)
+{
+    start(IMU_DEVICE_LSM6DSO);
     watch_start();
-    uint32_t before = accesses;
-    fly(1000);
-    CHECK(accesses > before);
-    CHECK(status().compass_ok && status().compass_valid);
+    uint32_t n = samples(1000);                 /* 2 s at 20 Hz */
+    CHECK(n >= 39U && n <= 41U);
+    CHECK(compass_good());
     CHECK_EQ(status().compass_mag_mg[0], 300);
     fake_uart_tx_clear(HAL_UART_0);
     fly(600);
@@ -305,38 +373,77 @@ static void test_healthy(void)
     check_passes("disarmed, compass working");
 }
 
-static void test_off_while_armed(void)
+static void test_read_while_armed(void)
 {
     event_t e;
     watch_start();
     set_armed(true);
     CHECK(events_get(events_latest(), &e));
-    CHECK(e.code == EV_STATE && e.aux == ORCH_STATE_ARMED && e.value == 1);
-    fly(200);                                   /* lines queued before arming go out */
+    CHECK(e.code == EV_STATE && e.aux == ORCH_STATE_ARMED && e.value == 0);
     fake_uart_tx_clear(HAL_UART_0);
-    fly(5000);
-    CHECK(status().compass_off_armed);
-    CHECK_EQ(sys_compass(), '2');
-    CHECK(strstr(text, "$MAG") == NULL);        /* no old values as if they were new */
-    check_passes("10 s armed");
-    set_armed(false);
-    fly(100);
-    CHECK(!status().compass_off_armed && status().compass_valid);
+    uint32_t n = samples(5000);                 /* 10 s at 20 Hz */
+    printf("       %u samples in 10 s\n", n);
+    CHECK(n >= 199U && n <= 201U);
+    CHECK(compass_good() && !status().compass_off_armed);
+    CHECK_EQ(sys_compass(), '1');
+    check_passes("10 s armed, compass working");
 }
 
-/* Stuck for 10 s on the ground: a retry every 3 s, never a lost pass. */
-static void test_stuck_while_disarmed(void)
+/* Armed: one read fails, in each of its three transfers.  Nothing is lost but
+ * that sample and the next one, whose data would be older than it says. */
+static void test_one_failed_read_armed(void)
 {
     watch_start();
-    jammed = true;
-    fake_uart_tx_clear(HAL_UART_0);
-    fly(5000);
+    for (uint32_t which = 0; which < 3U; which++)
+    {
+        compass_data_t d;
+        (void)compass_get_latest(&d);
+        uint32_t stamp = d.timestamp_ms, seen = addresses;
+        while (compass_get_latest(&d) && d.timestamp_ms == stamp)
+            fly(1);                             /* just after a sample: conversion runs */
+        fly(5);
+        seen = addresses;
+        while (addresses < seen + which)
+            fly(1);
+        nacks = 1;
+        for (int i = 0; i < 100; i++)
+        {
+            fly(1);
+            CHECK(compass_good());
+        }
+        CHECK_EQ(nacks, 0);
+        uint32_t n = samples(500);              /* 1 s */
+        CHECK(n >= 19U && n <= 21U);
+        CHECK(orchestrator_is_armed());
+    }
+    check_passes("one failed read at a time, armed");
+}
+
+/* Armed: many failed reads in a row, then the compass is back, still armed. */
+static void test_failed_reads_in_a_row_armed(void)
+{
+    watch_start();
+    nacks = 9;
+    fly(240);
+    CHECK(compass_good());                      /* 9 are not enough */
+    CHECK(samples(200) > 0U);
+    nacks = 1000;
+    fly(300);
     CHECK(!status().compass_ok && !status().compass_valid);
-    CHECK_EQ(sys_compass(), '0');
-    check_passes("10 s disarmed, bus stuck");
+    CHECK(orchestrator_is_armed());
+    nacks = 0;
+    CHECK(samples(200) >= 6U);
+    CHECK(compass_good());
+
+    jammed = true;                              /* and the same with a stuck bus */
+    fly(5000);
+    CHECK(!status().compass_ok);
+    CHECK(orchestrator_is_armed());
     bus_ok();
-    fly(1600);                                  /* over one retry period */
-    CHECK(status().compass_ok && status().compass_valid);
+    CHECK(samples(200) >= 5U);
+    CHECK(compass_good());
+    check_passes("compass lost and found again, armed");
+    set_armed(false);
 }
 
 /* The bus jams at every single register access of a read, and the arm switch goes
@@ -349,28 +456,80 @@ static void test_stuck_before_and_during_arming(void)
         for (int when = 0; when < 3; when++)
         {
             bus_ok();
-            fly(1600);
+            fly(200);
             CHECK(status().compass_ok);
             jam_at = at;
             fly((uint32_t)(when == 0 ? 0 : when == 1 ? rand() % 25 : 30));
             set_armed(true);
             jammed = true;
-            fly(200);
+            fly(400);
             CHECK(orchestrator_is_armed());
-            set_armed(false);                   /* the next read meets the stuck bus */
-            fly(30);
             stuck += !status().compass_ok;
+            set_armed(false);
             runs++;
         }
-    printf("       %d armings, bus found stuck after %d of them\n", runs, stuck);
+    printf("       %d armings, bus found stuck in %d of them\n", runs, stuck);
     CHECK_EQ(stuck, runs);
     check_passes("arming with a stuck bus");
     bus_ok();
 }
 
+/* A blocking call on a bus with a background transfer is refused. */
+static void test_blocking_call_is_refused(void)
+{
+    uint8_t reg = 0, id = 0;
+    CHECK_EQ(hal_i2c_xfer_start(HAL_I2C_BUS_0, 0x0C, &reg, NULL, 1), 0);
+    CHECK_EQ(hal_i2c_write_read(HAL_I2C_BUS_0, 0x0C, &reg, 1, &id, 1), -EAGAIN);
+    CHECK_EQ(hal_i2c_write(HAL_I2C_BUS_0, 0x0C, &reg, 1), -EAGAIN);
+    CHECK(hal_i2c_xfer_result(HAL_I2C_BUS_1) != -EAGAIN);       /* the other bus is free */
+    (void)hal_timer_delay_us(1000);
+    for (int i = 0; i < 1000 && hal_i2c_xfer_result(HAL_I2C_BUS_0) == -EAGAIN; i++)
+        (void)hal_time_us();
+    CHECK_EQ(hal_i2c_xfer_result(HAL_I2C_BUS_0), 0);
+    CHECK_EQ(hal_i2c_write_read(HAL_I2C_BUS_0, 0x0C, &reg, 1, &id, 1), 0);
+    CHECK_EQ(id, 0x10);
+}
+
+/* MPU6050 on the compass bus: reads with waits, so none while armed. */
+static void test_shared_bus_off_while_armed(void)
+{
+    event_t e;
+    start(IMU_DEVICE_MPU6050);
+    CHECK(compass_good());
+    watch_start();
+    set_armed(true);
+    CHECK(events_get(events_latest(), &e));
+    CHECK(e.code == EV_STATE && e.aux == ORCH_STATE_ARMED && e.value == 1);
+    fly(200);
+    fake_uart_tx_clear(HAL_UART_0);
+    fly(5000);
+    CHECK(status().compass_off_armed);
+    CHECK_EQ(sys_compass(), '2');
+    char *armed = strstr(text, "$HB,ARMED");
+    CHECK(armed != NULL && strstr(armed, "$MAG") == NULL);      /* no old values as if new */
+    check_passes("shared bus, 10 s armed");
+    set_armed(false);
+    fly(100);
+    CHECK(!status().compass_off_armed && status().compass_valid);
+
+    /* Stuck for 10 s on the ground: a retry every 3 s, never a lost pass. */
+    watch_start();
+    jammed = true;
+    fake_uart_tx_clear(HAL_UART_0);
+    fly(5000);
+    CHECK(!status().compass_ok && !status().compass_valid);
+    CHECK_EQ(sys_compass(), '0');
+    check_passes("shared bus, 10 s disarmed, stuck");
+    bus_ok();
+    fly(1600);                                  /* over one retry period */
+    CHECK(compass_good());
+}
+
 /* Stuck since power-on: the search ends, and the loop leaves the bus alone. */
 static void test_stuck_at_power_on(void)
 {
+    imu_dev = IMU_DEVICE_LSM6DSO;
+    background = false;                         /* count the bus while armed */
     jammed = true;
     (void)orchestrator_init();
     gcs_link_init();
@@ -393,11 +552,15 @@ int main(void)
     fake_pwm_reset();
     fake_time_set_us(1000000);
     fake_time_auto_us(2);
+    fake_time_on_read(on_clock_read);
     CHECK_EQ(hal_i2c_init(HAL_I2C_BUS_0, 100000), 0);
     RUN(test_healthy);
-    RUN(test_off_while_armed);
-    RUN(test_stuck_while_disarmed);
+    RUN(test_read_while_armed);
+    RUN(test_one_failed_read_armed);
+    RUN(test_failed_reads_in_a_row_armed);
     RUN(test_stuck_before_and_during_arming);
+    RUN(test_shared_bus_off_while_armed);
+    RUN(test_blocking_call_is_refused);
     RUN(test_stuck_at_power_on);
     TEST_MAIN_END();
 }

@@ -93,7 +93,7 @@ int hal_i2c_xfer_start(hal_i2c_bus_t bus, uint8_t addr, const uint8_t *tx, uint8
     return 0;
 }
 
-int hal_i2c_xfer_result(void) { return running() ? -EAGAIN : result; }
+int hal_i2c_xfer_result(hal_i2c_bus_t bus) { CHECK_EQ(bus, HAL_I2C_BUS_1); return running() ? -EAGAIN : result; }
 
 /* ============================================================================
  * HELPERS

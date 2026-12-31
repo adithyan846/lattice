@@ -205,6 +205,24 @@ int compass_update(void)
     return ret;
 }
 
+bool compass_can_background(void)
+{
+    return selected_device == COMPASS_DEVICE_IST8310;
+}
+
+int compass_bg_start(void)
+{
+    if (!compass_can_background())
+        return COMPASS_ERR_NOT_FOUND;
+    return ist8310_bg_start() == 0 ? COMPASS_OK : COMPASS_ERR_BUS;
+}
+
+int compass_bg_poll(void)
+{
+    int ret = ist8310_bg_poll();
+    return ret == IST8310_BUSY ? COMPASS_BUSY : ret < 0 ? COMPASS_ERR_BUS : ret;
+}
+
 void compass_publish(const compass_data_t *data)
 {
     if (data == NULL)
