@@ -52,6 +52,8 @@ typedef struct
     bool     init;
     uint32_t baud;
     uint32_t inits;
+    uint32_t q_size, q_rate, q_used;
+    uint64_t q_ms;
 } fake_uart_t;
 
 static fake_uart_t g_uart[3];
@@ -116,8 +118,32 @@ int hal_uart_write(hal_uart_t uart, const uint8_t *data, uint32_t len)
     return 0;                               /* as platform/thejas32/uart.c */
 }
 
+void fake_uart_set_queue(hal_uart_t u, uint32_t size, uint32_t bytes_per_ms)
+{
+    g_uart[u].q_size = size;
+    g_uart[u].q_rate = bytes_per_ms;
+    g_uart[u].q_used = 0;
+    g_uart[u].q_ms = g_us / 1000U;
+}
+
+static uint32_t queue_used(hal_uart_t u)
+{
+    fake_uart_t *f = &g_uart[u];
+    uint64_t now = g_us / 1000U;
+    uint64_t sent = (now - f->q_ms) * f->q_rate;
+    f->q_ms = now;
+    f->q_used = sent >= f->q_used ? 0U : f->q_used - (uint32_t)sent;
+    return f->q_used;
+}
+
 int hal_uart_write_nb(hal_uart_t uart, const uint8_t *data, uint32_t len)
 {
+    if (g_uart[uart].q_size != 0U)
+    {
+        if (len > g_uart[uart].q_size - queue_used(uart))
+            return -EAGAIN;
+        g_uart[uart].q_used += len;
+    }
     if (len > g_uart[uart].nb_space)
         len = g_uart[uart].nb_space;
     return tx_put(uart, data, len);
@@ -125,8 +151,8 @@ int hal_uart_write_nb(hal_uart_t uart, const uint8_t *data, uint32_t len)
 
 uint32_t hal_uart_tx_pending(hal_uart_t uart)
 {
-    (void)uart;
-    return 0;           /* the fake "sends" instantly */
+    /* without fake_uart_set_queue() the fake "sends" instantly */
+    return g_uart[uart].q_size != 0U ? queue_used(uart) : 0U;
 }
 
 int hal_uart_read(hal_uart_t uart, uint8_t *data, uint32_t len, uint32_t timeout_ms)

@@ -37,6 +37,14 @@ void fake_orch_reset(void)
     g_fake_orch.iterm_takeoff = F16(0.50);
     g_fake_orch.trim_roll = 0;
     g_fake_orch.trim_pitch = 0;
+    g_fake_orch.alt_cfg.pos_p = F16(0.30);
+    g_fake_orch.alt_cfg.vel_p = F16(0.0009);
+    g_fake_orch.alt_cfg.vel_i = F16(0.0002);
+    g_fake_orch.alt_cfg.max_vs = F16(100.0);
+    g_fake_orch.alt_cfg.min_thr = F16(0.15);
+    g_fake_orch.alt_cfg.max_thr = F16(0.85);
+    g_fake_orch.alt_hold_active = false;
+    g_fake_orch.alt_hold_request = false;
 }
 
 bool orchestrator_is_armed(void)            { return g_fake_orch.state == ORCH_STATE_ARMED; }
@@ -51,6 +59,15 @@ fix16_t orchestrator_get_angle_max_rate(void)   { return g_fake_orch.angle_max_r
 void orchestrator_set_angle(fix16_t kp, fix16_t mr) { g_fake_orch.angle_kp = kp; g_fake_orch.angle_max_rate = mr; }
 fix16_t orchestrator_get_gyro_lpf_hz(void)      { return g_fake_orch.gyro_lpf_hz; }
 void orchestrator_set_gyro_lpf_hz(fix16_t hz)   { g_fake_orch.gyro_lpf_hz = hz; }
+void orchestrator_get_alt_hold_config(alt_hold_config_t *c) { *c = g_fake_orch.alt_cfg; }
+void orchestrator_set_alt_hold_config(const alt_hold_config_t *c) { g_fake_orch.alt_cfg = *c; }
+void orchestrator_set_alt_hold(bool hold)
+{
+    g_fake_orch.alt_hold_request = hold;
+    if (!hold)
+        g_fake_orch.alt_hold_active = false;
+}
+bool orchestrator_alt_hold_active(void) { return g_fake_orch.alt_hold_active; }
 fix16_t orchestrator_get_iterm_takeoff(void)    { return g_fake_orch.iterm_takeoff; }
 void orchestrator_set_iterm_takeoff(fix16_t t)  { g_fake_orch.iterm_takeoff = t; }
 void orchestrator_get_level_trim(fix16_t *r, fix16_t *p) { *r = g_fake_orch.trim_roll; *p = g_fake_orch.trim_pitch; }
@@ -61,8 +78,14 @@ void orchestrator_get_status(orchestrator_status_t *s)
     memset(s, 0, sizeof(*s));
     s->state = g_fake_orch.state;
     s->armed = orchestrator_is_armed();
-    s->imu_ok = true;
+    s->imu_ok = !g_fake_orch.imu_bad;
     s->rc_ok = true;
+    s->alt_hold = g_fake_orch.alt_hold_active;
+    s->roll_deg = g_fake_orch.roll_deg;
+    s->pitch_deg = g_fake_orch.pitch_deg;
+    s->compass_ok = g_fake_orch.compass_ok;
+    s->compass_valid = g_fake_orch.compass_valid;
+    s->compass_heading_cdeg = g_fake_orch.heading_cdeg;
 }
 
 void orchestrator_get_tuning(orchestrator_tuning_t *t)
@@ -72,6 +95,8 @@ void orchestrator_get_tuning(orchestrator_tuning_t *t)
     t->time_us = g_fake_orch.tick_count * 2000U;
     for (int m = 0; m < 4; m++)
         t->motor_us[m] = 1000;
+    for (int a = 0; a < 3; a++)
+        t->gyro[a] = g_fake_orch.gyro[a];
 }
 
 void orchestrator_take_loop_stats(uint32_t *tick_us_max, uint32_t *late_us_max)

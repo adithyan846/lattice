@@ -37,7 +37,8 @@ typedef enum
     EV_SELFTEST_FAIL,       /* aux: fail mask (1 ESC, 2 IMU, 4 baro, 8 receiver)                */
     EV_STATE,               /* aux: new orchestrator state, value: 1 = compass off while armed  */
     EV_ARM_REFUSED,         /* aux: ev_arm_reason_t                                             */
-    EV_RC_LOST,             /* aux: 1 if it happened while armed (forced disarm),
+    EV_RC_LOST,             /* aux: 0 not armed, 1 armed on the ground (disarmed),
+                               2 flying (descending, see EV_FS_DESCENT);
                                value: ms since the last good frame, + silence,
                                - the receiver reported "no signal"                      */
     EV_RC_RESTORED,         /* aux: losses since power-up, value: length of this loss in ms
@@ -62,10 +63,26 @@ typedef enum
     EV_SAVE_FAILED,         /* value: flash error                                               */
     EV_SELFTEST_ITEM,       /* aux: check (1 ESC, 2 IMU, 3 baro, 4 receiver, 5 sticks, 6 motors),
                                value: 0 skipped, 1 pass, 2 warn, 3 FAIL                          */
-    /* 26 and 27 are used on other branches */
-    EV_MOTOR_GUARD = 28,    /* the hang guard cut the motors: disarmed and locked until the
+    EV_ALTHOLD,             /* aux: 0 engaged, 1 disengaged, 2 aborted (baro fault);
+                               value: altitude cm                                           */
+    EV_FS_DESCENT,          /* aux: ev_fs_descent_t, value: altitude cm                         */
+    EV_MOTOR_GUARD,         /* the hang guard cut the motors: disarmed and locked until the
                                arm switch goes off and on; value: ms without a motor write  */
 } ev_code_t;
+
+/* Descent after a lost radio link */
+typedef enum
+{
+    EV_FS_START_BARO = 0,   /* descending by barometer                    */
+    EV_FS_START_BLIND,      /* no barometer: slow throttle ramp           */
+    EV_FS_BARO_STALE,       /* barometer lost on the way: ramp from here  */
+    EV_FS_ATTITUDE_BACK,    /* link back: pilot has roll, pitch, yaw      */
+    EV_FS_THROTTLE_BACK,    /* stick met the throttle: pilot has it all   */
+    EV_FS_TOUCHDOWN,        /* the rest: disarmed, because ...            */
+    EV_FS_TIME_LIMIT,
+    EV_FS_TILT,
+    EV_FS_SWITCH_OFF,
+} ev_fs_descent_t;
 
 typedef enum
 {

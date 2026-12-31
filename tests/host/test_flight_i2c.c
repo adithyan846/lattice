@@ -49,6 +49,8 @@ bool imu_get_latest(imu_data_t *d)
 }
 int barometer_init(void)                        { return -1; }
 int barometer_update(void)                      { return -1; }
+int barometer_start_continuous(void)            { return -1; }
+int barometer_poll(void)                        { return -1; }
 bool barometer_get_latest(barometer_data_t *d)  { (void)d; return false; }
 uint8_t bmp280_last_chip_id(void)               { return 0; }
 bool bmp280_is_bme280(void)                     { return false; }

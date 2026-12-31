@@ -43,6 +43,28 @@ def test_heartbeat_v3_fields():
     # an older (protocol 2, 22-byte) heartbeat still decodes
     old = tp.decode(tp.HEARTBEAT, ls.heartbeat(1, step=0)[4:-3])
     assert old is not None and old.startup_step == 0
+    # heartbeat bit6 reports altitude hold engaged
+    hb = tp.decode(tp.HEARTBEAT, ls.heartbeat(6000, state=3, armed=True, alt_hold=True)[4:-2])
+    assert hb.armed and hb.alt_hold and not hb.airborne
+
+
+def test_althold_event_text():
+    engaged = tp.decode(tp.EVENT, ls.event(1000, 1, 1, 26, 0, 5234)[4:-2])
+    assert engaged.title == "Altitude hold"
+    assert "engaged" in engaged.text() and "5234" in engaged.text()
+    retracted = tp.decode(tp.EVENT, ls.event(1001, 2, 1, 26, 1, 5234)[4:-2])
+    assert "disengaged" in retracted.text()
+    aborted = tp.decode(tp.EVENT, ls.event(1002, 3, 2, 26, 2, 5234)[4:-2])
+    assert "aborted" in aborted.text() and "barometer" in aborted.text().lower()
+
+
+def test_signal_loss_event_text():
+    def text(code, aux, value=0):
+        return tp.decode(tp.EVENT, ls.event(1000, 1, 2, code, aux, value)[4:-2]).text()
+    assert "motors stopped" in text(5, 1)
+    assert "descending" in text(5, 2) and "stopped" not in text(5, 2)
+    assert "touchdown" in text(27, 5, 12) and "12 cm" in text(27, 5, 12)
+    assert all("aux" not in text(27, aux) for aux in range(9))    # every code has words
 
 
 def test_sample_roundtrip():

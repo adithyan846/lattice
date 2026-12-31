@@ -113,6 +113,7 @@ class Heartbeat:
     airborne: bool = False   # armed and I-term released (past takeoff throttle)
     leveling: bool = False   # level calibration running
     startup_step: int = 0    # self-test check running (STARTUP_STEPS), 7 = finished
+    alt_hold: bool = False   # altitude hold engaged
 
     @property
     def not_safe(self):
@@ -207,6 +208,10 @@ ARM_REASON = {1: "not ready (calibrating or failsafe)", 2: "throttle not at zero
 STATE_NAMES = {i: n for i, n in enumerate(STATES)}
 LEVEL_RESULT = {0: "done", 5: "failed: the drone moved", 6: "failed: tilted more than 10°",
                 8: "stopped: armed", 12: f"refused: {LEVEL_STATUS[12]}", 13: f"refused: {LEVEL_STATUS[13]}"}
+FS_DESCENT = {0: "started, using the barometer", 1: "started without barometer: slow throttle ramp",
+              2: "barometer lost: slow throttle ramp", 3: "signal back: pilot has roll, pitch and yaw",
+              4: "pilot has the throttle again", 5: "touchdown: disarmed", 6: "TIME LIMIT: disarmed",
+              7: "TILTED more than 60°: disarmed", 8: "arm switch off: disarmed"}
 
 
 def _fails(mask):
@@ -227,7 +232,7 @@ EVENT_TEXT = {
     3:  ("State", lambda a, v: STATE_NAMES.get(a, str(a)) + (" - compass off while armed" if v == 1 else "")),
     4:  ("Arming refused", lambda a, v: ARM_REASON.get(a, str(a))),
     5:  ("Receiver signal LOST", lambda a, v:
-         ("while ARMED: motors stopped (disarmed)" if a else "disarmed") + (
+         {0: "disarmed", 2: "in flight: descending"}.get(a, "while ARMED: motors stopped (disarmed)") + (
          f" - {_rc_cause(v)}, last good data {abs(v)} ms earlier" if v else "")),
     6:  ("Receiver signal back", lambda a, v: "" if v == 0 else
          f"after {abs(v)} ms ({_rc_cause(v)}), loss number {a} since power-up"),
@@ -252,6 +257,9 @@ EVENT_TEXT = {
     25: ("Start-up check", lambda a, v: f"{SELFTEST_ITEMS.get(a, f'#{a}')}: {SELFTEST_RESULT.get(v, v)}"),
     28: ("MOTOR GUARD", lambda a, v: f"the board hung for {v} ms: motors cut and disarmed - "
          "arm switch off, then on, to arm again"),
+    26: ("Altitude hold", lambda a, v: {0: f"engaged at {v} cm", 1: "disengaged",
+                                          2: f"aborted: barometer failed (was {v} cm)"}.get(a, f"aux {a}")),
+    27: ("Signal-loss descent", lambda a, v: f"{FS_DESCENT.get(a, f'aux {a}')} (at {v} cm)"),
 }
 
 
@@ -320,7 +328,8 @@ def decode(ftype: int, p: bytes):
                          bool(flags & 1), bool(flags & 2), bool(flags & 4), bool(flags & 8),
                          up, hz, pc, tick, late, drop, bad,
                          tuple(name for bit, name in SELFTEST_FAILS if fails & bit), ev,
-                         bool(flags & 0x10), bool(flags & 0x20), step)
+                         bool(flags & 0x10), bool(flags & 0x20), step,
+                         bool(flags & 0x40))
     if ftype == SAMPLE and len(p) >= 58:
         v = struct.unpack_from("<II18hhhH4H", p)
         a = v[2:20]

@@ -435,13 +435,25 @@ bool sim_plant_read_imu(imu_data_t *out)
     double f_ned_thrust[3];
     rot_mul_v(r, f_body_thrust, f_ned_thrust);
 
-    /* a_ned - g = thrust/m + drag/m - g; at rest this is -g. */
+    /* An accelerometer does not feel gravity itself, only the other forces:
+     * thrust and drag in the air, plus the push of the ground when landed.
+     * So it reads about 1 g in a hover, less than 1 g while starting to fall,
+     * and exactly 1 g at rest on the ground.  (Landing shock not modelled.) */
     double specific_ned[3] =
     {
         f_ned_thrust[0] + f_ned[0],
         f_ned_thrust[1] + f_ned[1],
-        f_ned_thrust[2] + f_ned[2] - cfg->gravity_mps2,
+        f_ned_thrust[2] + f_ned[2],
     };
+
+    if (g_plant.on_ground)
+    {
+        /* NED: up is negative.  The ground carries the weight that thrust
+         * does not; it can push but never pull. */
+        double support = cfg->gravity_mps2 + specific_ned[2];
+        if (support > 0.0)
+            specific_ned[2] -= support;
+    }
 
     /* Store for next step's accelerometer integration (optional). */
     for (uint32_t i = 0; i < 3; i++)

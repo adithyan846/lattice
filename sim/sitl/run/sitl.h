@@ -1,0 +1,36 @@
+/* sitl.h - what sitl_main.c shares with the radio-link scenarios (sitl_rc.c). */
+#ifndef SITL_H
+#define SITL_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+/* sitl_hal.c */
+void sitl_set_time_us(uint32_t t);
+void sitl_get_motors(uint16_t m[4]);
+void sitl_uart1_push(const uint8_t *d, uint32_t n);
+
+/* sitl_main.c */
+extern bool baro_freeze;    /* no new samples: goes stale        */
+extern bool baro_stuck;     /* new samples, always the same value */
+
+/* Another drone: set before sim_start().  0 = the standard one (0.327). */
+extern double sim_hover;    /* throttle at which it hovers                      */
+extern double sim_acc_gain; /* accelerometer scale error, 1 = perfect           */
+extern bool   sim_curve;    /* thrust grows with throttle squared, not linearly */
+
+double   sim_hover_throttle(void);
+void     sim_start(double alt_m);
+double   sim_time_s(void);
+void     sim_ms(void);      /* 1 ms of physics; the flight code every 2nd call */
+
+void csv_header(void);
+void csv_row(double t, double roll_sp);
+
+void check(bool ok, const char *what, double got, const char *limit);
+int  check_result(void);    /* 0 = every check passed */
+
+/* sitl_rc.c: runs the scenario if the name is one of its own. */
+bool sitl_rc_run(const char *name, int *exit_code);
+
+#endif

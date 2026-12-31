@@ -21,6 +21,8 @@ typedef struct
 /* Interface lifecycle */
 int barometer_init(void);
 int barometer_update(void);
+int barometer_start_continuous(void);
+int barometer_poll(void);
 
 /* Sensor data bus operations */
 void barometer_publish(const barometer_data_t *data);

@@ -24,6 +24,7 @@
 
 #include "angle.h"
 #include "attitude.h"
+#include "fs_descent.h"
 #include "gyro_cal.h"
 #include "mixer.h"
 #include "pid.h"
@@ -63,7 +64,8 @@
 #define ORCH_ESC_PERIOD_US          (ORCH_CONTROL_PERIOD_US * ORCH_ESC_WRITE_TICKS)
 #define ORCH_ESC_MIN_GAP_US         (ORCH_CONTROL_PERIOD_US * 3U / 2U)
 #define ORCH_TELEMETRY_PERIOD_US    500000U     /* 2 Hz console status        */
-#define ORCH_BARO_PERIOD_US         1000000U    /* 1 Hz slow sensor           */
+#define ORCH_BARO_POLL_PERIOD_US    10000U      /* 100 Hz poll, ~20 Hz samples */
+#define ORCH_ALT_BARO_TIMEOUT_US    500000U     /* stale barometer = no hold  */
 #define ORCH_BARO_RETRY_US          5000000U
 #define ORCH_IMU_RETRY_US           3000000U
 #define ORCH_COMPASS_PERIOD_US      50000U      /* 20 Hz magnetometer          */
@@ -174,6 +176,15 @@
 #define ORCH_ACC_TRIM_ROLL_DEG      F16(1.55)
 #define ORCH_ACC_TRIM_PITCH_DEG     F16(-0.40)
 
+/* Altitude hold defaults (barometer only, integer/Q16.16).  Tuned parameters:
+ * ALT_POS_P, ALT_VEL_P, ALT_VEL_I, ALT_MAX_VS, ALT_MIN_THR, ALT_MAX_THR. */
+#define ORCH_ALT_POS_P              F16(0.30)    /* (cm/s) per cm altitude error */
+#define ORCH_ALT_VEL_P              F16(0.0009)  /* throttle per (cm/s) error    */
+#define ORCH_ALT_VEL_I              F16(0.0002)  /* throttle per (cm/s)*s        */
+#define ORCH_ALT_MAX_VS             F16(100.0)   /* max climb/descent, cm/s      */
+#define ORCH_ALT_MIN_THR            F16(0.15)    /* lowest commanded throttle    */
+#define ORCH_ALT_MAX_THR            F16(0.85)    /* highest commanded throttle   */
+
 /* Level calibration: average the attitude for 1 s while disarmed.  Refused if
  * the frame moves (gyro) or is tilted more than ORCH_LEVEL_CAL_MAX_TILT_DEG -
  * that is not a level surface.  Started by the tuner app or by the sticks:
@@ -206,6 +217,7 @@
 #define ORCH_RC_DEADBAND_US         8U          /* ignore tiny stick jitter    */
 #define ORCH_RC_HANG_HOLD_MS        100U        /* frames older than a hang: ignore */
 #define ORCH_RC_ARM_THRESHOLD_US    1500U       /* AUX1 above this = arm        */
+#define ORCH_RC_ALT_THRESHOLD_US    1500U       /* AUX2 above this = alt hold   */
 #define ORCH_RC_THROTTLE_LOW_US     1030U       /* at or below = zero throttle  */
 
 #define ORCH_RC_ROLL_INVERT         0
@@ -241,6 +253,7 @@ typedef struct
     uint32_t last_telemetry_us;
     uint32_t last_baro_us;
     uint32_t last_baro_retry_us;
+    uint32_t last_alt_sample_us;
     uint32_t last_imu_retry_us;
     uint32_t last_compass_us;
 
@@ -257,6 +270,9 @@ typedef struct
     bool rc_arm_switch_prev;    /* AUX1 last tick, to arm on OFF -> ON only */
     bool rc_hang;               /* a read hung, at rc_hang_ms: see after_hang() */
     uint32_t rc_hang_ms;
+    bool rc_alt_switch_prev;    /* AUX2 last tick, to hold on OFF -> ON only */
+    bool alt_hold_request;      /* AUX2 edge / programmatic level request */
+    bool alt_hold_fault_latched;/* baro abort: wait for request off */
 
     /* Sensors */
     imu_data_t imu;
@@ -274,6 +290,15 @@ typedef struct
     pid_ctrl_t rate_pitch;
     pid_ctrl_t rate_yaw;
     mixer_t mixer;
+
+    /* Altitude estimator / hold controller */
+    alt_hold_t alt_hold;
+    alt_hold_config_t alt_hold_cfg;
+
+    /* Descent after a lost radio link.  The state stays ARMED meanwhile. */
+    fs_descent_t fs;
+    uint32_t last_fs_us;
+    uint32_t last_fs_baro_us;
 
     /* Tunable settings (defaults from the #defines, changed by the tuner) */
     pid_params_t rate_params[ORCH_AXIS_COUNT];
@@ -522,14 +547,20 @@ static void set_state(orchestrator_state_t state)
     if (g_orch.state == state)
         return;
 
+    bool was_armed = (g_orch.state == ORCH_STATE_ARMED);
+    bool alt_was_engaged = alt_hold_is_engaged(&g_orch.alt_hold);
+    int32_t alt_at_exit = alt_hold_altitude_cm(&g_orch.alt_hold);
+
     g_orch.state = state;
 
     bool disarm_failed = false;
     if (state != ORCH_STATE_ARMED)
     {
         /* Any transition out of ARMED cancels the request, so a sensor fault
-         * or a disarm cannot be followed by an automatic re-arm. */
+         * or a disarm cannot be followed by an automatic re-arm or altitude
+         * hold on the next takeoff: the switches must be cycled. */
         g_orch.arm_request = false;
+        g_orch.alt_hold_request = false;
 
         /* Continuous output again BEFORE the disarm write. */
         (void)esc_set_hang_guard(false);
@@ -542,6 +573,18 @@ static void set_state(orchestrator_state_t state)
                 set_applied_disarmed();
             }
         }
+
+        /* Also ends a link-loss descent, whatever the reason. */
+        if (fs_descent_active(&g_orch.fs))
+        {
+            fs_descent_stop(&g_orch.fs);
+            orchestrator_set_throttle(0);
+            orchestrator_set_attitude_setpoint(0, 0, 0);
+        }
+        alt_hold_disengage(&g_orch.alt_hold);
+        g_orch.alt_hold_fault_latched = false;
+        if (was_armed && alt_was_engaged)
+            events_post(EV_NOTICE, EV_ALTHOLD, 1, alt_at_exit);
     }
 
     events_post(state == ORCH_STATE_FAILSAFE ? EV_ERROR :
@@ -554,7 +597,9 @@ static void set_state(orchestrator_state_t state)
         /* Start from a clean controller state; the disarmed loop may have
          * accumulated angle or rate error while the frame was sitting tilted. */
         reset_pids();
+        alt_hold_disengage(&g_orch.alt_hold);
         g_orch.airborne = false;            /* I-term held until takeoff */
+        fs_descent_forget(&g_orch.fs);      /* learn hover throttle again */
         if (g_orch.level_active)
         {
             g_orch.level_active = false;    /* never calibrate while armed */
@@ -683,6 +728,19 @@ void orchestrator_set_throttle(fix16_t throttle)
     g_orch.throttle = clamp_fix16(throttle, 0, FIX16_ONE);
 }
 
+void orchestrator_set_alt_hold(bool hold)
+{
+    g_orch.alt_hold_request = hold;
+    if (!hold)
+        g_orch.alt_hold_fault_latched = false;  /* must cycle off to re-arm */
+}
+
+bool orchestrator_alt_hold_active(void)
+{
+    return g_orch.state == ORCH_STATE_ARMED &&
+           alt_hold_is_engaged(&g_orch.alt_hold);
+}
+
 /* ============================================================================
  * CONTROL STACK
  * ========================================================================== */
@@ -723,6 +781,13 @@ static void load_default_settings(void)
     g_orch.iterm_takeoff  = ORCH_ITERM_TAKEOFF_THR;
     g_orch.trim_roll      = ORCH_ACC_TRIM_ROLL_DEG;
     g_orch.trim_pitch     = ORCH_ACC_TRIM_PITCH_DEG;
+
+    g_orch.alt_hold_cfg.pos_p   = ORCH_ALT_POS_P;
+    g_orch.alt_hold_cfg.vel_p   = ORCH_ALT_VEL_P;
+    g_orch.alt_hold_cfg.vel_i   = ORCH_ALT_VEL_I;
+    g_orch.alt_hold_cfg.max_vs  = ORCH_ALT_MAX_VS;
+    g_orch.alt_hold_cfg.min_thr = ORCH_ALT_MIN_THR;
+    g_orch.alt_hold_cfg.max_thr = ORCH_ALT_MAX_THR;
 }
 
 /* Attitude with the level trim applied: what "level" means to the pilot. */
@@ -814,6 +879,7 @@ static void control_init(void)
         pt1_init(&g_orch.gyro_lpf[axis], g_orch.gyro_lpf_hz, dt);
     g_orch.gyro_lpf_primed = false;
 
+    alt_hold_init(&g_orch.alt_hold, &g_orch.alt_hold_cfg);
     reset_pids();
 }
 
@@ -1027,24 +1093,40 @@ static void control_update(uint32_t dt_us)
     fix16_t yaw_cmd =
         pid_update(&g_orch.rate_yaw, g_orch.setpoint_yaw_dps, gz, dt);
 
-    fix16_t throttle =
+    fix16_t pilot_throttle =
         (g_orch.state == ORCH_STATE_ARMED) ? g_orch.throttle : 0;
+    bool alt_hold_active =
+        (g_orch.state == ORCH_STATE_ARMED) &&
+        alt_hold_is_engaged(&g_orch.alt_hold);
+    fix16_t throttle = pilot_throttle;
 
-    /* Not armed, or armed with the throttle at the bottom: motors at idle,
-     * no corrections, and no integral build-up while sitting on the ground. */
-    /* I-term hold: released at takeoff throttle, held again at the bottom. */
-    bool was_airborne = g_orch.airborne;
-    if (throttle < ORCH_LOW_THROTTLE)
-        g_orch.airborne = false;
-    else if (throttle >= g_orch.iterm_takeoff)
-        g_orch.airborne = true;
-
-    if (g_orch.state == ORCH_STATE_ARMED && g_orch.airborne != was_airborne)
+    if (alt_hold_active)
     {
-        if (g_orch.airborne)
-            events_post(EV_INFO, EV_TAKEOFF, 0, (int32_t)(((int64_t)throttle * 1000) >> 16));
-        else
-            events_post(EV_INFO, EV_LANDED, 0, 0);
+        throttle = alt_hold_update(&g_orch.alt_hold, pilot_throttle, dt);
+        /* The controller may command low throttle while the pilot stick is at
+         * the bottom; keep the flight state airborne so attitude control and
+         * the I-terms stay active until the hold is disengaged. */
+        g_orch.airborne = true;
+    }
+    else
+    {
+        /* Not armed, or armed with the pilot throttle at the bottom: motors
+         * at idle, no corrections, and no integral build-up on the ground.
+         * I-term hold: released at takeoff throttle, held again at the bottom. */
+        bool was_airborne = g_orch.airborne;
+        if (pilot_throttle < ORCH_LOW_THROTTLE)
+            g_orch.airborne = false;
+        else if (pilot_throttle >= g_orch.iterm_takeoff)
+            g_orch.airborne = true;
+
+        if (g_orch.state == ORCH_STATE_ARMED && g_orch.airborne != was_airborne)
+        {
+            if (g_orch.airborne)
+                events_post(EV_INFO, EV_TAKEOFF, 0,
+                            (int32_t)(((int64_t)pilot_throttle * 1000) >> 16));
+            else
+                events_post(EV_INFO, EV_LANDED, 0, 0);
+        }
     }
 
     if (!g_orch.airborne)
@@ -1172,9 +1254,26 @@ static bool baro_try_init(void)
         return false;
     }
 
+    ret = barometer_start_continuous();
+    if (ret != 0)
+    {
+        g_orch.baro_ok = false;
+        if (!g_orch.baro_fail_reported)
+        {
+            g_orch.baro_fail_reported = true;
+            events_post(EV_WARNING, EV_BARO_FAIL, 0, ret);
+        }
+        console_print("[ORCH] barometer continuous start failed (code ");
+        console_i32(ret);
+        console_print(")\r\n");
+        return false;
+    }
+
     g_orch.baro_ok = true;
     g_orch.baro_valid = false;
     g_orch.baro_fail_reported = false;
+    g_orch.last_alt_sample_us = 0;
+    alt_hold_estimator_reset(&g_orch.alt_hold);
 
     console_print("[ORCH] barometer ready: BMP280\r\n");
     return true;
@@ -1257,49 +1356,237 @@ static void imu_service(uint32_t now, bool *new_sample)
     }
 }
 
+static bool alt_hold_baro_fresh(uint32_t now)
+{
+    if (!g_orch.baro_ok || !g_orch.baro_valid ||
+        g_orch.last_alt_sample_us == 0U)
+        return false;
+
+    return !time_reached(now, g_orch.last_alt_sample_us + ORCH_ALT_BARO_TIMEOUT_US);
+}
+
 static void baro_service(uint32_t now)
 {
-    /* A forced BMP280 conversion blocks for ~50 ms.  While armed that would
-     * starve the 500 Hz control loop and the 250 Hz ESC writes, and altitude is
-     * not used by the control cascade yet, so sample only when disarmed. */
-    if (g_orch.state == ORCH_STATE_ARMED)
-        return;
-
     if (!g_orch.baro_ok)
     {
-        if (time_reached(now, g_orch.last_baro_retry_us + ORCH_BARO_RETRY_US))
-        {
-            g_orch.last_baro_retry_us = now;
-            g_orch.slow_ran = true;
+        /* Initialisation (chip reset/calibration) blocks; never run it while
+         * armed, so the 500 Hz loop and 250 Hz ESC writes stay on time. */
+        if (g_orch.state == ORCH_STATE_ARMED)
+            return;
 
-            if (baro_try_init())
-                g_orch.last_baro_us = now;
-        }
+        if (!time_reached(now, g_orch.last_baro_retry_us + ORCH_BARO_RETRY_US))
+            return;
+
+        g_orch.last_baro_retry_us = now;
+        g_orch.slow_ran = true;
+
+        if (baro_try_init())
+            g_orch.last_baro_us = now;
 
         return;
     }
 
-    if (!time_reached(now, g_orch.last_baro_us + ORCH_BARO_PERIOD_US))
+    if (!time_reached(now, g_orch.last_baro_us + ORCH_BARO_POLL_PERIOD_US))
         return;
 
     g_orch.last_baro_us = now;
-    g_orch.slow_ran = true;
 
-    int ret = barometer_update();
+    /* Non-blocking continuous-mode poll: returns 0 with a fresh sample,
+     * BMP280_NO_DATA between conversions, or a negative error. */
+    int ret = barometer_poll();
 
-    if (ret != 0)
+    if (ret > 0)
+        return;                             /* no new sample yet */
+
+    if (ret < 0)
     {
-        console_print("[ORCH] barometer read failed (code ");
-        console_i32(ret);
-        console_print(")\r\n");
+        if (g_orch.state == ORCH_STATE_ARMED)
+            console_queue("[ORCH] barometer read failed\r\n");   /* never wait here */
+        else
+        {
+            console_print("[ORCH] barometer read failed (code ");
+            console_i32(ret);
+            console_print(")\r\n");
+        }
 
         g_orch.baro_ok = false;
         g_orch.last_baro_retry_us = now;
+        if (!g_orch.baro_fail_reported)
+        {
+            g_orch.baro_fail_reported = true;
+            events_post(EV_WARNING, EV_BARO_FAIL, 0, ret);
+        }
         return;
     }
 
-    if (barometer_get_latest(&g_orch.baro))
+    if (barometer_get_latest(&g_orch.baro) && g_orch.baro.valid)
+    {
+        bool had_sample = g_orch.baro_valid &&
+                          g_orch.last_alt_sample_us != 0U;
+        uint32_t dt_us = 0;
+        if (had_sample)
+            dt_us = now - g_orch.last_alt_sample_us;
+
         g_orch.baro_valid = true;
+        g_orch.last_alt_sample_us = now ? now : 1U;
+
+        alt_hold_estimator_update(&g_orch.alt_hold,
+                                  g_orch.baro.altitude_cm,
+                                  us_to_fix16(dt_us));
+    }
+}
+
+/* Engage / disengage / fault handling for altitude hold.  Runs after the
+ * state machine and before control_update() so a fresh sample and a new
+ * engage state apply on the same tick. */
+static void alt_hold_service(uint32_t now)
+{
+    if (g_orch.state != ORCH_STATE_ARMED || !g_orch.alt_hold_request)
+        g_orch.alt_hold_fault_latched = false;
+
+    if (g_orch.state != ORCH_STATE_ARMED)
+    {
+        if (alt_hold_is_engaged(&g_orch.alt_hold))
+        {
+            int32_t alt = alt_hold_altitude_cm(&g_orch.alt_hold);
+            alt_hold_disengage(&g_orch.alt_hold);
+            events_post(EV_NOTICE, EV_ALTHOLD, 1, alt);
+        }
+        return;
+    }
+
+    bool fresh = alt_hold_baro_fresh(now);
+
+    if (alt_hold_is_engaged(&g_orch.alt_hold))
+    {
+        int32_t alt = alt_hold_altitude_cm(&g_orch.alt_hold);
+
+        if (!g_orch.alt_hold_request)
+        {
+            alt_hold_disengage(&g_orch.alt_hold);
+            console_queue("[ORCH] altitude hold off\r\n");
+            events_post(EV_NOTICE, EV_ALTHOLD, 1, alt);
+        }
+        else if (!fresh)
+        {
+            alt_hold_disengage(&g_orch.alt_hold);
+            g_orch.alt_hold_fault_latched = true;
+            console_queue("[ORCH] WARNING: altitude hold aborted: barometer stale or failed\r\n");
+            events_post(EV_WARNING, EV_ALTHOLD, 2, alt);
+        }
+        return;
+    }
+
+    if (g_orch.alt_hold_request &&
+        !fs_descent_active(&g_orch.fs) &&
+        !g_orch.alt_hold_fault_latched &&
+        g_orch.airborne &&
+        fresh &&
+        alt_hold_has_altitude(&g_orch.alt_hold) &&
+        alt_hold_engage(&g_orch.alt_hold, g_orch.throttle))
+    {
+        int32_t alt = alt_hold_altitude_cm(&g_orch.alt_hold);
+        console_queue("[ORCH] altitude hold engaged\r\n");
+        events_post(EV_NOTICE, EV_ALTHOLD, 0, alt);
+    }
+}
+
+/* ============================================================================
+ * LINK-LOSS DESCENT (control/fs_descent.c decides, this connects it)
+ *
+ * No console text in here: hal_uart_write() blocks, and one line takes longer
+ * than a 2 ms tick.  Events carry the same information.
+ * ========================================================================== */
+
+static void fs_event(ev_severity_t severity, ev_fs_descent_t what)
+{
+    events_post(severity, EV_FS_DESCENT, (uint16_t)what,
+                alt_hold_altitude_cm(&g_orch.alt_hold));
+}
+
+/* The throttle the motors are getting now, whoever commands it. */
+static fix16_t throttle_in_use(void)
+{
+    return alt_hold_is_engaged(&g_orch.alt_hold)
+        ? alt_hold_output_throttle(&g_orch.alt_hold) : g_orch.throttle;
+}
+
+static void fs_start(uint32_t now)
+{
+    bool fresh = alt_hold_baro_fresh(now);
+    fix16_t throttle = throttle_in_use();
+
+    if (alt_hold_is_engaged(&g_orch.alt_hold))
+    {
+        events_post(EV_NOTICE, EV_ALTHOLD, 1, alt_hold_altitude_cm(&g_orch.alt_hold));
+        alt_hold_disengage(&g_orch.alt_hold);
+    }
+    orchestrator_set_alt_hold(false);
+
+    fs_descent_start(&g_orch.fs, (uint32_t)hal_time_ms(), throttle,
+                     alt_hold_vertical_speed_cm_s(&g_orch.alt_hold), fresh);
+    orchestrator_set_throttle(throttle);
+    g_orch.last_fs_us = now;
+    fs_event(EV_WARNING, fresh ? EV_FS_START_BARO : EV_FS_START_BLIND);
+}
+
+/* Every tick, before control_update(). */
+static void fs_service(uint32_t now)
+{
+    uint32_t dt_us = now - g_orch.last_fs_us;
+    g_orch.last_fs_us = now;
+    if (g_orch.state != ORCH_STATE_ARMED && g_orch.state != ORCH_STATE_DISARMED)
+        return;
+    if (dt_us > ORCH_DT_MAX_US)
+        dt_us = ORCH_DT_MAX_US;
+
+    fs_descent_input_t in =
+    {
+        .now_ms = (uint32_t)hal_time_ms(),
+        .dt_s = us_to_fix16(dt_us),
+        .baro_fresh = alt_hold_baro_fresh(now),
+        .baro_new = g_orch.last_alt_sample_us != g_orch.last_fs_baro_us,
+        .vs_cm_s = alt_hold_vertical_speed_cm_s(&g_orch.alt_hold),
+        .vel_p = g_orch.alt_hold_cfg.vel_p,
+        .vel_i = g_orch.alt_hold_cfg.vel_i,
+        .roll_deg = level_roll(),
+        .pitch_deg = level_pitch(),
+        .throttle = g_orch.state == ORCH_STATE_ARMED ? throttle_in_use() : 0,
+        .altitude_cm = alt_hold_altitude_cm(&g_orch.alt_hold),
+    };
+    g_orch.last_fs_baro_us = g_orch.last_alt_sample_us;
+    for (uint32_t axis = 0; axis < 3; axis++)
+    {
+        in.accel_g[axis] = g_orch.attitude.acc_lpf[axis].state;
+        in.gyro_dps[axis] = g_orch.gyro_filt[axis];
+    }
+
+    if (!fs_descent_active(&g_orch.fs))
+    {
+        fs_descent_learn(&g_orch.fs, &in);
+        return;
+    }
+
+    fs_descent_mode_t mode = g_orch.fs.mode;
+    fs_descent_result_t result = fs_descent_update(&g_orch.fs, &in);
+
+    if (mode == FS_DESCENT_BARO && g_orch.fs.mode == FS_DESCENT_BLIND)
+        fs_event(EV_WARNING, EV_FS_BARO_STALE);
+
+    if (result == FS_DESCENT_RUNNING)
+    {
+        orchestrator_set_throttle(fs_descent_throttle(&g_orch.fs));
+        return;
+    }
+
+    if (result == FS_DESCENT_TOUCHDOWN)
+        fs_event(EV_NOTICE, EV_FS_TOUCHDOWN);
+    else
+        fs_event(EV_CRITICAL, result == FS_DESCENT_TILT ? EV_FS_TILT : EV_FS_TIME_LIMIT);
+
+    /* At once, not through arm_request: with the link back and the switch ON,
+     * rc_service() would set the request again before it is looked at. */
+    set_state(ORCH_STATE_DISARMED);
 }
 
 /* The search for the GPS blocks for ~1.3 s when nothing answers, so it runs once,
@@ -1408,9 +1695,9 @@ static void esc_service(uint32_t now)
         }
         if (ret != ESC_OK)
         {
-            console_print("[ORCH] ERROR: ESC write failed, entering failsafe\r\n");
             g_orch.esc_ok = false;
             set_state(ORCH_STATE_FAILSAFE);
+            console_print("[ORCH] ERROR: ESC write failed, entering failsafe\r\n");
             return;
         }
 
@@ -1519,8 +1806,6 @@ static void rc_service(uint32_t now)
     if (!g_orch.rc_ok)
         return;
 
-    (void)now;   /* ibus_update() timestamps frames from hal_time_ms() */
-
     if (ibus_update() < 0)
     {
         /* Bus error: treat as a dropped link, fail safe below. */
@@ -1538,10 +1823,28 @@ static void rc_service(uint32_t now)
         fix16_t yaw   = rc_axis(ibus_read_channel(IBUS_CH_YAW),
                                 ORCH_YAW_RATE_LIMIT_DPS, ORCH_RC_YAW_INVERT);
 
+        fix16_t stick = rc_norm_throttle(ibus_read_channel(IBUS_CH_THROTTLE));
+
+        /* Link back during a descent: attitude goes to the pilot at once, the
+         * throttle only when the stick meets it, so there is no jump. */
+        if (fs_descent_active(&g_orch.fs))
+        {
+            if (!g_orch.rc_link)
+            {
+                fs_descent_link_back(&g_orch.fs);
+                fs_event(EV_NOTICE, EV_FS_ATTITUDE_BACK);
+            }
+            if (fs_descent_stick_matches(&g_orch.fs, stick))
+            {
+                fs_descent_stop(&g_orch.fs);
+                fs_event(EV_NOTICE, EV_FS_THROTTLE_BACK);
+            }
+        }
+
         /* Throttle first: orchestrator_request_arm() refuses arming unless the
          * throttle is already zero, so the stick state drives the arm gate. */
-        orchestrator_set_throttle(rc_norm_throttle(
-                                      ibus_read_channel(IBUS_CH_THROTTLE)));
+        if (!fs_descent_active(&g_orch.fs))
+            orchestrator_set_throttle(stick);
         orchestrator_set_attitude_setpoint(roll, pitch, yaw);
 
         /* Arm only on an OFF -> ON flip of the switch.  A switch that is
@@ -1549,17 +1852,31 @@ static void rc_service(uint32_t now)
          * the link came back) must be flipped off and on again: the drone
          * never arms by itself when the throttle happens to reach zero. */
         bool sw = ibus_read_channel(IBUS_CH_AUX1) > ORCH_RC_ARM_THRESHOLD_US;
+        bool alt_sw = ibus_read_channel(IBUS_CH_AUX2) > ORCH_RC_ALT_THRESHOLD_US;
 
         level_stick_check(sw, now_ms);
 
         if (!sw)
-            orchestrator_request_arm(false);
+        {
+            if (fs_descent_active(&g_orch.fs))
+                fs_event(EV_NOTICE, EV_FS_SWITCH_OFF);
+            orchestrator_request_arm(false);    /* the pilot's kill switch */
+        }
         else if (!g_orch.rc_arm_switch_prev || g_orch.state == ORCH_STATE_ARMED)
             orchestrator_request_arm(true);
 
         if (g_orch.rc_hang && (uint32_t)(now_ms - g_orch.rc_hang_ms) >= ORCH_RC_HANG_HOLD_MS)
             g_orch.rc_hang = false;
         g_orch.rc_arm_switch_prev = sw || g_orch.rc_hang;
+
+        /* Altitude hold also needs a fresh OFF -> ON flip: a switch left on
+         * from before arming must not engage the hold on takeoff, and after
+         * a barometer fault the pilot cycles it off to clear the latch. */
+        if (!alt_sw)
+            orchestrator_set_alt_hold(false);
+        else if (!g_orch.rc_alt_switch_prev && g_orch.rc_seen)
+            orchestrator_set_alt_hold(true);
+        g_orch.rc_alt_switch_prev = alt_sw;
     }
     else if (g_orch.rc_link)
     {
@@ -1567,21 +1884,40 @@ static void rc_service(uint32_t now)
         if (g_orch.rc_losses < 0xFFFFU)
             g_orch.rc_losses++;
 
-        /* Link just dropped: cut throttle and disarm here and now; the print
-         * waits for the UART, so it comes after the motors have stopped. */
-        events_post(g_orch.state == ORCH_STATE_ARMED ? EV_CRITICAL : EV_WARNING,
-                    EV_RC_LOST, g_orch.state == ORCH_STATE_ARMED ? 1U : 0U,
-                    rc_loss_value(now_ms));
-        orchestrator_set_throttle(0);
-        orchestrator_set_attitude_setpoint(0, 0, 0);
-        orchestrator_request_arm(false);
-        if (g_orch.state == ORCH_STATE_ARMED)
-            set_state(ORCH_STATE_DISARMED);
-        console_print("[ORCH] RC link lost, disarming\r\n");
+        /* airborne only means "throttle was above ITERM_TAKEOFF".  A light drone
+         * can fly on less, so also ask the sensors. */
+        if (g_orch.state == ORCH_STATE_ARMED &&
+            (g_orch.airborne || fs_descent_flying(&g_orch.fs)))
+        {
+            /* Flying: level and descend instead of dropping.  A second loss
+             * during a descent continues it with its own time limit. */
+            events_post(EV_CRITICAL, EV_RC_LOST, 2U, rc_loss_value(now_ms));
+            orchestrator_set_attitude_setpoint(0, 0, 0);
+            if (!fs_descent_active(&g_orch.fs))
+                fs_start(now);
+        }
+        else
+        {
+            /* On the ground: cut throttle and disarm here and now; the print
+             * waits for the UART, so it comes after the motors have stopped. */
+            events_post(g_orch.state == ORCH_STATE_ARMED ? EV_CRITICAL : EV_WARNING,
+                        EV_RC_LOST, g_orch.state == ORCH_STATE_ARMED ? 1U : 0U,
+                        rc_loss_value(now_ms));
+            orchestrator_set_throttle(0);
+            orchestrator_set_attitude_setpoint(0, 0, 0);
+            orchestrator_request_arm(false);
+            orchestrator_set_alt_hold(false);
+            if (g_orch.state == ORCH_STATE_ARMED)
+                set_state(ORCH_STATE_DISARMED);
+            console_print("[ORCH] RC link lost, disarming\r\n");
+        }
     }
 
     if (!link)
+    {
         g_orch.rc_arm_switch_prev = true;   /* re-arm needs a fresh flip */
+        g_orch.rc_alt_switch_prev = true;   /* alt hold needs a fresh flip */
+    }
     else if (!g_orch.rc_link && g_orch.rc_seen)
         events_post(EV_NOTICE, EV_RC_RESTORED, g_orch.rc_losses, rc_loss_value(now_ms));
     if (link)
@@ -1707,6 +2043,28 @@ static void telemetry_service(uint32_t now)
         console_print("Pa");
     }
 
+    if (alt_hold_has_altitude(&g_orch.alt_hold))
+    {
+        console_print(" alt_est=");
+        console_i32(alt_hold_altitude_cm(&g_orch.alt_hold));
+        console_print("cm vs=");
+        console_fix2(alt_hold_vertical_speed_cm_s(&g_orch.alt_hold));
+        console_print("cm/s");
+    }
+
+    if (g_orch.alt_hold_request || orchestrator_alt_hold_active())
+    {
+        console_print(" althold=");
+        console_print(orchestrator_alt_hold_active() ? "on" : "wait");
+        if (orchestrator_alt_hold_active())
+        {
+            console_print(" target=");
+            console_i32(alt_hold_target_cm(&g_orch.alt_hold));
+            console_print("cm thr=");
+            console_fix2(alt_hold_output_throttle(&g_orch.alt_hold));
+        }
+    }
+
     console_print("\r\n");
 }
 
@@ -1766,6 +2124,7 @@ int orchestrator_init(void)
     g_orch.last_telemetry_us = now;
     g_orch.last_baro_us = now;
     g_orch.last_baro_retry_us = now;
+    g_orch.last_alt_sample_us = 0;
     g_orch.last_imu_retry_us = now;
     g_orch.last_compass_us = now;
     g_orch.last_control_us = 0;
@@ -1790,6 +2149,10 @@ void orchestrator_tick(uint32_t now_us)
 
     imu_service(now_us, &new_sample);
 
+    /* Barometer first: continuous poll and estimator update, so altitude hold
+     * has a fresh sample before the state machine/controller run this tick. */
+    baro_service(now_us);
+
     /* Refresh setpoints / throttle / arm from the RC link before the state
      * machine and control cascade read them this tick. */
     rc_service(now_us);
@@ -1809,6 +2172,9 @@ void orchestrator_tick(uint32_t now_us)
                 set_state(ORCH_STATE_ARMED);
             else if (!g_orch.arm_request && g_orch.state == ORCH_STATE_ARMED)
                 set_state(ORCH_STATE_DISARMED);
+
+            alt_hold_service(now_us);
+            fs_service(now_us);
 
             if (new_sample)
             {
@@ -1830,7 +2196,6 @@ void orchestrator_tick(uint32_t now_us)
     esc_service(now_us);
     gps_service();
     compass_service(now_us);
-    baro_service(now_us);
     telemetry_service(now_us);
 
     g_orch.next_tick_us += ORCH_CONTROL_PERIOD_US;
@@ -1862,11 +2227,11 @@ void orchestrator_step(void)
 
     uint32_t took = hal_time_us() - now;
 
-    /* The barometer (retry or forced conversion, ~15-50 ms) and the 2 Hz
-     * console status line (~13 ms) run only while NOT armed, where a long
-     * tick is harmless: leave such ticks out of the loop-time figure and the
-     * overrun warning, so they do not fill the event log and a real overrun
-     * stays visible. */
+    /* Blocking barometer re-initialisation (~15 ms) and the 2 Hz console
+     * status line (~13 ms) run only while NOT armed, where a long tick is
+     * harmless: leave such ticks out of the loop-time figure and the overrun
+     * warning, so they do not fill the event log and a real overrun stays
+     * visible.  Continuous barometer polling is non-blocking. */
     bool expected = g_orch.slow_ran && g_orch.state != ORCH_STATE_ARMED;
     if (!expected && took > g_orch.tick_us_max)
         g_orch.tick_us_max = took;
@@ -1909,6 +2274,12 @@ void orchestrator_get_status(orchestrator_status_t *status)
     status->pitch_rate_sp_dps = g_orch.pitch_rate_sp;
     status->yaw_rate_sp_dps = g_orch.setpoint_yaw_dps;
     status->throttle = g_orch.throttle;
+
+    status->alt_hold = orchestrator_alt_hold_active();
+    status->altitude_cm = alt_hold_altitude_cm(&g_orch.alt_hold);
+    status->alt_target_cm = alt_hold_target_cm(&g_orch.alt_hold);
+    status->vertical_speed_cm_s = alt_hold_vertical_speed_cm_s(&g_orch.alt_hold);
+    status->alt_hold_throttle = alt_hold_output_throttle(&g_orch.alt_hold);
 
     for (uint32_t motor = 0; motor < MIXER_MOTORS; motor++)
     {
@@ -1955,6 +2326,21 @@ void orchestrator_set_gyro_lpf_hz(fix16_t hz)
     g_orch.gyro_lpf_hz = hz;
     for (uint32_t axis = 0; axis < 3; axis++)
         pt1_set_cutoff(&g_orch.gyro_lpf[axis], hz, nominal_dt());
+}
+
+void orchestrator_get_alt_hold_config(alt_hold_config_t *config)
+{
+    if (config != NULL)
+        *config = g_orch.alt_hold_cfg;
+}
+
+void orchestrator_set_alt_hold_config(const alt_hold_config_t *config)
+{
+    if (config == NULL)
+        return;
+
+    g_orch.alt_hold_cfg = *config;
+    alt_hold_set_config(&g_orch.alt_hold, config);
 }
 
 void orchestrator_get_tuning(orchestrator_tuning_t *t)

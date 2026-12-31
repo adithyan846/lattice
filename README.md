@@ -28,6 +28,7 @@ Lattice flies an F450 quadcopter from an ARIES v3 board: a fixed-rate 500 Hz con
 - 500 Hz cascaded control: angle loop → rate PID per axis, Quad-X mixer, 250 Hz ESC output
 - Fixed-point maths throughout (Q16.16, Q4.28 gains); no floating point in the loop
 - I-term hold until takeoff throttle, gyro and D-term low-pass filters, level trim and level calibration
+- Barometer altitude hold (AUX2 off → on): alpha-beta altitude / climb-rate estimator feeding an altitude P → climb-rate PI → throttle controller; aborts if barometer samples go stale
 - Pre-flight self test on every power-up: ESC outputs, IMU, barometer, receiver, stick check, optional motor test
 - Arming only by an off → on switch flip, disarmed, throttle at zero, tilt under 25°, gyro calibrated, and roll/pitch estimate within 3° of an accelerometer reading near 1 g
 - ESC hang guard: if the firmware stops writing, the PWM pulses end within ~200 ms and the ESCs stop the motors. The motors then stay off: the drone disarms, and only the arm switch moved off and then on again, with throttle at zero and the other arming checks passing, starts them again ("motor guard" event)
@@ -39,6 +40,7 @@ Lattice flies an F450 quadcopter from an ARIES v3 board: a fixed-rate 500 Hz con
 - ESP32 bridge on I2C1 (or a UART): joins your Wi-Fi (or makes its own), logs every flight to its flash, serves logs over HTTP
 - **Lattice PID Tuner** (PyQt6): live graphs, parameter editing, save to board, event console with the start-up checks from power-on, flight-log viewer and an automatic flight-health report
 - Works over Wi-Fi (ESP32) or directly over the ARIES USB cable
+- **Mission Planner** (view only, MAVLink v2 over UDP 14550): attitude, sensor status and event messages; not yet tested on the board
 
 ## Hardware
 
@@ -119,6 +121,11 @@ make monitor    # serial console, 115200 (Ctrl-A Ctrl-Q quits)
 2. Power the drone and keep it level and still: the self test runs for ~10–40 s.
 3. Move the sticks when the stick check asks. The board then reaches **DISARMED** (or **NOT SAFE** with the reason).
 4. Arm with the arm switch (AUX1). Raise the throttle briskly through takeoff.
+5. In flight, flip **AUX2 off → on** to engage altitude hold. Move the throttle
+   away from the engage position to change the target altitude (up to 100 cm/s),
+   and return it there to stop climbing or descending. Flip AUX2 off (or disarm)
+   to release. A stale barometer aborts the hold and requires cycling AUX2 off
+   before it can be engaged again.
 
 ## Ground station and PID tuning
 
@@ -156,6 +163,7 @@ platform/thejas32/  HAL implementation, board pin map, linker script
 tests/              hardware test programs (one part each) and tests/host unit tests
 tools/tuner/        PID Tuner app, protocol library, flight-health report, ESP32 firmware
 tools/gcs_app/      earlier serial GCS app
+third_party/        official MAVLink v2 headers (only the messages we send)
 sim/                laptop SITL experiments
 notes/              design notes and wiki
 freertos-thejas32/  VEGA BSP and FreeRTOS port (git submodule)
@@ -175,7 +183,7 @@ freertos-thejas32/  VEGA BSP and FreeRTOS port (git submodule)
 
 Tracked on GitHub: <https://github.com/adithyan846/lattice/issues>. The main ones for v1:
 
-- Receiver loss while armed disarms immediately — the drone falls ([#5](https://github.com/adithyan846/lattice/issues/5))
+- Receiver loss in flight now starts a level, controlled descent instead of a fall. This is **tested in the simulator only, not yet flown**; without a working barometer the landing is hard ([#5](https://github.com/adithyan846/lattice/issues/5))
 - Flight logs can have 2–3 s gaps; the ESP32's log storage fills up ([#2](https://github.com/adithyan846/lattice/issues/2), [#3](https://github.com/adithyan846/lattice/issues/3))
 - No authentication on the Wi-Fi tuning commands ([#6](https://github.com/adithyan846/lattice/issues/6))
 - The barometer is read but not used for control (no altitude hold)
@@ -187,11 +195,13 @@ This is experimental flight software.
 
 - Remove the propellers for any bench work, motor test or firmware change.
 - Fly in an open area, away from people, with the arm switch under your thumb.
+- **The arm switch is the kill switch.** Switching the transmitter off in flight does not stop the motors: the drone descends by itself.
 - Keep the throttle near hover if the drone drifts; do not cut it while tilted in the air.
+- Altitude hold is barometer-only: it holds relative barometric altitude, can drift with air pressure, temperature or airflow, and aborts if samples go stale. Test it at a safe height with a clear area below.
 - Change parameters only while disarmed unless you know the in-flight limits (see the PID Tuner README).
 
 ## License
 
 Lattice is released under the [MIT License](LICENSE).
 
-Third-party code keeps its own license: FreeRTOS (MIT, `freertos-thejas32/FreeRTOS_Source/LICENSE.md`) and the CDAC VEGA SDK (its own terms, in the submodule).
+Third-party code keeps its own license: the MAVLink headers (MIT, `third_party/mavlink/COPYING`), FreeRTOS (MIT, `freertos-thejas32/FreeRTOS_Source/LICENSE.md`) and the CDAC VEGA SDK (its own terms, in the submodule).

@@ -29,6 +29,12 @@ typedef enum
     T_ITERM_TAKEOFF,
     T_TRIM_ROLL,
     T_TRIM_PITCH,
+    T_ALT_POS_P,
+    T_ALT_VEL_P,
+    T_ALT_VEL_I,
+    T_ALT_MAX_VS,
+    T_ALT_MIN_THR,
+    T_ALT_MAX_THR,
 } target_t;
 
 typedef struct
@@ -65,6 +71,12 @@ static const param_def_t g_defs[] =
     { "ITERM_TAKEOFF", T_ITERM_TAKEOFF, 0, 2, 0, 10,     90 }, /* throttle   */
     { "ACC_TRIM_ROLL", T_TRIM_ROLL,     0, 2, 0, -1000, 1000 }, /* +-10 deg  */
     { "ACC_TRIM_PITCH",T_TRIM_PITCH,    0, 2, 0, -1000, 1000 }, /* +-10 deg  */
+    { "ALT_POS_P",     T_ALT_POS_P,     0, 2, 0, 0,      500 }, /* 0..5       */
+    { "ALT_VEL_P",     T_ALT_VEL_P,     0, 4, 0, 0,     1000 }, /* 0..0.1     */
+    { "ALT_VEL_I",     T_ALT_VEL_I,     0, 5, 0, 0,    10000 }, /* 0..0.1     */
+    { "ALT_MAX_VS",    T_ALT_MAX_VS,    0, 0, 0, 10,     500 }, /* cm/s       */
+    { "ALT_MIN_THR",   T_ALT_MIN_THR,   0, 2, 0, 0,      100 }, /* throttle   */
+    { "ALT_MAX_THR",   T_ALT_MAX_THR,   0, 2, 0, 0,      100 }, /* throttle   */
 };
 
 #undef A
@@ -105,7 +117,9 @@ static int32_t scaled_to_fixed(int32_t scaled, uint32_t shift, uint8_t decimals)
 static int32_t read_value(const param_def_t *d)
 {
     pid_params_t pid;
+    alt_hold_config_t alt;
     orchestrator_get_rate_pid((orch_axis_t)d->axis, &pid);
+    orchestrator_get_alt_hold_config(&alt);
 
     switch ((target_t)d->target)
     {
@@ -126,6 +140,12 @@ static int32_t read_value(const param_def_t *d)
         orchestrator_get_level_trim(&r, &p);
         return fixed_to_scaled(d->target == T_TRIM_ROLL ? r : p, 16, d->decimals);
     }
+    case T_ALT_POS_P:     return fixed_to_scaled(alt.pos_p, 16, d->decimals);
+    case T_ALT_VEL_P:     return fixed_to_scaled(alt.vel_p, 16, d->decimals);
+    case T_ALT_VEL_I:     return fixed_to_scaled(alt.vel_i, 16, d->decimals);
+    case T_ALT_MAX_VS:    return fixed_to_scaled(alt.max_vs, 16, d->decimals);
+    case T_ALT_MIN_THR:   return fixed_to_scaled(alt.min_thr, 16, d->decimals);
+    case T_ALT_MAX_THR:   return fixed_to_scaled(alt.max_thr, 16, d->decimals);
     }
     return 0;
 }
@@ -133,8 +153,10 @@ static int32_t read_value(const param_def_t *d)
 static void write_value(const param_def_t *d, int32_t scaled)
 {
     pid_params_t pid;
+    alt_hold_config_t alt;
     orch_axis_t axis = (orch_axis_t)d->axis;
     orchestrator_get_rate_pid(axis, &pid);
+    orchestrator_get_alt_hold_config(&alt);
 
     switch ((target_t)d->target)
     {
@@ -171,6 +193,30 @@ static void write_value(const param_def_t *d, int32_t scaled)
         orchestrator_set_level_trim(r, p);
         return;
     }
+    case T_ALT_POS_P:
+        alt.pos_p = scaled_to_fixed(scaled, 16, d->decimals);
+        orchestrator_set_alt_hold_config(&alt);
+        return;
+    case T_ALT_VEL_P:
+        alt.vel_p = scaled_to_fixed(scaled, 16, d->decimals);
+        orchestrator_set_alt_hold_config(&alt);
+        return;
+    case T_ALT_VEL_I:
+        alt.vel_i = scaled_to_fixed(scaled, 16, d->decimals);
+        orchestrator_set_alt_hold_config(&alt);
+        return;
+    case T_ALT_MAX_VS:
+        alt.max_vs = scaled_to_fixed(scaled, 16, d->decimals);
+        orchestrator_set_alt_hold_config(&alt);
+        return;
+    case T_ALT_MIN_THR:
+        alt.min_thr = scaled_to_fixed(scaled, 16, d->decimals);
+        orchestrator_set_alt_hold_config(&alt);
+        return;
+    case T_ALT_MAX_THR:
+        alt.max_thr = scaled_to_fixed(scaled, 16, d->decimals);
+        orchestrator_set_alt_hold_config(&alt);
+        return;
     }
 
     orchestrator_set_rate_pid(axis, &pid);

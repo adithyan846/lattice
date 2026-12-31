@@ -29,6 +29,16 @@ int barometer_update(void)
     return bmp280_update();
 }
 
+int barometer_start_continuous(void)
+{
+    return bmp280_start_continuous();
+}
+
+int barometer_poll(void)
+{
+    return bmp280_poll();
+}
+
 void barometer_publish(const barometer_data_t *data)
 {
     if (data == NULL)

@@ -33,7 +33,7 @@ fix16_t fix16_div(fix16_t a, fix16_t b) {
     }
 
     /* restore the scale factor that division cancels out */
-    int64_t result = ((int64_t)a << 16) / b;
+    int64_t result = ((int64_t)a * 65536) / b;
 
     if (result > FIX16_MAX) return FIX16_MAX;
     if (result < FIX16_MIN) return FIX16_MIN;

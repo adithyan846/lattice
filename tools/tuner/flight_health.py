@@ -62,7 +62,7 @@ def check_events(log):
     lost_armed = [e for e in by_code.get(5, []) if e.aux]
     if lost_armed:
         out.append(Finding(BAD, f"Receiver signal lost IN FLIGHT ({len(lost_armed)}x)",
-                           "The motors were stopped. Check receiver antennas (away from the ESP32 and carbon), "
+                           "The drone descended or disarmed by itself. Check receiver antennas (away from the ESP32 and carbon), "
                            "range, and that the transmitter battery is good.", lost_armed[0].time_ms / 1000))
     if 8 in by_code:
         out.append(Finding(BAD, "IMU lost (failsafe)", "The gyro/accelerometer stopped answering. Check the IMU "

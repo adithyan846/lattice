@@ -90,8 +90,9 @@ Mount the ESP32's antenna away from the RC receiver's antennas.
    The app finds the ESP32 by itself (`lattice-drone.local`, else 192.168.4.1).
    *Without the ESP32:* plug the ARIES's USB cable and pick its `/dev/ttyUSB…`.
 
-The badge shows **DISARMED** (green) / **ARMED** (red) / **NOT SAFE** (red,
-with the reason). Tip: <http://lattice-drone.local> (or <http://192.168.4.1>
+The badge shows **DISARMED** (green) / **ARMED** (red) / **ARMED ALT**
+(purple, altitude hold engaged) / **NOT SAFE** (red, with the reason).
+Tip: <http://lattice-drone.local> (or <http://192.168.4.1>
 on the drone's own network) shows the drone's status in any browser. Phones
 often cannot open `.local` names: the ESP32's address is also listed under the
 hotspot's "connected devices".
@@ -106,7 +107,13 @@ hotspot's "connected devices".
 - **Parameters**: type a value (box turns amber) → **Enter** sends that one,
   **Ctrl+Enter** sends all. *On board* is what the drone really uses.
   While armed only P/I/D/IMAX/ANGLE_P can change, lowered freely, raised at
-  most 2× per step.
+  most 2× per step. The altitude hold parameters (`ALT_POS_P`, `ALT_VEL_P`,
+  `ALT_VEL_I`, `ALT_MAX_VS`, `ALT_MIN_THR`, `ALT_MAX_THR`) are disarmed-only.
+- **Altitude hold** — flip AUX2 off → on in flight to engage. The throttle
+  position at engage is the hold throttle; moving the throttle away from it
+  commands a climb or descent (up to `ALT_MAX_VS`), and returning it holds the
+  new target. AUX2 off or disarming releases the hold. A stale barometer
+  aborts the hold and latches until AUX2 is cycled off.
 - **Board memory**
   - **Save to board** — stores the values in the ARIES's own flash; they are
     loaded at every power-on. Disarmed only (the board pauses ~0.5 s).
@@ -121,7 +128,8 @@ hotspot's "connected devices".
 
 ### Events
 Everything the flight controller reports: arming, refused arming (and why),
-receiver lost, IMU faults, loop overruns, motor saturation, parameter saves…
+receiver lost, IMU faults, barometer faults, altitude hold engage / disengage /
+abort, loop overruns, motor saturation, parameter saves…
 The board keeps its last 32 events, so the list fills in when you connect.
 Errors also appear in the status bar; the tab shows **(!)** when something
 serious happened.
@@ -145,6 +153,22 @@ fills up the **oldest** log is deleted.
     receiver losses, IMU faults, loop overruns.
   - **Events** — double-click one to jump to it.
   - **Parameters** — the values in use during that log.
+
+---
+
+## Mission Planner (view only)
+
+Needs ESP32 firmware 1.3. Laptop on the same Wi-Fi, choose **UDP**, port
+**14550**, Connect. If nothing is found (some hotspots block broadcast), use
+**UDPCl** with the ESP32's address and port 14550. The Tuner app can run at the
+same time.
+
+- "Getting Params" does not finish, because the drone has no MAVLink
+  parameters: press **Cancel**.
+- Nothing you press there reaches the flight controller.
+- Yaw comes from an uncalibrated compass: do not rely on it.
+
+Not yet tested on the drone. Details: `notes/agents/NOTE_mavlink.md`.
 
 ---
 

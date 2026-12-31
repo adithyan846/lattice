@@ -295,6 +295,7 @@ int esp_link_read(uint8_t *data, uint32_t max)
     return (int)n;
 }
 
+uint32_t esp_link_tx_pending(void)  { return g.tx_head - g.tx_tail; }
 bool esp_link_up(void)              { return g.up; }
 uint32_t esp_link_rounds_ok(void)   { return g.ok; }
 uint32_t esp_link_rounds_bad(void)  { return g.bad; }
@@ -333,6 +334,7 @@ int esp_link_read(uint8_t *data, uint32_t max)
     return hal_uart_read(BOARD_ESP_UART, data, max, 0);
 }
 
+uint32_t esp_link_tx_pending(void)  { return hal_uart_tx_pending(BOARD_ESP_UART); }
 bool esp_link_up(void)              { return false; }
 uint32_t esp_link_rounds_ok(void)   { return 0; }
 uint32_t esp_link_rounds_bad(void)  { return 0; }
@@ -347,6 +349,7 @@ bool esp_link_service(uint32_t now_ms) { (void)now_ms; return false; }
 int esp_link_write_nb(const uint8_t *data, uint32_t len) { (void)data; (void)len; return -ENODEV; }
 int esp_link_write(const uint8_t *data, uint32_t len) { (void)data; (void)len; return -ENODEV; }
 int esp_link_read(uint8_t *data, uint32_t max) { (void)data; (void)max; return 0; }
+uint32_t esp_link_tx_pending(void)  { return 0; }
 bool esp_link_up(void)              { return false; }
 uint32_t esp_link_rounds_ok(void)   { return 0; }
 uint32_t esp_link_rounds_bad(void)  { return 0; }

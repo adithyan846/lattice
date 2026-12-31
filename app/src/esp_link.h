@@ -55,6 +55,9 @@ int esp_link_write_nb(const uint8_t *data, uint32_t len);
 /* The same, but waits for room, at most 100 ms.  Not for the control loop. */
 int esp_link_write(const uint8_t *data, uint32_t len);
 
+/* Bytes queued and not yet with the ESP32. */
+uint32_t esp_link_tx_pending(void);
+
 /* Bytes from the ESP32: 0..max, never waits. */
 int esp_link_read(uint8_t *data, uint32_t max);
 

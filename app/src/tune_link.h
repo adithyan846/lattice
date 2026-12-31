@@ -25,7 +25,8 @@
  *        self-test failed and flight control never started, 6 = STARTING:
  *        the self-test is still running),
  *        u8 flags (bit0 armed, bit1 imu_ok, bit2 rc_link, bit3 baro_ok,
- *                  bit4 I-term active (airborne), bit5 level calibration running),
+ *                  bit4 I-term active (airborne), bit5 level calibration running,
+ *                  bit6 altitude hold engaged),
  *        u8 self-test FAILs (bit0 ESC, bit1 IMU, bit2 barometer, bit3 receiver),
  *        u32 uptime_ms, u16 stream_hz, u16 param_count,
  *        u16 tick_us_max, u16 late_us_max   (since the last heartbeat)
@@ -39,6 +40,11 @@
  *        during the self-test.  flags bit0: the line ended with a bare CR, so
  *        the next line redraws it (live stick display); bit1: the line goes
  *        on in the next TEXT frame (lines longer than 60 characters).
+ *   0x05 MAVLINK one complete MAVLink v2 packet (<= 64 bytes, mavlink_out.h),
+ *        UART2 only and only while the ESP32 asks for it (0x8D).  The ESP32
+ *        unwraps it to UDP 14550 for Mission Planner.  Lowest priority: it is
+ *        sent only when the UART2 queue is almost empty and no parameter or
+ *        event is waiting.
  *   0x02 SAMPLE  at stream_hz, 58 bytes
  *        u32 count (control updates since boot; gaps = lost samples)
  *        u32 time_us
@@ -74,6 +80,8 @@
  *   0x8B STORE_GET                  -> STORE_STATUS 0x22: u8 saved, u32 seq,
  *                                      u8 slot, u16 loaded, u16 skipped,
  *                                      i16 last flash error
+ *   0x8D MAVLINK_ON (ESP32, any state) -> no reply: send MAVLINK frames for
+ *                                      the next 3 s.  Repeat every second.
  *   0x90 FLASH_INFO (not armed)     -> 0x20: i8 ret, u8 id[3], u32 size,
  *                                      u32 write window start, end
  *   0x91 FLASH_READ u32 addr, u8 n  -> 0x21: u32 addr, i8 ret, u8 n, data

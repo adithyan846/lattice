@@ -12,6 +12,12 @@
 //    is not committed).  The network must be 2.4 GHz.
 //  * Live link for the Lattice PID Tuner app: UDP port 14561.  Every frame from
 //    the ARIES goes to the app; app commands go to the ARIES.
+//  * Mission Planner (or another MAVLink ground station): UDP port 14550, VIEW
+//    ONLY.  The ARIES sends MAVLink packets inside tuner frames; we unwrap them.
+//    Heartbeats are broadcast until a ground station answers, then it gets
+//    everything.  What it sends to us is thrown away and never reaches the
+//    ARIES, so it cannot arm, move a motor or change a setting.  MAVLink is
+//    not logged and not sent to the Tuner app.
 //  * Flight logger: everything the ARIES sends is saved in the ESP32's flash
 //    (LittleFS), one file per ARIES power-on ("session"):
 //      - heartbeats (5 Hz), events/errors and parameter lists: always
@@ -83,6 +89,8 @@ static const int      LED_PIN        = 2;
 
 static const uint16_t UDP_PORT       = 14561;            // the app sends here
 static const uint32_t APP_TIMEOUT_MS = 5000;             // app silent -> stop forwarding
+static const uint16_t MAV_PORT       = 14550;            // Mission Planner's default UDP port
+static const uint32_t MAV_TIMEOUT_MS = 10000;            // ground station silent -> broadcast again
 
 static const uint16_t BOARD_STREAM_HZ = 100;             // what we ask the ARIES for
 static const uint32_t LOG_MIN_TICKS  = 10;              // >= 10 control ticks (20 ms) apart -> 50 Hz
@@ -97,10 +105,10 @@ static const size_t   MAX_CHUNK      = 32768;            // per download request
 
 // --------------------------- protocol constants -----------------------------
 static const uint8_t SYNC1 = 0xA5, SYNC2 = 0x5A;
-static const uint8_t T_HEARTBEAT = 0x01, T_SAMPLE = 0x02, T_EVENT = 0x03, T_TEXT = 0x04;
+static const uint8_t T_HEARTBEAT = 0x01, T_SAMPLE = 0x02, T_EVENT = 0x03, T_TEXT = 0x04, T_MAVLINK = 0x05;
 static const uint8_t ST_STARTING = 6;                     // board self-test still running
 static const uint8_t T_ACK = 0x11;
-static const uint8_t T_PING = 0x81, T_PARAM_LIST = 0x82, T_STREAM = 0x85, T_EVENTS_GET = 0x8C;
+static const uint8_t T_PING = 0x81, T_PARAM_LIST = 0x82, T_STREAM = 0x85, T_EVENTS_GET = 0x8C, T_MAVLINK_ON = 0x8D;
 static const uint8_t T_LOGINFO = 0x40;                   // written by this logger only
 // LOGINFO kinds
 static const uint8_t LI_SESSION = 1, LI_FLIGHT_START = 2, LI_FLIGHT_END = 3,
@@ -110,6 +118,7 @@ static const size_t  MAX_FRAME = 6 + 64;
 // ------------------------------- state --------------------------------------
 WebServer server(80);
 WiFiUDP   udp;
+WiFiUDP   mav_udp;
 
 struct Board {
   bool     seen = false;           // any heartbeat since ESP boot
@@ -131,6 +140,13 @@ struct App {
   uint32_t  first_ms = 0;
   uint32_t  rx_packets = 0;                    // UDP packets received from any app
 } app;
+
+struct Gcs {                                   // MAVLink ground station
+  bool      active = false;
+  IPAddress ip;
+  uint16_t  port = 0;
+  uint32_t  last_ms = 0;
+} gcs;
 
 static char board_text[64] = "";              // newest self-test line from the board
 // This session's start-up messages (TEXT frames), replayed to an app that
@@ -325,6 +341,45 @@ static void app_forward(const uint8_t *f, size_t n) {
   app.len += n;
 }
 
+// ------------------------------- MAVLink (view only) ------------------------
+// One packet from the ARIES -> one UDP datagram.
+static void mav_forward(const uint8_t *m, size_t n) {
+  if (n < 12 || m[0] != 0xFD) return;
+  if (gcs.active) {
+    mav_udp.beginPacket(gcs.ip, gcs.port);
+  } else {
+    bool heartbeat = m[7] == 0 && m[8] == 0 && m[9] == 0;     // message id 0
+    if (!heartbeat) return;
+    mav_udp.beginPacket(wifi_sta ? WiFi.broadcastIP() : WiFi.softAPBroadcastIP(), MAV_PORT);
+  }
+  mav_udp.write(m, n);
+  mav_udp.endPacket();
+}
+
+// Only learns who is listening.  The content is dropped here on purpose: do not
+// pass it to the ARIES.
+static void poll_gcs() {
+  int size = mav_udp.parsePacket();
+  if (size > 0) {
+    uint8_t first = 0;
+    int n = mav_udp.read(&first, 1);
+    bool same = gcs.active && gcs.ip == mav_udp.remoteIP() && gcs.port == mav_udp.remotePort();
+    if (n == 1 && (first == 0xFD || first == 0xFE) && (same || !gcs.active)) {   // MAVLink 2 or 1
+      if (!gcs.active) {
+        gcs.ip = mav_udp.remoteIP(); gcs.port = mav_udp.remotePort();
+        gcs.active = true;
+        Serial.printf("[mavlink] ground station %s:%u\n", gcs.ip.toString().c_str(), gcs.port);
+      }
+      gcs.last_ms = millis();
+    }
+    mav_udp.flush();
+  }
+  if (gcs.active && millis() - gcs.last_ms > MAV_TIMEOUT_MS) {
+    gcs.active = false;
+    Serial.println("[mavlink] ground station gone");
+  }
+}
+
 // ------------------------------- logging -------------------------------------
 static bool name_to_num(const char *name, uint32_t *num) {
   // "00012.ltl" -> 12
@@ -481,6 +536,10 @@ static void on_board_frame(const uint8_t *f, size_t n) {
   uint8_t type = f[2], len = f[3];
   const uint8_t *p = f + 4;
   board.frames++;
+  if (type == T_MAVLINK) { mav_forward(p, len); return; }    // not logged, not for the app
+  // An ARIES that is still in its self-test, with firmware that does not know
+  // T_MAVLINK_ON, refuses it every second: keep that out of the log.
+  if (type == T_ACK && len >= 1 && p[0] == T_MAVLINK_ON) return;
   // The app's STREAM is answered by us (we ask the board for BOARD_STREAM_HZ),
   // so every STREAM ack from the board is for our own request: keep it here.
   if (type == T_ACK && len >= 1 && p[0] == T_STREAM) return;
@@ -829,6 +888,7 @@ void setup() {
   }
 
   udp.begin(UDP_PORT);
+  mav_udp.begin(MAV_PORT);
   server.on("/", HTTP_GET, h_root);
   server.on("/api/status", HTTP_GET, h_status);
   server.on("/api/logs", HTTP_GET, h_logs);
@@ -849,6 +909,7 @@ void loop() {
   if (now - last_ping >= 1000) {
     last_ping = now;
     send_to_board(T_PING, nullptr, 0);
+    send_to_board(T_MAVLINK_ON, nullptr, 0);
   }
   if (board_connected() && board.stream_hz != BOARD_STREAM_HZ && now - last_stream_req >= 1000) {
     last_stream_req = now;
@@ -863,6 +924,7 @@ void loop() {
     Serial.println("[app] disconnected");
   }
   if (app.len > 0 && millis() - app.first_ms >= 20) app_flush();
+  poll_gcs();
 
   // 4. logger
   if (lg.wlen > 0 && millis() - lg.last_flush_ms >= FLUSH_MS) log_flush();
