@@ -68,6 +68,7 @@ typedef enum
     EV_FS_DESCENT,          /* aux: ev_fs_descent_t, value: altitude cm                         */
     EV_MOTOR_GUARD,         /* the hang guard cut the motors: disarmed and locked until the
                                arm switch goes off and on; value: ms without a motor write  */
+    EV_BATTERY,             /* aux: battery_state_t, value: pack mV, 0 = unknown                */
 } ev_code_t;
 
 /* Descent after a lost radio link */
@@ -96,6 +97,7 @@ typedef enum
     EV_ARM_UNSETTLED,       /* estimate over 3 deg from the accelerometer angle */
     EV_ARM_NOT_1G,          /* accelerometer not near 1 g                       */
     EV_ARM_GYRO_CAL,        /* gyro calibration failed: keep still and restart  */
+    EV_ARM_BATTERY,         /* battery critical                                 */
 } ev_arm_reason_t;
 
 /* Level calibration not started; also the ACK status of LEVEL_CAL (tune_link.h) */

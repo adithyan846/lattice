@@ -35,6 +35,8 @@ typedef enum
     T_ALT_MAX_VS,
     T_ALT_MIN_THR,
     T_ALT_MAX_THR,
+    T_BATT_DIVIDER,
+    T_BATT_ACTION,
 } target_t;
 
 typedef struct
@@ -77,6 +79,8 @@ static const param_def_t g_defs[] =
     { "ALT_MAX_VS",    T_ALT_MAX_VS,    0, 0, 0, 10,     500 }, /* cm/s       */
     { "ALT_MIN_THR",   T_ALT_MIN_THR,   0, 2, 0, 0,      100 }, /* throttle   */
     { "ALT_MAX_THR",   T_ALT_MAX_THR,   0, 2, 0, 0,      100 }, /* throttle   */
+    { "BATT_DIVIDER",  T_BATT_DIVIDER,  0, 3, 0, 1000, 30000 }, /* pack / pin */
+    { "BATT_ACTION",   T_BATT_ACTION,   0, 0, 0, 0,        1 }, /* 0 = off    */
 };
 
 #undef A
@@ -85,6 +89,7 @@ static const param_def_t g_defs[] =
 #define PARAM_COUNT     (sizeof(g_defs) / sizeof(g_defs[0]))
 
 static int32_t g_default[PARAM_COUNT];
+static bool    g_loading;       /* values come from the saved record */
 
 /* ============================================================================
  * FIXED POINT <-> SCALED DECIMAL  (rounded half away from zero; the level
@@ -146,6 +151,8 @@ static int32_t read_value(const param_def_t *d)
     case T_ALT_MAX_VS:    return fixed_to_scaled(alt.max_vs, 16, d->decimals);
     case T_ALT_MIN_THR:   return fixed_to_scaled(alt.min_thr, 16, d->decimals);
     case T_ALT_MAX_THR:   return fixed_to_scaled(alt.max_thr, 16, d->decimals);
+    case T_BATT_DIVIDER:  return fixed_to_scaled(orchestrator_get_batt_divider(), 16, d->decimals);
+    case T_BATT_ACTION:   return orchestrator_get_batt_action() ? 1 : 0;
     }
     return 0;
 }
@@ -217,6 +224,12 @@ static void write_value(const param_def_t *d, int32_t scaled)
         alt.max_thr = scaled_to_fixed(scaled, 16, d->decimals);
         orchestrator_set_alt_hold_config(&alt);
         return;
+    case T_BATT_DIVIDER:
+        orchestrator_set_batt_divider(scaled_to_fixed(scaled, 16, d->decimals), g_loading);
+        return;
+    case T_BATT_ACTION:
+        orchestrator_set_batt_action(scaled != 0, g_loading);
+        return;
     }
 
     orchestrator_set_rate_pid(axis, &pid);
@@ -230,6 +243,11 @@ void params_init(void)
 {
     for (uint32_t i = 0; i < PARAM_COUNT; i++)
         g_default[i] = read_value(&g_defs[i]);
+}
+
+void params_loading(bool on)
+{
+    g_loading = on;
 }
 
 uint16_t params_count(void)

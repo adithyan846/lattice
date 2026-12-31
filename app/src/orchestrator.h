@@ -1,6 +1,7 @@
 #ifndef LATTICE_ORCHESTRATOR_H
 #define LATTICE_ORCHESTRATOR_H
 
+#include "battery.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -65,6 +66,7 @@ typedef struct
     bool rc_ok;          /* iBUS link up and inside its timeout */
     bool compass_ok;     /* magnetometer found and configured */
     bool compass_valid;  /* at least one magnetometer sample received */
+    battery_status_t battery;
     bool compass_off_armed;  /* compass off while armed: values are from before */
 
     int32_t compass_heading_cdeg;      /* 0..35999, level magnetic heading */
@@ -173,6 +175,15 @@ void orchestrator_take_loop_stats(uint32_t *tick_us_max, uint32_t *late_us_max);
  * reaches this level (0..1), and again after it drops to the bottom. */
 fix16_t orchestrator_get_iterm_takeoff(void);
 void    orchestrator_set_iterm_takeoff(fix16_t throttle);
+
+/* Battery: pack volts / ADC pin volts, and the automatic action on CRITICAL
+ * (off at every first start).  `loading` = the value comes from the saved
+ * parameters.  Otherwise the action can be switched on only with a valid voltage,
+ * and a new divider switches it off. */
+fix16_t orchestrator_get_batt_divider(void);
+void    orchestrator_set_batt_divider(fix16_t ratio, bool loading);
+bool    orchestrator_get_batt_action(void);
+void    orchestrator_set_batt_action(bool on, bool loading);
 bool    orchestrator_is_airborne(void);     /* armed and I-term released */
 
 /* Level trim (degrees) subtracted from the estimated roll / pitch. */

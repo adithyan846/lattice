@@ -34,6 +34,8 @@
 #include "bmp280.h"
 #include "compass.h"
 #include "heading.h"
+#include "ads1015.h"
+#include "battery.h"
 #include "esc.h"
 #include "gps.h"
 #include "ibus.h"
@@ -72,6 +74,10 @@
 #define ORCH_COMPASS_PERIOD_US      50000U      /* 20 Hz magnetometer          */
 #define ORCH_COMPASS_RETRY_US       3000000U
 #define ORCH_COMPASS_LOST_READS     10U         /* failed reads in a row: 0.5 s */
+
+/* Battery warnings: none while the first readings arrive, CRITICAL is repeated. */
+#define ORCH_BATT_QUIET_MS          3000U
+#define ORCH_BATT_REPEAT_MS         10000U
 
 /* Compass calibration.  1 only with the numbers that tests/heading_bench.c printed
  * for THIS drone, after its axis check said PASS (notes/agents/NOTE_heading.md,
@@ -266,6 +272,15 @@ typedef struct
     bool compass_busy;   /* ... and such a read is running          */
     uint32_t compass_fails; /* failed reads in a row                */
     heading_t heading;   /* nose from true north                    */
+
+    ads1015_t adc;                  /* battery voltage, header J10 pin 2 */
+    battery_t batt;
+    bool     batt_action;           /* parameter BATT_ACTION             */
+    battery_state_t batt_told;      /* last state reported ...           */
+    bool     batt_told_any;
+    bool     batt_told_armed;
+    uint32_t batt_told_ms;          /* ... and when                      */
+    uint32_t batt_start_ms;
 
     orchestrator_state_t state;
 
@@ -725,6 +740,14 @@ void orchestrator_request_arm(bool arm)
         return;
     }
 
+    battery_status_t batt;
+    battery_get(&g_orch.batt, &batt);
+    if (batt.state == BATTERY_CRITICAL)
+    {
+        arm_refused(EV_ARM_BATTERY, "battery critical - fit a full pack");
+        return;
+    }
+
     if (ORCH_ARM_NEEDS_BARO && !alt_hold_baro_fresh(hal_time_us()))
     {
         arm_refused(EV_ARM_NO_BARO, "barometer not working - fix it, then switch OFF and ON");
@@ -819,6 +842,11 @@ static void load_default_settings(void)
     g_orch.alt_hold_cfg.max_vs  = ORCH_ALT_MAX_VS;
     g_orch.alt_hold_cfg.min_thr = ORCH_ALT_MIN_THR;
     g_orch.alt_hold_cfg.max_thr = ORCH_ALT_MAX_THR;
+
+    battery_config_t batt;
+    battery_default_config(&batt);
+    (void)battery_init(&g_orch.batt, &batt);
+    g_orch.batt_action = false;
 }
 
 /* Attitude with the level trim applied: what "level" means to the pilot. */
@@ -1774,6 +1802,44 @@ static void compass_service(uint32_t now)
         compass_sample();
 }
 
+/* Warnings only, as events: nothing here touches the flight. */
+static void battery_warn(uint32_t now_ms)
+{
+    battery_status_t st;
+    battery_get(&g_orch.batt, &st);
+    bool armed = g_orch.state == ORCH_STATE_ARMED;
+    bool arming = armed && !g_orch.batt_told_armed;
+    g_orch.batt_told_armed = armed;
+
+    if (!arming && (uint32_t)(now_ms - g_orch.batt_start_ms) < ORCH_BATT_QUIET_MS)
+        return;
+
+    bool changed = !g_orch.batt_told_any || st.state != g_orch.batt_told;
+    bool again = st.state == BATTERY_CRITICAL &&
+                 (uint32_t)(now_ms - g_orch.batt_told_ms) >= ORCH_BATT_REPEAT_MS;
+    if (!changed && !again && !(arming && st.state == BATTERY_UNKNOWN))
+        return;
+
+    g_orch.batt_told_any = true;
+    g_orch.batt_told = st.state;
+    g_orch.batt_told_ms = now_ms;
+    events_post(st.state == BATTERY_CRITICAL ? EV_CRITICAL :
+                st.state == BATTERY_OK ? EV_INFO : EV_WARNING,
+                EV_BATTERY, (uint16_t)st.state, st.voltage_valid ? st.voltage_mv : 0);
+}
+
+/* The ADC driver takes one small step per tick and never waits. */
+static void battery_service(uint32_t now_us)
+{
+    uint32_t now_ms = (uint32_t)hal_time_ms();
+    battery_input_t in = { .armed = g_orch.state == ORCH_STATE_ARMED };
+
+    ads1015_poll(&g_orch.adc, now_us);
+    in.volt_new = ads1015_take(&g_orch.adc, 0, &in.volt_pin_mv);
+    battery_update(&g_orch.batt, &in, now_ms);
+    battery_warn(now_ms);
+}
+
 /* ============================================================================
  * MOTOR OUTPUT
  * ========================================================================== */
@@ -2235,6 +2301,8 @@ int orchestrator_init(void)
     g_orch.last_esc_us = 0;
     g_orch.next_tick_us = now;
 
+    (void)ads1015_init(&g_orch.adc, 0x01, now);
+    g_orch.batt_start_ms = (uint32_t)hal_time_ms();
     baro_try_init();
     gps_take_over();
     (void)compass_try_init();
@@ -2300,6 +2368,7 @@ void orchestrator_tick(uint32_t now_us)
     esc_service(now_us);
     gps_service();
     compass_service(now_us);
+    battery_service(now_us);
     telemetry_service(now_us);
 
     g_orch.next_tick_us += ORCH_CONTROL_PERIOD_US;
@@ -2365,6 +2434,7 @@ void orchestrator_get_status(orchestrator_status_t *status)
     status->imu_ok = g_orch.imu_ok;
     status->baro_ok = g_orch.baro_ok;
     status->rc_ok = g_orch.rc_link;
+    battery_get(&g_orch.batt, &status->battery);
     status->compass_ok = g_orch.compass_ok;
     status->compass_off_armed = g_orch.compass_found && !g_orch.compass_bg && g_orch.state == ORCH_STATE_ARMED;
     status->compass_valid = g_orch.compass_valid;
@@ -2485,6 +2555,29 @@ void orchestrator_take_loop_stats(uint32_t *tick_us_max, uint32_t *late_us_max)
         *late_us_max = g_orch.late_us_max;
     g_orch.tick_us_max = 0;
     g_orch.late_us_max = 0;
+}
+
+fix16_t orchestrator_get_batt_divider(void) { return g_orch.batt.cfg.divider_ratio; }
+
+void orchestrator_set_batt_divider(fix16_t ratio, bool loading)
+{
+    battery_config_t cfg = g_orch.batt.cfg;
+    if (g_orch.state == ORCH_STATE_ARMED || ratio == cfg.divider_ratio)
+        return;
+    cfg.divider_ratio = ratio;
+    if (battery_set_config(&g_orch.batt, &cfg) && !loading)
+        g_orch.batt_action = false;         /* the voltage must be checked again */
+}
+
+bool orchestrator_get_batt_action(void) { return g_orch.batt_action; }
+
+void orchestrator_set_batt_action(bool on, bool loading)
+{
+    battery_status_t st;
+    battery_get(&g_orch.batt, &st);
+    if (g_orch.state == ORCH_STATE_ARMED || (on && !loading && !st.voltage_valid))
+        return;
+    g_orch.batt_action = on;
 }
 
 fix16_t orchestrator_get_iterm_takeoff(void) { return g_orch.iterm_takeoff; }

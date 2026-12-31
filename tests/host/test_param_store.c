@@ -68,7 +68,7 @@ static void test_save_load_roundtrip(void)
     CHECK_EQ(get("ITERM_TAKEOFF"), 50);
     param_store_boot_load();
     param_store_info(&info);
-    CHECK_EQ(info.loaded, 30);
+    CHECK_EQ(info.loaded, 32);
     CHECK_EQ(info.skipped, 0);
     CHECK_EQ(get("ITERM_TAKEOFF"), 40);
     CHECK_EQ(get("RATE_ROLL_D"), 210);
@@ -155,7 +155,7 @@ static void test_unknown_names_skipped(void)
     CHECK_EQ(param_store_load(), PSTORE_OK);
     pstore_info_t info;
     param_store_info(&info);
-    CHECK_EQ(info.loaded, 29);
+    CHECK_EQ(info.loaded, 31);
     CHECK_EQ(info.skipped, 1);
 }
 

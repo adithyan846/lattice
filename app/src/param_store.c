@@ -136,7 +136,9 @@ static pstore_status_t apply_slot(uint8_t slot, uint16_t count)
             skipped++;
             continue;
         }
+        params_loading(true);
         (void)params_set((uint16_t)id, (int32_t)rd32(e + PARAM_NAME_LEN), NULL);  /* clamps */
+        params_loading(false);
         loaded++;
     }
 

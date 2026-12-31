@@ -205,7 +205,9 @@ ARM_REASON = {1: "not ready (calibrating or failsafe)", 2: "throttle not at zero
               7: "barometer not working: fix it, then arm switch OFF and ON",
               8: "roll/pitch estimate over 3° from the accelerometer - keep still 10 s, then try again",
               9: "accelerometer not near 1 g - keep still; if it stays, check the IMU",
-              10: "gyro calibration failed - keep still and restart"}
+              10: "gyro calibration failed - keep still and restart",
+              11: "battery critical - fit a full pack"}
+BATTERY_STATE = {0: "UNKNOWN - no voltage reading", 1: "ok", 2: "LOW - land soon", 3: "CRITICAL - land now"}
 STATE_NAMES = {i: n for i, n in enumerate(STATES)}
 LEVEL_RESULT = {0: "done", 5: "failed: the drone moved", 6: "failed: tilted more than 10°",
                 8: "stopped: armed", 12: f"refused: {LEVEL_STATUS[12]}", 13: f"refused: {LEVEL_STATUS[13]}"}
@@ -260,6 +262,7 @@ EVENT_TEXT = {
          "arm switch off, then on, to arm again"),
     26: ("Altitude hold", lambda a, v: {0: f"engaged at {v} cm", 1: "disengaged",
                                           2: f"aborted: barometer failed (was {v} cm)"}.get(a, f"aux {a}")),
+    29: ("Battery", lambda a, v: BATTERY_STATE.get(a, str(a)) + (f" ({v / 1000:.1f} V)" if v > 0 else "")),
     27: ("Signal-loss descent", lambda a, v: f"{FS_DESCENT.get(a, f'aux {a}')} (at {v} cm)"),
 }
 

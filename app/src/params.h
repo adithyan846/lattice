@@ -52,6 +52,9 @@ typedef enum
 /* Call once after orchestrator_init(): records the defaults. */
 void params_init(void);
 
+/* true around loading the saved record: see orchestrator_set_batt_action(). */
+void params_loading(bool on);
+
 uint16_t params_count(void);
 
 /* Current value and description.  false for an unknown id. */

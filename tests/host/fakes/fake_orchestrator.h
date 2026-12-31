@@ -25,6 +25,9 @@ typedef struct
     bool         imu_bad;
     fix16_t      roll_deg, pitch_deg, gyro[3];
     bool         compass_ok, compass_valid;
+    fix16_t      batt_divider;
+    bool         batt_action;
+    battery_status_t battery;
     int32_t      heading_cdeg;
 } fake_orch_t;
 

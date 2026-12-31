@@ -183,7 +183,9 @@ static void event_text(const event_t *e, text_t *t)
     static const char *const refused[] =
         { NULL, "not disarmed", "throttle not at zero", "tilted", "IMU not ready",
           "ESC not ready", "other", "barometer not working",
-          "attitude not settled", "not near 1 g", "gyro calibration failed" };
+          "attitude not settled", "not near 1 g", "gyro calibration failed",
+          "battery critical" };
+    static const char *const battery[] = { "unknown", "ok", "LOW", "CRITICAL" };
     static const char *const check[] =
         { NULL, "ESC", "IMU", "barometer", "receiver", "sticks", "motors" };
     static const char *const result[] = { "skipped", "pass", "WARN", "FAIL" };
@@ -250,6 +252,16 @@ static void event_text(const event_t *e, text_t *t)
         add_name(t, check, COUNT(check), e->aux);
         add(t, ": ");
         add_name(t, result, COUNT(result), e->value);
+        break;
+    case EV_BATTERY:
+        add(t, "Battery ");
+        add_name(t, battery, COUNT(battery), e->aux);
+        if (e->value > 0)
+        {
+            add(t, ": ");
+            add_int(t, e->value);
+            add(t, " mV");
+        }
         break;
     default:                                /* a code added later */
         add(t, "Event ");
@@ -340,9 +352,21 @@ static bool build_sys_status(uint32_t now_ms, const mavlink_out_board_t *b)
     m.onboard_control_sensors_health = health;
     uint32_t load = (uint32_t)b->tick_us_max * 1000U / MO_LOOP_US;      /* 0.1 % */
     m.load = (uint16_t)(load > 1000U ? 1000U : load);
-    m.voltage_battery = MO_VOLTAGE_UNKNOWN; /* no battery sensor */
+    m.voltage_battery = MO_VOLTAGE_UNKNOWN;
     m.current_battery = -1;
     m.battery_remaining = -1;
+    if (!b->not_safe)
+    {
+        orchestrator_status_t st;
+        orchestrator_get_status(&st);
+        if (st.battery.voltage_valid)
+        {
+            m.voltage_battery = (uint16_t)st.battery.voltage_mv;
+            m.battery_remaining = st.battery.percent;
+        }
+        if (st.battery.current_valid)
+            m.current_battery = clamp_i16(st.battery.current_ma / 10);  /* 10 mA */
+    }
     (void)mavlink_msg_sys_status_encode(MO_SYSTEM_ID, MAV_COMP_ID_AUTOPILOT1, &g_msg, &m);
     return true;
 }

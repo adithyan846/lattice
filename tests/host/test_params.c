@@ -31,7 +31,7 @@ static void setup(void)
 static void test_table(void)
 {
     setup();
-    CHECK_EQ(params_count(), 30);
+    CHECK_EQ(params_count(), 32);
     param_info_t pi;
     CHECK(!params_get(params_count(), &pi));
     CHECK(!params_get(0, NULL));

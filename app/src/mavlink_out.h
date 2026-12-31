@@ -7,7 +7,7 @@
  * arrives as MAVLink can arm, move a motor or change a setting.
  *
  *   HEARTBEAT            1 Hz   quadrotor, generic autopilot
- *   SYS_STATUS           1 Hz   sensor health, loop load (no battery sensor)
+ *   SYS_STATUS           1 Hz   sensor health, loop load, battery (unknown without a sensor)
  *   ATTITUDE            10 Hz   yaw = uncalibrated compass, 0 without one
  *   GLOBAL_POSITION_INT  2 Hz   only with a fresh, good 3D GPS fix
  *   STATUSTEXT           on every new event (events.h), at most 5 per second

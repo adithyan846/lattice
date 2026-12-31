@@ -45,6 +45,7 @@ void fake_orch_reset(void)
     g_fake_orch.alt_cfg.max_thr = F16(0.85);
     g_fake_orch.alt_hold_active = false;
     g_fake_orch.alt_hold_request = false;
+    g_fake_orch.batt_divider = F16(6.6);
 }
 
 bool orchestrator_is_armed(void)            { return g_fake_orch.state == ORCH_STATE_ARMED; }
@@ -73,6 +74,11 @@ void orchestrator_set_iterm_takeoff(fix16_t t)  { g_fake_orch.iterm_takeoff = t;
 void orchestrator_get_level_trim(fix16_t *r, fix16_t *p) { *r = g_fake_orch.trim_roll; *p = g_fake_orch.trim_pitch; }
 void orchestrator_set_level_trim(fix16_t r, fix16_t p)   { g_fake_orch.trim_roll = r; g_fake_orch.trim_pitch = p; }
 
+fix16_t orchestrator_get_batt_divider(void)     { return g_fake_orch.batt_divider; }
+void orchestrator_set_batt_divider(fix16_t r, bool l) { (void)l; g_fake_orch.batt_divider = r; }
+bool orchestrator_get_batt_action(void)         { return g_fake_orch.batt_action; }
+void orchestrator_set_batt_action(bool on, bool l)    { (void)l; g_fake_orch.batt_action = on; }
+
 void orchestrator_get_status(orchestrator_status_t *s)
 {
     memset(s, 0, sizeof(*s));
@@ -86,6 +92,7 @@ void orchestrator_get_status(orchestrator_status_t *s)
     s->compass_ok = g_fake_orch.compass_ok;
     s->compass_valid = g_fake_orch.compass_valid;
     s->compass_heading_cdeg = g_fake_orch.heading_cdeg;
+    s->battery = g_fake_orch.battery;
 }
 
 void orchestrator_get_tuning(orchestrator_tuning_t *t)

@@ -307,6 +307,11 @@ static char sys_compass(void)
     return at != NULL ? at[-1] : '?';
 }
 
+static void find_state_event(event_t *e)
+{
+    for (uint16_t s = events_latest(); events_get(s, e) && e->code != EV_STATE; s--) { }
+}
+
 static void set_armed(bool on)
 {
     g_aux1 = on ? 2000 : 1000;
@@ -378,7 +383,7 @@ static void test_read_while_armed(void)
     event_t e;
     watch_start();
     set_armed(true);
-    CHECK(events_get(events_latest(), &e));
+    find_state_event(&e);
     CHECK(e.code == EV_STATE && e.aux == ORCH_STATE_ARMED && e.value == 0);
     fake_uart_tx_clear(HAL_UART_0);
     uint32_t n = samples(5000);                 /* 10 s at 20 Hz */
@@ -498,7 +503,7 @@ static void test_shared_bus_off_while_armed(void)
     CHECK(compass_good());
     watch_start();
     set_armed(true);
-    CHECK(events_get(events_latest(), &e));
+    find_state_event(&e);
     CHECK(e.code == EV_STATE && e.aux == ORCH_STATE_ARMED && e.value == 1);
     fly(200);
     fake_uart_tx_clear(HAL_UART_0);
