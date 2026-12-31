@@ -19,6 +19,9 @@ app/build/
 notes/.obsidian/workspace.json
 notes/.obsidian/workspace-mobile.json
 
+# Saved firmware binaries, one folder per version (local only)
+/bin/
+
 # Build artifacts
 build/
 *.elf
