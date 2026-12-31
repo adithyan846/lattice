@@ -23,6 +23,7 @@
 #include "esc.h"
 
 #include "hal_pwm.h"
+#include "hal_timer.h"
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -34,6 +35,10 @@
 
 static bool esc_ready = false;
 static uint16_t esc_pulse_us[ESC_MOTOR_COUNT];
+
+static bool     guard_on;
+static uint32_t guard_write_us;     /* last write (or guard switched on) */
+static uint32_t guard_cut_ms;       /* 0 = not cut, else locked          */
 
 /* ============================================================================
  * HELPERS
@@ -62,6 +67,8 @@ static bool esc_motor_valid(uint8_t motor)
 int esc_init(void)
 {
     esc_ready = false;
+    guard_on = false;
+    guard_cut_ms = 0;
 
     for (uint8_t motor = 0; motor < ESC_MOTOR_COUNT; motor++)
     {
@@ -110,12 +117,20 @@ int esc_write(const uint16_t pulse_us[ESC_MOTOR_COUNT])
     if (pulse_us == NULL)
         return ESC_ERR_INVALID;
 
+    bool locked = esc_guard_cut_ms() != 0U, blocked = false;
+
     for (uint8_t motor = 0; motor < ESC_MOTOR_COUNT; motor++)
     {
         clamped[motor] = esc_clamp(pulse_us[motor]);
+        if (locked && clamped[motor] > ESC_MIN_US)
+        {
+            clamped[motor] = ESC_MIN_US;
+            blocked = true;
+        }
         frame[motor] = clamped[motor];
     }
 
+    guard_write_us = hal_time_us();
     int ret = hal_pwm_write(frame, ESC_MOTOR_COUNT);
     if (ret != 0)
         return ESC_ERR_PWM;
@@ -123,7 +138,7 @@ int esc_write(const uint16_t pulse_us[ESC_MOTOR_COUNT])
     for (uint8_t motor = 0; motor < ESC_MOTOR_COUNT; motor++)
         esc_pulse_us[motor] = clamped[motor];
 
-    return ESC_OK;
+    return blocked ? ESC_ERR_GUARD : ESC_OK;
 }
 
 int esc_write_all(uint16_t pulse_us)
@@ -159,8 +174,26 @@ int esc_set_pulse_us(uint8_t motor, uint16_t pulse_us)
 
 int esc_set_hang_guard(bool on)
 {
+    guard_on = on;
+    guard_write_us = hal_time_us();
     return hal_pwm_set_auto_stop(on ? ESC_HANG_GUARD_FRAMES : 0U) == 0
            ? ESC_OK : ESC_ERR_PWM;
+}
+
+uint32_t esc_guard_cut_ms(void)
+{
+    if (guard_on && guard_cut_ms == 0U)
+    {
+        uint32_t gap_us = hal_time_us() - guard_write_us;
+        if (gap_us >= ESC_GUARD_CUT_US)
+            guard_cut_ms = gap_us / 1000U;
+    }
+    return guard_cut_ms;
+}
+
+void esc_guard_clear(void)
+{
+    guard_cut_ms = 0;
 }
 
 int esc_disarm(void)

@@ -62,6 +62,9 @@ typedef enum
     EV_SAVE_FAILED,         /* value: flash error                                               */
     EV_SELFTEST_ITEM,       /* aux: check (1 ESC, 2 IMU, 3 baro, 4 receiver, 5 sticks, 6 motors),
                                value: 0 skipped, 1 pass, 2 warn, 3 FAIL                          */
+    /* 26 and 27 are used on other branches */
+    EV_MOTOR_GUARD = 28,    /* the hang guard cut the motors: disarmed and locked until the
+                               arm switch goes off and on; value: ms without a motor write  */
 } ev_code_t;
 
 typedef enum

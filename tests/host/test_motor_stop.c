@@ -2,8 +2,8 @@
  * FILE ID         : test_motor_stop.c
  * PROJECT         : LATTICE - ARIES V3
  * DESCRIPTION     : Host test: motors stop before anything waits for the console,
- *                   arming waits for nothing, and a hung IMU read cannot keep the
- *                   motors running for more than 0.2 s.
+ *                   arming waits for nothing, and a hung IMU read ends the pulses
+ *                   within 0.2 s and keeps the motors off until the pilot arms again.
  *
  * Runs the real orchestrator.c, ibus.c, esc.c and platform pwm.c on a pretend PWM
  * controller.  Taken as given: in one-shot mode it sends RepeatCount frames after
@@ -56,7 +56,15 @@ static void PWMC_init(UC ch, UC mode, UC align, UC ie, UC opc, US repeat)
     pw[ch].repeat = repeat;
 }
 static void PWMC_Disable(void)                  { pw_on = false; }
-static void PWMC_Enable(void)                   { pw_on = true; pw_start = hal_time_us(); }
+static bool     pw_locked;                      /* from the end of a hang on ... */
+static uint32_t pw_restarts;                    /* ... no write may drive a motor */
+static void PWMC_Enable(void)
+{
+    pw_on = true;
+    pw_start = hal_time_us();
+    for (int ch = 0; pw_locked && ch < 4; ch++)
+        pw_restarts += pw[ch].on > 1000U * 100U;
+}
 
 #include "../../platform/thejas32/pwm.c"
 #include "../../devices/esc/esc.c"
@@ -73,6 +81,21 @@ static bool motors_driven(void)
     return false;
 }
 
+/* ---- every event passes here first (linker option --wrap) ---- */
+static uint32_t guard_events, guard_events_early;
+void __real_events_post(ev_severity_t s, ev_code_t c, uint16_t a, int32_t v);
+void __wrap_events_post(ev_severity_t s, ev_code_t c, uint16_t a, int32_t v)
+{
+    if (c == EV_MOTOR_GUARD)
+    {
+        guard_events++;
+        for (int ch = 0; ch < 4; ch++)          /* already back at "stopped"? */
+            guard_events_early += pw[ch].on != ESC_MIN_US * 100U;
+        guard_events_early += v < 195;
+    }
+    __real_events_post(s, c, a, v);
+}
+
 /* ============================================================================
  * SENSORS: a flat, still drone whose IMU can fail or hang
  * ========================================================================== */
@@ -80,7 +103,11 @@ typedef enum { IMU_GOOD, IMU_FAILS, IMU_HANGS } imu_mode_t;
 #define HANG_MS     650U                        /* one SPI wait, see README.md */
 
 static imu_mode_t imu_mode;
-static uint32_t   hangs, driven_max_ms, driven_again;
+static uint32_t   hangs, driven_max_ms;
+static uint32_t   hangs_left;                   /* then the IMU is good again */
+static bool       hang_ends_well;               /* the hung read succeeds late */
+static bool       stale_off;                    /* the frame kept says switch OFF */
+static uint16_t   g_throttle = 1000, g_aux1 = 1000;
 
 static void send_rc(void);
 
@@ -93,16 +120,22 @@ int imu_update(void)
         return -5;
 
     /* How long do the motors go on in this hang?  Counted in whole ms. */
-    if (hangs++ > 0U && motors_driven())
-        driven_again++;
+    hangs++;
     for (uint32_t ms = 0; ms < HANG_MS; ms++)
     {
         if (motors_driven() && ms + 1U > driven_max_ms)
             driven_max_ms = ms + 1U;
         fake_time_advance_ms(1);
     }
-    send_rc();                                  /* the ring buffer kept a good frame */
-    return -110;
+    pw_locked = true;
+    uint16_t aux1 = g_aux1;                     /* the ring buffer kept an old frame */
+    if (stale_off)
+        g_aux1 = 1000;
+    send_rc();
+    g_aux1 = aux1;
+    if (--hangs_left == 0U)
+        imu_mode = IMU_GOOD;
+    return hang_ends_well ? 0 : -110;
 }
 int imu_calibrate(void)                         { return 0; }
 imu_device_t imu_device_selected(void)          { return IMU_DEVICE_LSM6DSO; }
@@ -146,7 +179,6 @@ static void on_console_wait(uint32_t len)
     (void)hal_timer_delay_us(87U * len);
 }
 
-static uint16_t g_throttle = 1000, g_aux1 = 1000;
 static bool     g_no_signal;
 
 static void send_rc(void)
@@ -189,6 +221,8 @@ static void arm_and_spin(void)
 {
     g_throttle = g_aux1 = 1000;
     fly(100, true);
+    CHECK_EQ(pw_restarts, 0);
+    pw_locked = false;                          /* this flip may start them again */
     g_aux1 = 2000;
     waits = waits_driven = waits_armed = step_max_us = 0;
     fly(25, true);
@@ -268,18 +302,117 @@ static void test_imu_loss(void)
     imu_back();
 }
 
+static void hang(uint32_t reads)
+{
+    imu_mode = IMU_HANGS;
+    hangs_left = reads;
+    guard_events = 0;
+}
+
+/* The IMU is good again, the switch still ON: nothing starts the motors, not even
+ * throttle at the bottom, a direct motor command, or a flip with throttle up. */
+static void check_stays_off(void)
+{
+    static const uint16_t THR[2] = { 1300, 1000 };
+    for (int i = 0; i < 2; i++)
+    {
+        g_throttle = THR[i];
+        fly(3500, true);                        /* a failsafe has recovered by then */
+        CHECK(orchestrator_state() == ORCH_STATE_DISARMED);
+    }
+    if (esc_guard_cut_ms() != 0U)               /* asked for past the switch */
+        orchestrator_request_arm(true);
+    fly(4, true);
+    CHECK(!orchestrator_is_armed());
+    g_throttle = 1300;
+    g_aux1 = 1000;
+    fly(100, true);
+    g_aux1 = 2000;
+    fly(100, true);
+    CHECK(!orchestrator_is_armed());
+    g_throttle = 1000;
+    fly(100, true);
+    CHECK(!orchestrator_is_armed() && !motors_driven());
+    CHECK_EQ(pw_restarts, 0);
+}
+
+/* 1 to 5 hung reads in a row, failing or succeeding late, then good reads. */
 static void test_imu_hang(void)
 {
+    for (uint32_t k = 0; k < 20; k++)
+    {
+        uint32_t reads = 1U + k % 5U;
+        hang_ends_well = k / 5U % 2U;
+        stale_off = k >= 10U;
+        arm_and_spin();
+        hangs = driven_max_ms = 0;
+        waits = waits_driven = waits_armed = 0;
+        hang(reads);
+        fly(1, false);
+        CHECK(!orchestrator_is_armed() && !motors_driven());    /* at once */
+        CHECK_EQ(waits_driven, 0);
+        CHECK_EQ(waits_armed, 0);
+        CHECK_EQ(guard_events, 1);
+        CHECK(console_has("MOTOR GUARD"));
+        CHECK_EQ(esc_set_pulse_us(0, 1200), ESC_ERR_GUARD);
+        CHECK(!motors_driven());
+        fly(reads - 1U, false);
+        CHECK_EQ(hangs, reads);
+        CHECK(driven_max_ms > 0U && driven_max_ms <= 200U);
+        CHECK(orchestrator_state() == (reads == 5U && !hang_ends_well
+                                       ? ORCH_STATE_FAILSAFE : ORCH_STATE_DISARMED));
+        check_stays_off();
+        CHECK_EQ(guard_events, 1);
+        CHECK_EQ(guard_events_early, 0);
+    }
+    arm_and_spin();                             /* the pilot can arm again */
+    CHECK_EQ(esc_guard_cut_ms(), 0);
+}
+
+/* The switch goes on; the hang starts in that pass (before = 0: the drone is still
+ * disarmed, there is nothing to cut) or 1 to 6 passes later. */
+static void test_hang_while_arming(void)
+{
+    for (uint32_t k = 0; k < 7U * 5U * 4U; k++)
+    {
+        uint32_t before = k % 7U, reads = 1U + k / 7U % 5U;
+        hang_ends_well = k / 35U % 2U;
+        stale_off = k / 70U;
+        g_throttle = g_aux1 = 1000;
+        fly(100, true);
+        CHECK_EQ(pw_restarts, 0);
+        pw_locked = false;
+        g_aux1 = 2000;
+        fly(before, true);
+        CHECK_EQ(orchestrator_is_armed(), before > 0U);
+        hang(reads);
+        fly(reads, true);
+        CHECK(!orchestrator_is_armed() && !motors_driven());
+        check_stays_off();
+        CHECK_EQ(guard_events, before > 0U);
+        CHECK_EQ(guard_events_early, 0);
+    }
     arm_and_spin();
-    imu_mode = IMU_HANGS;
-    fly(5, false);
-    printf("       hung IMU: motors driven at most %u ms into a hang;\n"
-           "       KNOWN RISK: driven again after %u of %u hung reads\n",
-           driven_max_ms, driven_again, hangs);
-    CHECK_EQ(hangs, 5);
-    CHECK(driven_max_ms > 0U && driven_max_ms <= 200U);
-    check_stopped_before_print("IMU lost");     /* the fifth failed read ends it */
-    CHECK(orchestrator_state() == ORCH_STATE_FAILSAFE);
+}
+
+/* Start-up, arming, flying, disarming and a long wait never trip the guard. */
+static void test_normal_use_does_not_trip(void)
+{
+    guard_events = 0;
+    pw_locked = false;
+    (void)orchestrator_init();
+    fly(3000, true);
+    for (int i = 0; i < 3; i++)
+    {
+        arm_and_spin();
+        fly(5000, true);
+        CHECK(orchestrator_is_armed() && motors_driven());
+        g_aux1 = 1000;
+        fly(5000, true);
+        CHECK(!orchestrator_is_armed());
+    }
+    CHECK_EQ(guard_events, 0);
+    CHECK_EQ(esc_guard_cut_ms(), 0);
 }
 
 int main(void)
@@ -294,5 +427,7 @@ int main(void)
     RUN(test_switch_off);
     RUN(test_imu_loss);
     RUN(test_imu_hang);
+    RUN(test_hang_while_arming);
+    RUN(test_normal_use_does_not_trip);
     TEST_MAIN_END();
 }

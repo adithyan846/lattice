@@ -138,3 +138,8 @@ def test_armed_event_says_the_compass_is_off():
     armed = next(n for n, s in tp.STATE_NAMES.items() if s == "ARMED")
     assert "compass off while armed" in detail(armed, 1)
     assert "compass" not in detail(armed, 0)        # no compass fitted, or an older log
+
+
+def test_motor_guard_event():
+    title, detail = tp.EVENT_TEXT[28]
+    assert "GUARD" in title and "650 ms" in detail(0, 650) and "off, then on" in detail(0, 650)

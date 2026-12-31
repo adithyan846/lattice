@@ -50,6 +50,7 @@
 #define ESC_ERR_NOT_READY      -1   /* write before a good esc_init()     */
 #define ESC_ERR_INVALID        -2   /* bad motor index / NULL pointer     */
 #define ESC_ERR_PWM            -3   /* HAL PWM configuration/write failed */
+#define ESC_ERR_GUARD          -4   /* the hang guard cut the motors: locked */
 
 /*
  * Configure channels 0..3 and immediately drive all of them at 1000 us.
@@ -79,6 +80,17 @@ int esc_set_pulse_us(uint8_t motor, uint16_t pulse_us);
  * Takes effect on the next write. */
 #define ESC_HANG_GUARD_FRAMES   40U
 int esc_set_hang_guard(bool on);
+
+/* Once the guard has cut the motors they stay off: every write then sends
+ * ESC_MIN_US to all four, and returns ESC_ERR_GUARD if it asked for more, until
+ * esc_guard_clear().  A gap of one frame less than the guard already counts, so
+ * no write can fall just behind the last pulse and start the motors again.
+ * esc_guard_cut_ms(): 0 = not cut, else ms from the last write to the discovery. */
+#define ESC_GUARD_CUT_US        ((ESC_HANG_GUARD_FRAMES - 1U) * ESC_PWM_PERIOD_US)
+uint32_t esc_guard_cut_ms(void);
+
+/* Only for arming by the pilot: the motors may run again. */
+void esc_guard_clear(void);
 
 /* Drive every motor at ESC_MIN_US. */
 int esc_disarm(void);

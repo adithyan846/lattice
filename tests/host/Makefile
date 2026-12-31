@@ -53,7 +53,7 @@ SRC_test_rc_loss     := $(ROOT)/app/src/orchestrator.c $(ROOT)/app/src/events.c 
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
 # motors against prints and a hung IMU; esc.c and pwm.c are included by the test
 SRC_test_motor_stop  := $(filter-out %/esc.c,$(SRC_test_rc_loss))
-DEF_test_motor_stop  := -iquote $(ROOT)/freertos-thejas32/Demo/RISCV_CDAC_THEJAS32/thejas32_hal/drivers/vega-sdk_freertos_thejas32/bsp/include
+DEF_test_motor_stop  := -Wl,--wrap=events_post -iquote $(ROOT)/freertos-thejas32/Demo/RISCV_CDAC_THEJAS32/thejas32_hal/drivers/vega-sdk_freertos_thejas32/bsp/include
 # the same loop with the real compass and blocking I2C code (i2c.c: included by the test)
 SRC_test_flight_compass := $(SRC_test_rc_loss) $(ROOT)/app/src/gcs_link.c \
                         $(ROOT)/interfaces/compass/compass.c $(ROOT)/devices/ist8310/ist8310.c \

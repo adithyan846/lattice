@@ -60,6 +60,41 @@ static void test_hang_guard(void)
     CHECK_EQ(fake_pwm_auto_stop(), 0);
 }
 
+static void test_guard_lock(void)
+{
+    uint16_t f[4] = { 1300, 1000, 1000, 1000 };
+
+    /* guard off, as at start-up and in the motor test: a long gap is no cut */
+    CHECK_EQ(esc_disarm(), ESC_OK);
+    fake_time_advance_ms(5000);
+    CHECK_EQ(esc_guard_cut_ms(), 0);
+    CHECK_EQ(esc_set_pulse_us(2, 1150), ESC_OK);
+    CHECK_EQ(fake_pwm_pulse(2), 1150);
+
+    /* guard on: 194 ms is no cut, 195 ms is */
+    CHECK_EQ(esc_set_hang_guard(true), ESC_OK);
+    CHECK_EQ(esc_write(f), ESC_OK);
+    fake_time_advance_ms(194);
+    CHECK_EQ(esc_guard_cut_ms(), 0);
+    CHECK_EQ(esc_write(f), ESC_OK);
+    fake_time_advance_ms(195);
+    CHECK_EQ(esc_write(f), ESC_ERR_GUARD);      /* found by the write itself */
+    CHECK_EQ(esc_guard_cut_ms(), 195);
+
+    /* locked: nothing gets through, with the guard off too */
+    CHECK_EQ(esc_set_hang_guard(false), ESC_OK);
+    CHECK_EQ(esc_write_all(1500), ESC_ERR_GUARD);
+    CHECK_EQ(esc_set_pulse_us(1, 1200), ESC_ERR_GUARD);
+    for (uint32_t m = 0; m < 4; m++)
+        CHECK_EQ(fake_pwm_pulse(m), ESC_MIN_US);
+    CHECK_EQ(esc_disarm(), ESC_OK);
+
+    esc_guard_clear();
+    CHECK_EQ(esc_write(f), ESC_OK);
+    CHECK_EQ(fake_pwm_pulse(0), 1300);
+    CHECK_EQ(esc_disarm(), ESC_OK);
+}
+
 int main(void)
 {
     RUN(test_not_ready);
@@ -67,5 +102,6 @@ int main(void)
     RUN(test_clamp);
     RUN(test_single_motor_and_disarm);
     RUN(test_hang_guard);
+    RUN(test_guard_lock);
     TEST_MAIN_END();
 }

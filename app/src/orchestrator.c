@@ -198,6 +198,7 @@
 
 #define ORCH_RC_UART                BOARD_RC_UART   /* board/ports.h           */
 #define ORCH_RC_DEADBAND_US         8U          /* ignore tiny stick jitter    */
+#define ORCH_RC_HANG_HOLD_MS        100U        /* frames older than a hang: ignore */
 #define ORCH_RC_ARM_THRESHOLD_US    1500U       /* AUX1 above this = arm        */
 #define ORCH_RC_THROTTLE_LOW_US     1030U       /* at or below = zero throttle  */
 
@@ -248,6 +249,8 @@ typedef struct
     bool arm_request;
     bool arm_refused_reported;  /* "arm refused" printed once per attempt */
     bool rc_arm_switch_prev;    /* AUX1 last tick, to arm on OFF -> ON only */
+    bool rc_hang;               /* a read hung, at rc_hang_ms: see after_hang() */
+    uint32_t rc_hang_ms;
 
     /* Sensors */
     imu_data_t imu;
@@ -545,6 +548,7 @@ static void set_state(orchestrator_state_t state)
         g_orch.esc_disarmed = false;
 
         /* Pulses stop by themselves 200 ms after the last write. */
+        esc_guard_clear();
         (void)esc_set_hang_guard(true);
         console_queue("[ORCH] state -> ARMED\r\n");
         return;
@@ -593,6 +597,12 @@ void orchestrator_request_arm(bool arm)
     if (g_orch.state != ORCH_STATE_DISARMED)
     {
         arm_refused(EV_ARM_NOT_DISARMED, "not ready (calibrating or failsafe)");
+        return;
+    }
+
+    if (esc_guard_cut_ms() != 0U && g_orch.rc_arm_switch_prev)
+    {
+        arm_refused(EV_ARM_OTHER, "motor guard - arm switch off first");
         return;
     }
 
@@ -1127,13 +1137,44 @@ static void imu_lost(void)
     console_print("[ORCH] ERROR: IMU lost, entering failsafe\r\n");
 }
 
+/* After a hang the arm switch must go off and on again.  The receiver bytes still
+ * waiting are from before or during it, so for 100 ms OFF does not count. */
+static void after_hang(void)
+{
+    g_orch.arm_request = false;
+    g_orch.rc_arm_switch_prev = true;
+    g_orch.rc_hang = true;
+    g_orch.rc_hang_ms = (uint32_t)hal_time_ms();
+}
+
+/* The hang guard has cut the motors: disarm.  esc.c keeps them off until the
+ * pilot arms again. */
+static void motor_guard_check(void)
+{
+    if (g_orch.state != ORCH_STATE_ARMED || esc_guard_cut_ms() == 0U)
+        return;
+
+    after_hang();
+    set_state(ORCH_STATE_DISARMED);         /* motors off, before event and print */
+    events_post(EV_CRITICAL, EV_MOTOR_GUARD, 0, (int32_t)esc_guard_cut_ms());
+    console_print("[ORCH] MOTOR GUARD: loop hung, motors cut and locked\r\n");
+}
+
 static void imu_service(uint32_t now, bool *new_sample)
 {
     *new_sample = false;
 
     if (g_orch.imu_ok)
     {
+        uint32_t start = hal_time_us();
         int ret = imu_update();
+
+        /* First thing after the read that can hang, whatever it returned.
+         * Disarmed there is nothing to cut, but a switch flip made during a
+         * hang must not arm. */
+        motor_guard_check();
+        if ((uint32_t)(hal_time_us() - start) >= ESC_GUARD_CUT_US)
+            after_hang();
 
         if (ret < 0)
         {
@@ -1304,7 +1345,13 @@ static void esc_service(uint32_t now)
             return;
         }
 
-        if (esc_write(g_orch.motor_us) != ESC_OK)
+        int ret = esc_write(g_orch.motor_us);
+        if (ret == ESC_ERR_GUARD)
+        {
+            motor_guard_check();
+            return;
+        }
+        if (ret != ESC_OK)
         {
             console_print("[ORCH] ERROR: ESC write failed, entering failsafe\r\n");
             g_orch.esc_ok = false;
@@ -1455,7 +1502,9 @@ static void rc_service(uint32_t now)
         else if (!g_orch.rc_arm_switch_prev || g_orch.state == ORCH_STATE_ARMED)
             orchestrator_request_arm(true);
 
-        g_orch.rc_arm_switch_prev = sw;
+        if (g_orch.rc_hang && (uint32_t)(now_ms - g_orch.rc_hang_ms) >= ORCH_RC_HANG_HOLD_MS)
+            g_orch.rc_hang = false;
+        g_orch.rc_arm_switch_prev = sw || g_orch.rc_hang;
     }
     else if (g_orch.rc_link)
     {

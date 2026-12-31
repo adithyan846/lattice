@@ -245,6 +245,8 @@ EVENT_TEXT = {
     23: ("Gyro calibrated", lambda a, v: "noisy - bias left at zero, keep it still at power-on" if a else "ok"),
     24: ("Parameter save FAILED", lambda a, v: f"flash error {v}"),
     25: ("Start-up check", lambda a, v: f"{SELFTEST_ITEMS.get(a, f'#{a}')}: {SELFTEST_RESULT.get(v, v)}"),
+    28: ("MOTOR GUARD", lambda a, v: f"the board hung for {v} ms: motors cut and disarmed - "
+         "arm switch off, then on, to arm again"),
 }
 
 
