@@ -34,6 +34,8 @@
 #include "bmp280.h"
 #include "compass.h"
 #include "heading.h"
+#include "nav.h"
+#include "pos_est.h"
 #include "ads1015.h"
 #include "battery.h"
 #include "esc.h"
@@ -74,6 +76,9 @@
 #define ORCH_COMPASS_PERIOD_US      50000U      /* 20 Hz magnetometer          */
 #define ORCH_COMPASS_RETRY_US       3000000U
 #define ORCH_COMPASS_LOST_READS     10U         /* failed reads in a row: 0.5 s */
+
+/* Age of a GPS solution when it arrives.  The simulator's value, not measured. */
+#define ORCH_GPS_DELAY_MS           120U
 
 /* Battery warnings: none while the first readings arrive, CRITICAL is repeated. */
 #define ORCH_BATT_QUIET_MS          3000U
@@ -272,6 +277,9 @@ typedef struct
     bool compass_busy;   /* ... and such a read is running          */
     uint32_t compass_fails; /* failed reads in a row                */
     heading_t heading;   /* nose from true north                    */
+    pos_est_t pos;       /* position and speed                      */
+    nav_t     nav;
+    nav_output_t nav_out;
 
     ads1015_t adc;                  /* battery voltage, header J10 pin 2 */
     battery_t batt;
@@ -940,6 +948,10 @@ static void control_init(void)
 
     alt_hold_init(&g_orch.alt_hold, &g_orch.alt_hold_cfg);
     (void)heading_init(&g_orch.heading, &ORCH_HEADING_CFG);
+    pos_est_init(&g_orch.pos, ORCH_GPS_DELAY_MS);
+    nav_config_t nav_cfg;
+    nav_default_config(&nav_cfg);
+    nav_init(&g_orch.nav, &nav_cfg);
     reset_pids();
 }
 
@@ -1143,7 +1155,23 @@ static void control_update(uint32_t dt_us)
         .att_valid = g_orch.attitude.initialised != 0,
         .on_ground = g_orch.state != ORCH_STATE_ARMED,
     };
-    heading_update(&g_orch.heading, &hin, real_dt_us, (uint32_t)hal_time_ms());
+    uint32_t est_ms = (uint32_t)hal_time_ms();
+    heading_update(&g_orch.heading, &hin, real_dt_us, est_ms);
+
+    heading_output_t head;
+    heading_get(&g_orch.heading, est_ms, &head);
+    pos_est_input_t pin =
+    {
+        .accel_mg = { g_orch.imu.accel_mg[0], g_orch.imu.accel_mg[1], g_orch.imu.accel_mg[2] },
+        .roll_deg = hin.roll_deg,
+        .pitch_deg = hin.pitch_deg,
+        .att_valid = hin.att_valid,
+        .att_ms = est_ms,
+        .heading_deg = head.heading_deg,
+        .heading_valid = head.valid,
+        .heading_ms = est_ms,
+    };
+    pos_est_predict(&g_orch.pos, &pin, real_dt_us, est_ms);
 
     g_orch.roll_rate_sp =
         angle_update(&g_orch.angle_roll,
@@ -1683,8 +1711,49 @@ static void gps_take_over(void)
 
 static void gps_service(void)
 {
-    if (g_orch.gps_ok)
-        (void)gps_update();     /* non-blocking decode */
+    if (!g_orch.gps_ok)
+        return;
+
+    gps_data_t gps;
+    uint32_t now_ms = (uint32_t)hal_time_ms();
+    (void)gps_update();         /* non-blocking decode */
+    if (gps_get_latest(&gps))
+        (void)pos_est_gps(&g_orch.pos, &gps, now_ms);   /* a fix seen before is ignored */
+}
+
+/* Every tick, armed or not: nav learns home and the hover throttle. */
+static void nav_service(void)
+{
+    uint32_t now_ms = (uint32_t)hal_time_ms();
+    heading_output_t head;
+    heading_get(&g_orch.heading, now_ms, &head);
+
+    nav_input_t in =
+    {
+        .now_ms = now_ms,
+        .armed = g_orch.state == ORCH_STATE_ARMED,
+        .est = &g_orch.pos,
+        .heading_deg = head.heading_deg,
+        .heading_valid = head.valid,
+        .heading_ms = now_ms,               /* it is integrated every tick */
+        .altitude_cm = alt_hold_altitude_cm(&g_orch.alt_hold),
+        .climb_cm_s = alt_hold_vertical_speed_cm_s(&g_orch.alt_hold),
+        .altitude_valid = g_orch.baro_ok && g_orch.baro_valid && g_orch.last_alt_sample_us != 0U,
+        .altitude_ms = now_ms - (hal_time_us() - g_orch.last_alt_sample_us) / 1000U,
+        .roll_deg = level_roll(),
+        .pitch_deg = level_pitch(),
+        .throttle = throttle_in_use(),
+        .stick_valid = g_orch.rc_link,
+        .stick_roll_deg = g_orch.setpoint_roll_deg,
+        .stick_pitch_deg = g_orch.setpoint_pitch_deg,
+        .stick_throttle = g_orch.throttle,
+    };
+    for (uint32_t axis = 0; axis < 3; axis++)
+    {
+        in.accel_g[axis] = g_orch.attitude.acc_lpf[axis].state;
+        in.gyro_dps[axis] = g_orch.gyro_filt[axis];
+    }
+    nav_update(&g_orch.nav, &in, &g_orch.nav_out);
 }
 
 static bool compass_try_init(void)
@@ -2347,6 +2416,7 @@ void orchestrator_tick(uint32_t now_us)
 
             alt_hold_service(now_us);
             fs_service(now_us);
+            nav_service();      /* watches only: nothing uses its answer yet */
 
             if (new_sample)
             {

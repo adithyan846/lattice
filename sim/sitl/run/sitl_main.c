@@ -29,6 +29,7 @@
  *              it has no pass limits.  crash1219:curve: thrust grows with
  *              throttle squared.
  *   linklost*, linkback*   radio-link scenarios, see sitl_rc.c.
+ *   nav:*      position hold, mission, return and landing, see sitl_nav.c.
  * rollhold, yawhold_* and the radio-link scenarios print PASS/FAIL lines on stderr and
  * exit non-zero on a failure.  All of them: sh sim/sitl/run/run_checks.sh
  * Output: CSV on stdout (truth vs what the flight code estimated),
@@ -268,6 +269,7 @@ void sim_ms(void)
 
 double sim_hover;
 bool sim_curve;
+double sim_yaw_deg;
 
 double sim_hover_throttle(void)
 {
@@ -279,6 +281,7 @@ void sim_start(double alt_m)
     sim_plant_config_t cfg;
     sim_plant_default_config(&cfg);
     cfg.initial_alt_m = alt_m;
+    cfg.initial_euler_deg[2] = sim_yaw_deg;
     if (sim_hover > 0)      /* stronger or weaker motors, same weight */
         cfg.max_thrust_n = cfg.mass_kg * cfg.gravity_mps2 /
                            (4.0 * sim_hover * (sim_curve ? sim_hover : 1.0));
@@ -470,6 +473,7 @@ int main(int argc, char **argv)
         return run_rollhold(scenario, hold_yaw);
     }
     if (sitl_rc_run(scenario, &exit_code)) return exit_code;
+    if (sitl_nav_run(scenario, &exit_code)) return exit_code;
     bool alt_scenario = (strcmp(scenario, "althold") == 0 ||
                          strcmp(scenario, "barofault") == 0);
     bool fault_scenario = (strcmp(scenario, "barofault") == 0);

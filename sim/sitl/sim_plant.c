@@ -26,6 +26,12 @@ typedef struct
     uint32_t rng;
     double time_s;
     bool on_ground;
+
+    bool windy;
+    double wind_mean[2];         /* north, east, m/s */
+    double gust_sigma;
+    double gust[2];
+    uint32_t wind_rng;
 } sim_plant_t;
 
 static sim_plant_t g_plant;
@@ -73,6 +79,38 @@ static double rng_gauss(sim_plant_t *p)
         u1 = 1.0e-12;
 
     return sqrt(-2.0 * log(u1)) * cos(2.0 * SIM_PI * u2);
+}
+
+/* The same from the wind's own stream, so the sensor noise is not disturbed. */
+static double wind_gauss(sim_plant_t *p)
+{
+    uint32_t sensor_rng = p->rng;
+    p->rng = p->wind_rng;
+    double g = rng_gauss(p);
+    p->wind_rng = p->rng;
+    p->rng = sensor_rng;
+    return g;
+}
+
+static void wind_step(sim_plant_t *p, double dt)
+{
+    const double tau = 2.0;
+
+    for (uint32_t i = 0; i < 2 && p->gust_sigma > 0.0; i++)
+    {
+        p->gust[i] += -p->gust[i] * dt / tau
+                    + p->gust_sigma * sqrt(2.0 * dt / tau) * wind_gauss(p);
+    }
+}
+
+/* Speed of the air over the ground, NED. */
+static void wind_now(const sim_plant_t *p, double w[3])
+{
+    double most = 2.5 * p->gust_sigma;
+
+    w[0] = w[1] = w[2] = 0.0;
+    for (uint32_t i = 0; i < 2 && p->windy; i++)
+        w[i] = p->wind_mean[i] + fmax(-most, fmin(most, p->gust[i]));
 }
 
 static void quat_identity(double q[4])
@@ -245,6 +283,7 @@ void sim_plant_reset(void)
 
     g_plant.rng = g_plant.cfg.seed ? g_plant.cfg.seed : 0x6D2B79F5U;
     g_plant.time_s = 0.0;
+    g_plant.windy = false;
 }
 
 /* ============================================================================
@@ -268,7 +307,6 @@ void sim_plant_step(double dt)
     const sim_plant_config_t *cfg = &g_plant.cfg;
 
     g_plant.time_s += dt;
-    uint32_t t_us = (uint32_t)(g_plant.time_s * 1000000.0);
 
     /* ---- motors: pulse width -> thrust, with first-order lag ---- */
     double total_thrust = 0.0;
@@ -301,11 +339,14 @@ void sim_plant_step(double dt)
     rot_mul_v(r, f_body, f_ned);
 
     double a_ned[3];
+    double wind[3];
+    wind_step(&g_plant, dt);
+    wind_now(&g_plant, wind);
 
     for (uint32_t i = 0; i < 3; i++)
     {
         a_ned[i] = f_ned[i] / cfg->mass_kg
-                 - cfg->linear_drag_n_per_mps * g_plant.vel[i] / cfg->mass_kg;
+                 - cfg->linear_drag_n_per_mps * (g_plant.vel[i] - wind[i]) / cfg->mass_kg;
     }
 
     a_ned[2] += cfg->gravity_mps2;
@@ -381,6 +422,9 @@ void sim_plant_step(double dt)
 
         for (uint32_t i = 0; i < 3; i++)
             g_plant.omega[i] *= damp;
+
+        if (g_plant.windy && fabs(g_plant.vel[0]) < 0.1 && fabs(g_plant.vel[1]) < 0.1)
+            g_plant.vel[0] = g_plant.vel[1] = 0.0;      /* static friction */
     }
 
     g_plant.on_ground = (g_plant.pos[2] >= -0.001);
@@ -415,11 +459,14 @@ bool sim_plant_read_imu(imu_data_t *out)
     double r[3][3];
     quat_to_rot(g_plant.q, r);
 
+    double wind[3];
+    wind_now(&g_plant, wind);
+
     double f_ned[3] =
     {
-        -cfg->linear_drag_n_per_mps * g_plant.vel[0] / cfg->mass_kg,
-        -cfg->linear_drag_n_per_mps * g_plant.vel[1] / cfg->mass_kg,
-        -cfg->linear_drag_n_per_mps * g_plant.vel[2] / cfg->mass_kg,
+        -cfg->linear_drag_n_per_mps * (g_plant.vel[0] - wind[0]) / cfg->mass_kg,
+        -cfg->linear_drag_n_per_mps * (g_plant.vel[1] - wind[1]) / cfg->mass_kg,
+        -cfg->linear_drag_n_per_mps * (g_plant.vel[2] - wind[2]) / cfg->mass_kg,
     };
 
     /* The drag term is already part of acceleration; thrust must be added
@@ -452,7 +499,11 @@ bool sim_plant_read_imu(imu_data_t *out)
          * does not; it can push but never pull. */
         double support = cfg->gravity_mps2 + specific_ned[2];
         if (support > 0.0)
+        {
             specific_ned[2] -= support;
+            if (g_plant.windy && g_plant.vel[0] == 0.0 && g_plant.vel[1] == 0.0)
+                specific_ned[0] = specific_ned[1] = 0.0;    /* friction holds it */
+        }
     }
 
     /* Store for next step's accelerometer integration (optional). */
@@ -556,6 +607,19 @@ void sim_plant_truth(sim_truth_t *out)
         out->thrust_n[i] = g_plant.thrust[i];
 
     out->on_ground = g_plant.on_ground;
+    wind_now(&g_plant, out->wind_ned_mps);
+}
+
+void sim_plant_set_wind(double north_mps, double east_mps, double gust_mps)
+{
+    g_plant.windy = true;
+    g_plant.wind_mean[0] = north_mps;
+    g_plant.wind_mean[1] = east_mps;
+    g_plant.gust_sigma = gust_mps;
+    g_plant.gust[0] = g_plant.gust[1] = 0.0;
+    g_plant.wind_rng = g_plant.cfg.seed ^ 0x5EED1234U;
+    if (g_plant.wind_rng == 0U)
+        g_plant.wind_rng = 1U;
 }
 
 void sim_plant_set_imu_dropout(bool dropout)

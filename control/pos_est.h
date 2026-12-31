@@ -26,7 +26,7 @@
  * (magnetic, level only) and gps_data_t.heading_e5 (direction of travel,
  * meaningless in hover).
  *
- * No floats, no hardware access, no waiting.  Not connected to anything yet.
+ * No floats, no hardware access, no waiting.
  */
 
 #define POS_EST_HIST_LEN   25       /* x 20 ms = 500 ms of past states */

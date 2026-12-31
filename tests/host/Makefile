@@ -23,7 +23,8 @@ FLIGHT    := $(ROOT)/app/src/orchestrator.c $(ROOT)/control/angle.c \
              $(ROOT)/control/attitude.c $(ROOT)/control/gyro_cal.c \
              $(ROOT)/control/mixer.c $(ROOT)/control/pid.c \
              $(ROOT)/control/alt_hold.c $(ROOT)/control/fs_descent.c \
-             $(ROOT)/control/heading.c $(ROOT)/control/battery.c fakes/fake_adc.c
+             $(ROOT)/control/heading.c $(ROOT)/control/battery.c \
+             $(ROOT)/control/pos_est.c $(ROOT)/control/nav.c fakes/fake_adc.c
 
 # test name -> sources under test (+ fakes)
 SRC_test_events      := $(ROOT)/app/src/events.c $(FAKE_HAL)
@@ -57,6 +58,8 @@ SRC_test_battery     := $(ROOT)/control/battery.c
 # test_ads1015.c includes adc_bus.c itself, to put a fake controller under it
 SRC_test_ads1015     := $(ROOT)/devices/ads1015/ads1015.c $(ROOT)/control/battery.c
 SRC_test_flight_battery = $(SRC_test_rc_loss) $(ROOT)/app/src/params.c
+SRC_test_nav         := $(ROOT)/control/nav.c $(ROOT)/control/pos_est.c \
+                        $(ROOT)/control/fs_descent.c $(CONTROL)
 SRC_test_pos_est     := $(ROOT)/control/pos_est.c $(ROOT)/control/attitude.c $(CONTROL)
 SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
 # runs the real flight loop with a fake receiver
@@ -79,7 +82,7 @@ TESTS := test_events test_params test_param_store test_tune_link test_tune_link_
          test_preflight_uart2 test_esp_link test_flight_i2c \
          test_pid test_attitude test_ibus test_rc_loss test_esc test_flight_compass test_motor_stop \
          test_arm_checks test_alt_hold test_fs_descent test_mavlink test_pos_est test_heading \
-         test_battery test_ads1015 test_flight_battery
+         test_battery test_ads1015 test_flight_battery test_nav
 
 .PHONY: all build run run-parallel clean
 all: run
