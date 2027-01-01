@@ -28,6 +28,7 @@
 #include "mixer.h"
 #include "pid.h"
 #include "events.h"
+#include "rc_cal.h"
 
 #include "barometer.h"
 #include "bmp280.h"
@@ -610,6 +611,12 @@ void orchestrator_request_arm(bool arm)
         return;
     }
 
+    if (!rc_cal_valid())
+    {
+        arm_refused(EV_ARM_RC_CAL, "receiver calibration is not usable - calibrate in Lattice GCS");
+        return;
+    }
+
     if (g_orch.throttle > 0)
     {
         arm_refused(EV_ARM_THROTTLE_UP, "throttle must be zero");
@@ -692,6 +699,12 @@ static void load_default_settings(void)
     g_orch.iterm_takeoff  = ORCH_ITERM_TAKEOFF_THR;
     g_orch.trim_roll      = ORCH_ACC_TRIM_ROLL_DEG;
     g_orch.trim_pitch     = ORCH_ACC_TRIM_PITCH_DEG;
+    rc_cal_defaults();
+}
+
+void orchestrator_load_defaults(void)
+{
+    load_default_settings();
 }
 
 /* Attitude with the level trim applied: what "level" means to the pilot. */
@@ -1521,19 +1534,28 @@ static void rc_service(uint32_t now)
     uint32_t now_ms = (uint32_t)hal_time_ms();
     bool link = ibus_link_ok(now_ms);
 
-    if (link)
+    if (link && rc_cal_active(now_ms))
     {
-        fix16_t roll  = rc_axis(ibus_read_channel(IBUS_CH_ROLL),
+        /* The sticks are being moved to be measured (Lattice GCS), not to fly.
+         * gcs_link.c starts this only while disarmed. */
+        orchestrator_set_throttle(0);
+        orchestrator_set_attitude_setpoint(0, 0, 0);
+        orchestrator_request_arm(false);
+        g_orch.level_stick_since = 0;
+        g_orch.rc_arm_switch_prev = true;   /* arming needs a fresh flip after it */
+    }
+    else if (link)
+    {
+        fix16_t roll  = rc_axis(rc_cal_read(RC_AXIS_ROLL),
                                 ORCH_SETPOINT_LIMIT_DEG, ORCH_RC_ROLL_INVERT);
-        fix16_t pitch = rc_axis(ibus_read_channel(IBUS_CH_PITCH),
+        fix16_t pitch = rc_axis(rc_cal_read(RC_AXIS_PITCH),
                                 ORCH_SETPOINT_LIMIT_DEG, ORCH_RC_PITCH_INVERT);
-        fix16_t yaw   = rc_axis(ibus_read_channel(IBUS_CH_YAW),
+        fix16_t yaw   = rc_axis(rc_cal_read(RC_AXIS_YAW),
                                 ORCH_YAW_RATE_LIMIT_DPS, ORCH_RC_YAW_INVERT);
 
         /* Throttle first: orchestrator_request_arm() refuses arming unless the
          * throttle is already zero, so the stick state drives the arm gate. */
-        orchestrator_set_throttle(rc_norm_throttle(
-                                      ibus_read_channel(IBUS_CH_THROTTLE)));
+        orchestrator_set_throttle(rc_norm_throttle(rc_cal_read(RC_AXIS_THROTTLE)));
         orchestrator_set_attitude_setpoint(roll, pitch, yaw);
 
         /* Arm only on an OFF -> ON flip of the switch.  A switch that is

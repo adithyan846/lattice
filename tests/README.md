@@ -32,7 +32,8 @@ The new firmware modules compiled for the laptop against fake hardware
 events, params, param_store (power cuts, corruption, write window),
 tune_link (protocol 3, start-up text, refusal codes, USB port), the I2C link to
 the ESP32 (both halves, with lost and damaged packets), PID, iBUS
-parser (failsafe frames), ESC driver.
+parser (failsafe frames), ESC driver, receiver calibration (from the GCS
+commands to what the flight loop does with the sticks).
 
 ```sh
 make test-host      # host C tests + the Python tests in tools/tuner/tests
@@ -41,4 +42,5 @@ make esp32-build    # compile check of the ESP32 logger firmware (arduino-cli)
 
 The Python tests (`tools/tuner/tests`, pytest) cover the protocol library,
 flight-log reading, the flight-health checks and a start-up smoke test of the
-PID Tuner window (offscreen, no board).
+PID Tuner window (offscreen, no board), and the receiver calibration in Lattice
+GCS (its window tests need a display and are skipped without one).

@@ -27,6 +27,9 @@
 #define PARAM_NAME_LEN      16U         /* max characters, no terminator needed */
 
 #define PARAM_F_ARMED_OK    0x01U       /* may change while armed */
+#define PARAM_F_KEEP        0x02U       /* params_reset_defaults() leaves it alone: going
+                                           back to the default PID gains must not change
+                                           what the sticks do */
 
 typedef struct
 {

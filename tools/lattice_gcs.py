@@ -5,7 +5,8 @@ lattice_gcs.py - simple ground station for the Lattice flight controller.
 Talks to app/src/gcs_link.c over the board's USB serial port (UART0).
 Shows: FC connected / heartbeat, flight state, pre-flight checks (ESC, IMU,
 barometer, receiver), attitude horizon, raw IMU, barometer, live RC sticks,
-and lets you spin ONE motor at a time for a PROPS-OFF test.
+calibrates the receiver (which stick is on which channel, ends, centre,
+direction; saved in the board's flash), and lets you spin ONE motor at a time for a PROPS-OFF test.
 
 Install as an app (Ubuntu):  sh tools/gcs_app/install.sh   -> "Lattice GCS" in the app menu
 Or run directly:             python3 tools/lattice_gcs.py [/dev/ttyUSB0]
@@ -130,6 +131,313 @@ class Link:
                     self.q.put(("text", text))
 
 
+def receiver_fault(before, now):
+    """Why there is no receiver link, from two $RCD lines (bytes, frames,
+    failsafe frames, bad checksums) -> (short text, what to check)."""
+    d = [n - b for b, n in zip(before, now)]
+    if min(d) < 0:                              # the board was reset in between
+        return "no signal", ""
+    if d[0] == 0:
+        return "nothing arrives", ("no data at all on the receiver wire: transmitter on? receiver LED solid "
+                                   "(bound)? receiver powered? signal wire on the SERVO i-BUS pin and common GND?")
+    if d[2] > 0:
+        return "no transmitter", "the receiver works but hears no transmitter: switch it on, or bind again"
+    return "not i-BUS data", ("data arrives but it is not i-BUS: set the transmitter's receiver output to "
+                              "i-BUS and use the receiver's SERVO port, not SENS")
+
+
+class RcCalibrator:
+    """Works out the receiver calibration from raw channels 1-4.  No window, no
+    serial port: feed() it samples, read `text`/`hint`/`ready`, call next()."""
+
+    # Same limits as app/src/rc_cal.h; the board checks them again.
+    MIN, MID, MAX, HALF_SPAN = (800, 1300), (1300, 1700), (1700, 2200), 200
+    MOVED, OTHERS, STEADY, WINDOW = 300, 150, 15, 10     # us, us, us, samples (10 per second)
+    STICKS = [("THROTTLE", "Push THROTTLE fully UP and hold it there"),
+              ("ROLL", "Throttle back DOWN.  Push ROLL fully RIGHT and hold it there"),
+              ("PITCH", "Push PITCH fully FORWARD (up, away from you) and hold it there"),
+              ("YAW", "Push YAW fully RIGHT and hold it there")]
+    ORDER = ["ROLL", "PITCH", "THROTTLE", "YAW"]
+
+    def __init__(self):
+        self.step = "rest"                      # rest, 0..3 (STICKS), range, centre, done
+        self.samples = []
+        self.rest = None
+        self.found = {}                         # stick -> (channel index, sign)
+        self.lo = self.hi = self.result = None
+        self.ready, self.hint = False, ""
+
+    @property
+    def text(self):
+        if self.step in range(4):
+            return self.STICKS[self.step][1]
+        return {"rest": "Let go of the sticks, THROTTLE fully DOWN.  Then press Next",
+                "range": "Move BOTH sticks slowly round their whole edge, all corners, a few times.  Then press Next",
+                "centre": "Let go of the sticks, THROTTLE fully DOWN.  Then press Next",
+                "done": "Measured.  Check the values, then press Save to board"}[self.step]
+
+    @property
+    def number(self):
+        return {"rest": 1, "range": 6, "centre": 7, "done": 8}.get(self.step) or self.step + 2
+
+    def signal_lost(self):
+        self.samples, self.ready, self.hint = [], False, "no receiver signal"
+
+    def _goto(self, step):
+        self.step, self.samples, self.ready, self.hint = step, [], False, ""
+
+    def _average(self):
+        """Mean of the last second if all four channels kept still, else None."""
+        if len(self.samples) < self.WINDOW:
+            return None
+        cols = list(zip(*self.samples))
+        if any(max(c) - min(c) > self.STEADY for c in cols):
+            return None
+        return [round(sum(c) / len(c)) for c in cols]
+
+    def feed(self, chans):
+        self.samples = (self.samples + [list(chans[:4])])[-self.WINDOW:]
+        if self.step in ("rest", "centre"):
+            self.ready = self._average() is not None
+            self.hint = "steady" if self.ready else "keep the sticks still..."
+        elif self.step in range(4):
+            self._feed_stick()
+        elif self.step == "range":
+            self._feed_range(chans)
+
+    def _feed_stick(self):
+        name = self.STICKS[self.step][0]
+        now = self.samples[-1]
+        taken = [ch for ch, _ in self.found.values()]
+        moved = [i for i in range(4) if abs(now[i] - self.rest[i]) >= self.MOVED]
+        others = [i for i in range(4) if i not in moved and abs(now[i] - self.rest[i]) >= self.OTHERS]
+        if not moved:
+            self.hint = "waiting for the stick"
+        elif len(moved) > 1 or others:
+            self.hint = "more than one channel moves: only this stick, the others at rest"
+        elif moved[0] in taken:
+            self.hint = f"channel {moved[0] + 1} belongs to another stick already"
+        else:
+            self.hint = f"channel {moved[0] + 1}, hold it..."
+            avg = self._average()
+            if avg is not None:
+                ch = moved[0]
+                self.found[name] = (ch, 1 if avg[ch] > self.rest[ch] else -1)
+                if self.step < 3:
+                    self._goto(self.step + 1)
+                else:
+                    self._goto("range")
+                    self.lo, self.hi = [9999] * 4, [0] * 4
+
+    def _feed_range(self, chans):
+        self.lo = [min(a, b) for a, b in zip(self.lo, chans)]
+        self.hi = [max(a, b) for a, b in zip(self.hi, chans)]
+        missing = []
+        for name in self.ORDER:
+            ch = self.found[name][0]
+            if self.lo[ch] > self.MIN[1] or self.hi[ch] < self.MAX[0]:
+                missing.append(name.lower())
+        self.ready = not missing
+        self.hint = ("not at both ends yet: " + ", ".join(missing)) if missing else \
+            "all ends reached; go round once more, then press Next"
+
+    def next(self):
+        if not self.ready:
+            return
+        if self.step == "rest":
+            self.rest = self._average()
+            self._goto(0)
+        elif self.step == "range":
+            self._goto("centre")
+        elif self.step == "centre":
+            self._finish(self._average())
+
+    def _finish(self, rest):
+        result, wrong = {}, ""
+        for name in self.ORDER:
+            ch, sign = self.found[name]
+            lo, hi = self.lo[ch], self.hi[ch]
+            mid = 1500 if name == "THROTTLE" else rest[ch]
+            if not (self.MIN[0] <= lo <= self.MIN[1] and self.MAX[0] <= hi <= self.MAX[1]):
+                wrong = wrong or f"{name.lower()} ends at {lo} and {hi}: check the end points in the transmitter"
+            elif name != "THROTTLE" and not (self.MID[0] <= mid <= self.MID[1] and
+                                             mid - lo >= self.HALF_SPAN and hi - mid >= self.HALF_SPAN):
+                wrong = wrong or f"{name.lower()} rests at {mid}: centre its trim on the transmitter"
+            result[name] = (ch + 1, lo, mid, hi, 0 if sign > 0 else 1)
+        ch, sign = self.found["THROTTLE"]
+        bottom = self.lo[ch] if sign > 0 else self.hi[ch]
+        if not wrong and abs(rest[ch] - bottom) > 30:
+            self.hint, self.samples, self.ready = "throttle is not fully DOWN", [], False
+            return
+        self._goto("done")
+        self.result, self.ready, self.hint = result, not wrong, wrong
+
+    def commands(self):
+        return ["RCCAL SET %s %d %d %d %d %d" % ((n,) + self.result[n]) for n in self.ORDER] + ["RCCAL SAVE"]
+
+
+class RcCalDialog:
+    """The calibration window.  Sends one command at a time and waits for its
+    answer: the board's serial buffer is small."""
+
+    KEEP_S, REPLY_S = 1.0, 3.0
+    STEPS = 8
+
+    def __init__(self, app):
+        self.app = app
+        self.cal = RcCalibrator()
+        self.queue = []                         # commands not answered yet, first one sent
+        self.sent_at = 0.0
+        self.last_keep = time.time()
+        self.state = "starting"                 # starting, measuring, saving, closed
+
+        w = self.win = tk.Toplevel(app.root)
+        w.title("Calibrate receiver")
+        w.minsize(620, 430)                     # no fixed size: it grows with the screen's font size
+        w.transient(app.root)
+        w.protocol("WM_DELETE_WINDOW", self.close)
+        self.warn_lbl = tk.Label(w, text="PROPS OFF", fg=RED, font=("Helvetica", 10, "bold"))
+        self.warn_lbl.pack(anchor="w", padx=10, pady=(10, 4))
+        self.step_lbl = ttk.Label(w, text="")
+        self.step_lbl.pack(anchor="w", padx=10)
+        self.text_lbl = ttk.Label(w, text="Asking the board...", font=("Helvetica", 14, "bold"), wraplength=590)
+        self.text_lbl.pack(anchor="w", padx=10, pady=8)
+        self.hint_lbl = ttk.Label(w, text="", font=("Helvetica", 11), wraplength=590)
+        self.hint_lbl.pack(anchor="w", padx=10)
+        grid = ttk.Frame(w)
+        grid.pack(fill="x", padx=10, pady=8)
+        self.bars = []
+        for i in range(4):
+            ttk.Label(grid, text=f"Channel {i + 1}", width=10).grid(row=i, column=0, pady=2)
+            cv = tk.Canvas(grid, width=300, height=16, bg="#eeeeee", highlightthickness=0)
+            cv.grid(row=i, column=1)
+            v = ttk.Label(grid, text="-", width=28, font=("Courier", 10))
+            v.grid(row=i, column=2, padx=8)
+            self.bars.append((cv, v))
+        self.table = ttk.Label(w, text="", font=("Courier", 10), justify="left")
+        self.table.pack(anchor="w", padx=10)
+        btn = ttk.Frame(w)
+        btn.pack(side="bottom", fill="x", padx=10, pady=10)
+        ttk.Button(btn, text="Close", command=self.close).pack(side="right")
+        self.next_btn = ttk.Button(btn, text="Next", command=self._next, state="disabled")
+        self.next_btn.pack(side="right", padx=6)
+        ttk.Button(btn, text="Start again", command=self._restart).pack(side="left")
+        w.grab_set()
+        self._send(["RCCAL START"])
+
+    # ---- commands
+    def _send(self, cmds):
+        self.queue = list(cmds)
+        self.sent_at = time.time()
+        self.app.link.send(self.queue[0])
+
+    def on_reply(self, ok, words):
+        """$ACK/$NAK,RCCAL,...   words = the fields after RCCAL."""
+        what = words[0] if words else ""
+        if ok and what == "KEEP":
+            return
+        if not ok:
+            why = " ".join(words)
+            if why.startswith("unknown"):
+                why = "the firmware on the board has no receiver calibration yet: flash the new one"
+            self._stop("The board refused: " + why)
+            return
+        if not self.queue or what != self.queue[0].split()[1]:
+            return
+        done = self.queue.pop(0).split()[1]
+        if self.queue:
+            self.sent_at = time.time()
+            self.app.link.send(self.queue[0])
+        elif done == "START":
+            self.state = "measuring"
+            self.warn_lbl.config(text="PROPS OFF.  While measuring, the board ignores the sticks and cannot arm.")
+            self._show()
+        elif done == "SAVE":
+            self.app.link.send("RCCAL GET")
+            self._stop("Saved in the board's flash.", "Now move each stick and watch the bars in the main window: "
+                       "right, forward and up must all go to the RIGHT.  If the state is NOT SAFE, press RESET "
+                       "on the board so the self-test runs again.")
+
+    def _stop(self, text, hint=""):
+        self.state, self.queue = "stopped", []
+        self.warn_lbl.config(text="PROPS OFF.  The sticks and the arm switch work again.")
+        self.step_lbl.config(text="")
+        self.text_lbl.config(text=text)
+        self.hint_lbl.config(text=hint)
+        self.next_btn.config(state="disabled")
+
+    def _restart(self):
+        self.cal = RcCalibrator()
+        self.state = "starting"
+        self.table.config(text="")
+        self._send(["RCCAL START"])
+
+    def _next(self):
+        if self.state != "measuring" or not self.cal.ready:
+            return
+        if self.cal.step == "done":
+            self.state = "saving"
+            self._send(self.cal.commands())
+            self.text_lbl.config(text="Saving...")
+            self.next_btn.config(state="disabled")
+        else:
+            self.cal.next()
+            self._show()
+
+    def close(self):
+        if self.state != "closed":
+            self.state = "closed"
+            self.app.link.send("RCCAL CANCEL")
+            self.app.rc_dialog = None
+            self.win.destroy()
+
+    # ---- called by the app
+    def on_rc(self, link, chans):
+        if self.state != "measuring":
+            return
+        if link:
+            self.cal.feed(chans[:4])
+        else:
+            self.cal.signal_lost()
+        self._show(chans[:4])
+
+    def tick(self, alive):
+        now = time.time()
+        if self.state in ("stopped", "closed"):
+            return
+        if not alive:
+            self._stop("No heartbeat from the board.", "Nothing was changed.  Press Start again when it is back.")
+        elif self.queue and now - self.sent_at > self.REPLY_S:
+            self._stop("No answer from the board.", "Press Start again.")
+        elif self.state == "measuring" and now - self.last_keep > self.KEEP_S:
+            self.last_keep = now
+            self.app.link.send("RCCAL KEEP")
+
+    def _show(self, chans=None):
+        c = self.cal
+        self.step_lbl.config(text=f"Step {c.number} of {self.STEPS}")
+        self.text_lbl.config(text=c.text)
+        self.hint_lbl.config(text=c.hint)
+        self.next_btn.config(text="Save to board" if c.step == "done" else "Next",
+                             state="normal" if c.ready else "disabled")
+        names = {ch: n.lower() for n, (ch, _) in c.found.items()}
+        for i, us in enumerate(chans or []):
+            cv, v = self.bars[i]
+            cv.delete("all")
+            cv.create_rectangle(0, 0, 300 * min(max((us - 800) / 1400, 0), 1), 16, fill="#1976d2", outline="")
+            text = f"{us:4d} {names.get(i, '')}"
+            if c.lo and c.hi[i]:
+                text = f"{us:4d} [{c.lo[i]}..{c.hi[i]}] {names.get(i, '')}"
+            v.config(text=text)
+        if c.step == "done":
+            rows = ["stick     channel   min  centre   max"]
+            for n in c.ORDER:
+                ch, lo, mid, hi, rev = c.result[n]
+                centre = "-" if n == "THROTTLE" else str(mid)
+                rows.append(f"{n.lower():9s} {ch:^7d}  {lo:4d}   {centre:>4s}  {hi:4d}  {'reversed' if rev else ''}")
+            self.table.config(text="\n".join(rows))
+
+
 class App:
     def __init__(self, root, port=None):
         self.root = root
@@ -140,6 +448,10 @@ class App:
         self.want_motor = 0          # motor we are asking for (0 = none)
         self.last_motor_send = 0.0
         self.roll = self.pitch = 0.0
+        self.rc_dialog = None
+        self.rc_link = False
+        self.rcd = None              # last $RCD counters
+        self.rc_why = "no signal"    # why there is no receiver link
 
         root.title("Lattice GCS - ARIES v3")
         root.geometry("1100x720")
@@ -229,6 +541,7 @@ class App:
             v = ttk.Label(row, text="-", width=6, font=("Courier", 10))
             v.pack(side="left")
             self.rc_bars.append((cv, v))
+        ttk.Button(rc, text="Calibrate receiver...", command=self._calibrate_rc).pack(fill="x", pady=(6, 0))
 
         # --- column 3: motors
         c3 = ttk.LabelFrame(body, text="Motor test  (PROPS OFF!)", padding=6)
@@ -308,6 +621,15 @@ class App:
         self.connected = True
         self.conn_btn.config(text="Disconnect")
         self._log(f"opened {port}, waiting for heartbeat...")
+
+    # --------------------------------------------------------------- receiver
+    def _calibrate_rc(self):
+        if not self.connected:
+            self._log("connect to the board first")
+        elif self.want_motor:
+            self._log("stop the motor test first")
+        elif self.rc_dialog is None:
+            self.rc_dialog = RcCalDialog(self)
 
     # ----------------------------------------------------------------- motors
     def _props_changed(self):
@@ -403,7 +725,9 @@ class App:
                 self._set_check("esc", bool(esc), "ready" if esc else "FAULT")
                 self._set_check("imu", bool(imu), name if imu else "not found")
                 self._set_check("baro", bool(baro), "ok" if baro else "not found")
-                self._set_check("rc", bool(rc), "link ok" if rc else "no signal")
+                self._set_check("rc", bool(rc), "link ok" if rc else self.rc_why)
+                if rc:
+                    self.rc_why = "no signal"
                 if len(f) > 6 and not int(f[6]):
                     self._set_check("gps", False, "no data")
                     self.sens["gpsfix"].config(text="no data")
@@ -462,11 +786,27 @@ class App:
             elif kind == "RC":
                 link = int(f[1])
                 chans = [int(x) for x in f[2:8]]
-                for i, us in enumerate(chans):
+                # newer firmware adds the calibrated sticks: show what the board uses
+                shown = [int(x) for x in f[8:12]] + chans[4:] if len(f) >= 12 else chans
+                for i, us in enumerate(shown):
                     self._set_rc_bar(i, us)
+                if self.rc_dialog:
+                    self.rc_dialog.on_rc(link, chans)
                 arm_on = link and chans[4] > 1500
                 self._set_check("arm", not arm_on if link else None,
                                 ("ON - turn it off" if arm_on else "off") if link else "no receiver")
+                self.rc_link = bool(link)
+            elif kind == "RCD":
+                now = [int(x) for x in f[1:5]]
+                if self.rcd and not self.rc_link:
+                    why, check = receiver_fault(self.rcd, now)
+                    if why != self.rc_why and check:
+                        self._log("RECEIVER: " + check)
+                    self.rc_why = why
+                self.rcd = now
+            elif kind == "RCCAL":
+                self._log("calibration " + f[1].lower() + ": channel %s, %s / %s / %s%s" %
+                          (f[2], f[3], f[4], f[5], ", reversed" if f[6] == "1" else ""))
             elif kind == "MOT":
                 us = [int(x) for x in f[1:5]]
                 self.test_motor = int(f[5])
@@ -474,6 +814,11 @@ class App:
                     f"M{i+1}={u}" for i, u in enumerate(us)))
                 self._draw_motors()
             elif kind in ("ACK", "NAK"):
+                if f[1] == "RCCAL":
+                    if self.rc_dialog:
+                        self.rc_dialog.on_reply(kind == "ACK", f[2:])
+                    if kind == "ACK" and f[2] in ("KEEP", "SET"):
+                        return
                 if kind == "NAK" and f[1] == "MOTOR":
                     self.want_motor = 0
                 if not (kind == "ACK" and f[1] == "MOTOR"):
@@ -510,6 +855,8 @@ class App:
             self.last_motor_send = time.time()
         if self.want_motor and not alive:
             self.want_motor = 0
+        if self.rc_dialog:
+            self.rc_dialog.tick(alive)
 
         self.root.after(50, self._tick)
 

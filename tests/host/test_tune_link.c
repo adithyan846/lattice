@@ -165,7 +165,7 @@ static void test_running_heartbeat(void)
     if (!hb) return;
     CHECK_EQ(hb->p[1], 2);                 /* DISARMED */
     CHECK_EQ(hb->p[2] & 0x06, 0x06);       /* imu ok, rc ok */
-    CHECK_EQ(h_u16(hb->p + 10), 24);       /* param count */
+    CHECK_EQ(h_u16(hb->p + 10), 43);       /* param count */
     CHECK_EQ(h_u16(hb->p + 12), 350);      /* tick max from the orchestrator */
     CHECK_EQ(hb->p[22], 7);                /* start-up finished */
 }
@@ -176,7 +176,7 @@ static void test_param_list(void)
     h_pump(60);
     int n = h_frames(UART_ESP, F, 400, NULL), params = 0;
     for (int i = 0; i < n; i++) if (F[i].type == T_PARAM) params++;
-    CHECK_EQ(params, 24);
+    CHECK_EQ(params, 43);
 }
 
 static void test_param_set_and_event(void)

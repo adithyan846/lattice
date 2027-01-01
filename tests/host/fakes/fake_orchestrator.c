@@ -8,6 +8,7 @@
  ***********************************************************************************/
 #include "fake_orchestrator.h"
 #include "orchestrator.h"
+#include "rc_cal.h"
 
 #include <string.h>
 
@@ -37,6 +38,7 @@ void fake_orch_reset(void)
     g_fake_orch.iterm_takeoff = F16(0.25);
     g_fake_orch.trim_roll = 0;
     g_fake_orch.trim_pitch = 0;
+    rc_cal_defaults();
 }
 
 bool orchestrator_is_armed(void)            { return g_fake_orch.state == ORCH_STATE_ARMED; }

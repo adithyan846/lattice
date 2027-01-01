@@ -19,6 +19,8 @@
 
 #include "gcs_link.h"
 #include "tune_link.h"
+#include "param_store.h"
+#include "rc_cal.h"
 #include "orchestrator.h"
 #include "hal_uart.h"
 #include "hal_timer.h"
@@ -40,6 +42,7 @@
 #define GCS_BAR_PERIOD_MS       500U
 #define GCS_GPS_PERIOD_MS       500U
 #define GCS_MAG_PERIOD_MS       500U
+#define GCS_RCD_PERIOD_MS       1000U
 
 #define GCS_MOTOR_MAX_US        1300U
 #define GCS_MOTOR_TIMEOUT_MS    2000U
@@ -72,6 +75,10 @@ static struct
     int8_t   test_motor;        /* -1 = none, else 0..3 */
     uint16_t test_us;
     uint32_t test_last_cmd_ms;
+
+    uint32_t last_rcd;
+    rc_cal_axis_t cal_new[RC_AXIS_COUNT];   /* received, not in use yet */
+    uint32_t cal_have;                      /* bit per axis received */
 } g;
 
 /* ============================================================================
@@ -196,6 +203,8 @@ static const char *motor_block_reason(void)
         return "not disarmed";
     if (rc_arm_switch_on())
         return "arm switch on";
+    if (rc_cal_active((uint32_t)hal_time_ms()))
+        return "calibrating the receiver";
     if (!esc_is_ready())
         return "esc not ready";
     return NULL;
@@ -265,6 +274,152 @@ static bool parse_u32(const char *s, uint32_t *v)
     return true;
 }
 
+/* ============================================================================
+ * RECEIVER CALIBRATION (protocol in gcs_link.h)
+ *
+ * The PC app measures, this end checks.  New values wait in g.cal_new and are
+ * used only when all four sticks are there, fit together and are in flash.
+ * ========================================================================== */
+
+static const char *const g_axis_name[RC_AXIS_COUNT] = { "ROLL", "PITCH", "THROTTLE", "YAW" };
+
+static void rccal_ack(const char *what)
+{
+    line_t l;
+    ln_begin(&l, "ACK");
+    ln_field_s(&l, "RCCAL");
+    ln_field_s(&l, what);
+    ln_send(&l);
+}
+
+static void rccal_send(void)
+{
+    for (uint32_t a = 0; a < RC_AXIS_COUNT; a++)
+    {
+        rc_cal_axis_t c;
+        line_t l;
+        rc_cal_get((rc_axis_t)a, &c);
+        ln_begin(&l, "RCCAL");
+        ln_field_s(&l, g_axis_name[a]);
+        ln_field_i(&l, c.ch);
+        ln_field_i(&l, c.min);
+        ln_field_i(&l, c.mid);
+        ln_field_i(&l, c.max);
+        ln_field_i(&l, c.rev);
+        ln_send(&l);
+    }
+}
+
+/* "ROLL 1 1000 1500 2000 0": axis, channel, min, centre, max, reversed */
+static const char *rccal_set(char *args)
+{
+    char *w;
+    args = word(args, &w);
+
+    uint32_t a = 0;
+    while (a < RC_AXIS_COUNT && strcmp(w, g_axis_name[a]) != 0)
+        a++;
+    if (a == RC_AXIS_COUNT)
+        return "unknown stick";
+
+    uint32_t v[5];
+    for (uint32_t i = 0; i < 5U; i++)
+    {
+        args = word(args, &w);
+        if (!parse_u32(w, &v[i]) || v[i] > RC_CAL_MAX_HI)
+            return "need channel min centre max reversed";
+    }
+    if (v[0] > RC_AXIS_COUNT || v[4] > 1U)
+        return "channel must be 1..4, reversed 0 or 1";
+
+    g.cal_new[a] = (rc_cal_axis_t){ .ch = (uint8_t)v[0], .min = (uint16_t)v[1],
+                                    .mid = (uint16_t)v[2], .max = (uint16_t)v[3],
+                                    .rev = (uint8_t)v[4] };
+    if (a == RC_AXIS_THROTTLE)          /* no centre: keep a harmless value */
+        g.cal_new[a].mid = IBUS_US_MID;
+    g.cal_have |= 1U << a;
+    return NULL;
+}
+
+static const char *rccal_save(void)
+{
+    if (g.cal_have != (1U << RC_AXIS_COUNT) - 1U)
+        return "not all four sticks received";
+
+    const char *why = rc_cal_check(g.cal_new);
+    if (why != NULL)
+        return why;
+
+    rc_cal_axis_t old[RC_AXIS_COUNT];
+    for (uint32_t a = 0; a < RC_AXIS_COUNT; a++)
+        rc_cal_get((rc_axis_t)a, &old[a]);
+    for (uint32_t a = 0; a < RC_AXIS_COUNT; a++)
+        rc_cal_set((rc_axis_t)a, &g.cal_new[a]);
+
+    if (param_store_save() != PSTORE_OK)        /* blocks up to ~0.5 s, disarmed */
+    {
+        for (uint32_t a = 0; a < RC_AXIS_COUNT; a++)
+            rc_cal_set((rc_axis_t)a, &old[a]);
+        return "could not write the flash - old values kept";
+    }
+    return NULL;
+}
+
+static void cmd_rccal(const char *what, char *args)
+{
+    uint32_t now_ms = (uint32_t)hal_time_ms();
+    orchestrator_state_t s = orchestrator_state();
+    const char *why = NULL;
+
+    if (!strcmp(what, "GET"))
+    {
+        rccal_send();
+        return;
+    }
+    if (!strcmp(what, "CANCEL"))
+    {
+        rc_cal_end();
+        rccal_ack(what);
+        return;
+    }
+
+    if (!g.standalone && s != ORCH_STATE_DISARMED && s != ORCH_STATE_BOOT)
+        why = "not disarmed";
+    else if (!strcmp(what, "START"))
+    {
+        if (g.test_motor >= 0)
+            why = "stop the motor test first";
+        else if (!ibus_link_ok(now_ms))
+            why = "no receiver signal";
+        else if (rc_arm_switch_on())
+            why = "arm switch on";
+        else
+        {
+            g.cal_have = 0;
+            rc_cal_begin(now_ms);
+        }
+    }
+    else if (!rc_cal_active(now_ms))
+        why = "send RCCAL START first";
+    else if (!strcmp(what, "KEEP"))
+        rc_cal_begin(now_ms);
+    else if (!strcmp(what, "SET"))
+        why = rccal_set(args);
+    else if (!strcmp(what, "SAVE"))
+    {
+        why = rccal_save();
+        if (why == NULL)
+            rc_cal_end();
+    }
+    else
+        why = "use START KEEP SET SAVE CANCEL GET";
+
+    if (why != NULL)
+        send_nak("RCCAL", why);
+    else
+        rccal_ack(what);
+}
+
 static void cmd_help(void)
 {
     static const char *const help =
@@ -274,7 +429,8 @@ static void cmd_help(void)
         "  MOTOR n us   spin motor n=1..4 at 1000..1300 us, PROPS OFF\r\n"
         "               (repeat within 2 s or it stops)\r\n"
         "  STOP         all motors to 1000 us\r\n"
-        "  TEXT ON|OFF  orchestrator text status lines\r\n";
+        "  TEXT ON|OFF  orchestrator text status lines\r\n"
+        "  RCCAL GET    receiver calibration in use\r\n";
     tx_push(help, (uint32_t)strlen(help));
 }
 
@@ -284,10 +440,16 @@ static void handle_line(char *line)
     upcase(line);
     char *rest = word(line, &cmd);
     rest = word(rest, &a1);
-    (void)word(rest, &a2);
 
     if (cmd[0] == '\0')
         return;
+
+    if (!strcmp(cmd, "RCCAL"))          /* has more words than the others */
+    {
+        cmd_rccal(a1, rest);
+        return;
+    }
+    (void)word(rest, &a2);
 
     if (!strcmp(cmd, "HELLO"))
     {
@@ -543,6 +705,18 @@ static void send_periodic(uint32_t now_ms)
         ln_field_i(&l, ibus_link_ok(now_ms) ? 1 : 0);
         for (uint8_t c = 0; c < 6; c++)
             ln_field_i(&l, ibus_read_channel(c));
+        for (uint32_t a = 0; a < RC_AXIS_COUNT; a++)
+            ln_field_i(&l, rc_cal_read((rc_axis_t)a));
+        ln_send(&l);
+    }
+
+    if (due(&g.last_rcd, now_ms, GCS_RCD_PERIOD_MS))
+    {
+        ln_begin(&l, "RCD");
+        ln_field_i(&l, (int32_t)(ibus_byte_count() & 0x7FFFFFFFU));
+        ln_field_i(&l, (int32_t)ibus_frame_count());
+        ln_field_i(&l, (int32_t)ibus_failsafe_frame_count());
+        ln_field_i(&l, (int32_t)ibus_bad_checksum_count());
         ln_send(&l);
     }
 

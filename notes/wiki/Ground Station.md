@@ -82,6 +82,30 @@ disarmed (~0.5 s pause).
 Open check: does `make flash` erase the parameter sectors? (Save, re-flash,
 read back.)
 
+## Receiver calibration
+
+Lattice GCS → **Calibrate receiver...** (props off, transmitter on, arm switch
+off). It asks for each stick in turn and so finds its channel (1–4), direction,
+ends and centre, then saves them in the flash as `RC_*` parameters.
+
+- `app/src/rc_cal.c` turns raw channels into 1000/1500/2000 = left/centre/right
+  (back/forward, down/up). The flight loop, the self-test and the bars in the
+  app all use those values. Uncalibrated = raw values, as before.
+- `devices/ibus` stays raw, so the failsafe-frame detection is unchanged. The
+  arm switch stays on channel 5.
+- While measuring, the board ignores the sticks and refuses arming and the
+  motor test; this ends 3 s after the app goes silent. Commands: `gcs_link.h`.
+- It also works in NOT_SAFE: off-centre sticks fail the self-test, so they must
+  be measurable then. Press RESET afterwards to run the self-test again.
+- Saving writes **all** parameters, also PID values not saved yet.
+- "Reset to defaults" and PID Tuner profiles leave the calibration alone.
+  Erasing the saved values does not: after the next power-on it is gone.
+- Values that do not fit together block arming (`EV_ARM_RC_CAL`).
+
+No signal? The app says which: **nothing arrives** (power, wire, not bound),
+**no transmitter** (receiver in failsafe) or **not i-BUS data** (output mode).
+Calibration cannot fix those.
+
 ## Flight logs
 
 One `.ltl` file per ARIES power-on: 32-byte header `LTLOG001` + protocol

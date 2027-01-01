@@ -46,6 +46,7 @@ typedef struct
     uint32_t      bad_checksum;
     bool          failsafe;       /* receiver is sending its failsafe frames */
     uint32_t      failsafe_frames;
+    uint32_t      bytes;          /* every byte received, whatever it was */
 } ibus_t;
 
 static ibus_t g_ibus;
@@ -210,6 +211,7 @@ int ibus_update(void)
         if (n == 0)
             break;   /* nothing more buffered right now */
 
+        g_ibus.bytes++;
         ibus_feed(byte, now_ms);
     }
 
@@ -255,4 +257,9 @@ uint32_t ibus_failsafe_frame_count(void)
 uint32_t ibus_bad_checksum_count(void)
 {
     return g_ibus.bad_checksum;
+}
+
+uint32_t ibus_byte_count(void)
+{
+    return g_ibus.bytes;
 }

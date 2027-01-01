@@ -12,6 +12,7 @@
 
 #include "params.h"
 #include "orchestrator.h"
+#include "rc_cal.h"
 
 #include <stddef.h>
 
@@ -29,13 +30,18 @@ typedef enum
     T_ITERM_TAKEOFF,
     T_TRIM_ROLL,
     T_TRIM_PITCH,
+    T_RC_CH,
+    T_RC_MIN,
+    T_RC_MID,
+    T_RC_MAX,
+    T_RC_REV,
 } target_t;
 
 typedef struct
 {
     const char *name;
     uint8_t  target;        /* target_t */
-    uint8_t  axis;          /* orch_axis_t, rate targets only */
+    uint8_t  axis;          /* rate targets: orch_axis_t, receiver: rc_axis_t */
     uint8_t  decimals;
     uint8_t  flags;
     int32_t  min;
@@ -54,6 +60,16 @@ typedef struct
     { "RATE_" NAME "_OMAX", T_RATE_OMAX, AX, 3, 0, 100,   1000 }, /* 0.1..1   */  \
     { "RATE_" NAME "_DLPF", T_RATE_DLPF, AX, 1, 0, 50,    2000 }  /* 5..200Hz */
 
+/* Receiver calibration (rc_cal.h), measured by Lattice GCS */
+#define RC_ENDS(NAME, AX)                                                         \
+    { "RC_" NAME "_CH",  T_RC_CH,  AX, 0, K, 1, RC_AXIS_COUNT },                  \
+    { "RC_" NAME "_MIN", T_RC_MIN, AX, 0, K, RC_CAL_MIN_LO, RC_CAL_MIN_HI },      \
+    { "RC_" NAME "_MAX", T_RC_MAX, AX, 0, K, RC_CAL_MAX_LO, RC_CAL_MAX_HI },      \
+    { "RC_" NAME "_REV", T_RC_REV, AX, 0, K, 0, 1 }
+#define RC_MID(NAME, AX)                                                          \
+    { "RC_" NAME "_MID", T_RC_MID, AX, 0, K, RC_CAL_MID_LO, RC_CAL_MID_HI }
+#define K   PARAM_F_KEEP
+
 static const param_def_t g_defs[] =
 {
     RATE_AXIS("ROLL",  ORCH_AXIS_ROLL),
@@ -65,10 +81,17 @@ static const param_def_t g_defs[] =
     { "ITERM_TAKEOFF", T_ITERM_TAKEOFF, 0, 2, 0, 10,     90 }, /* throttle   */
     { "ACC_TRIM_ROLL", T_TRIM_ROLL,     0, 2, 0, -1000, 1000 }, /* +-10 deg  */
     { "ACC_TRIM_PITCH",T_TRIM_PITCH,    0, 2, 0, -1000, 1000 }, /* +-10 deg  */
+    RC_ENDS("ROLL",     RC_AXIS_ROLL),     RC_MID("ROLL",  RC_AXIS_ROLL),
+    RC_ENDS("PITCH",    RC_AXIS_PITCH),    RC_MID("PITCH", RC_AXIS_PITCH),
+    RC_ENDS("THROTTLE", RC_AXIS_THROTTLE),
+    RC_ENDS("YAW",      RC_AXIS_YAW),      RC_MID("YAW",   RC_AXIS_YAW),
 };
 
 #undef A
+#undef K
 #undef RATE_AXIS
+#undef RC_ENDS
+#undef RC_MID
 
 #define PARAM_COUNT     (sizeof(g_defs) / sizeof(g_defs[0]))
 
@@ -102,8 +125,47 @@ static int32_t scaled_to_fixed(int32_t scaled, uint32_t shift, uint8_t decimals)
  * READ / WRITE THE ORCHESTRATOR
  * ========================================================================== */
 
+static bool is_rc(const param_def_t *d)
+{
+    return d->target >= T_RC_CH;
+}
+
+static int32_t read_rc(const param_def_t *d)
+{
+    rc_cal_axis_t c;
+    rc_cal_get((rc_axis_t)d->axis, &c);
+
+    switch ((target_t)d->target)
+    {
+    case T_RC_CH:  return c.ch;
+    case T_RC_MIN: return c.min;
+    case T_RC_MID: return c.mid;
+    case T_RC_MAX: return c.max;
+    default:       return c.rev;
+    }
+}
+
+static void write_rc(const param_def_t *d, int32_t value)
+{
+    rc_cal_axis_t c;
+    rc_cal_get((rc_axis_t)d->axis, &c);
+
+    switch ((target_t)d->target)
+    {
+    case T_RC_CH:  c.ch  = (uint8_t)value;  break;
+    case T_RC_MIN: c.min = (uint16_t)value; break;
+    case T_RC_MID: c.mid = (uint16_t)value; break;
+    case T_RC_MAX: c.max = (uint16_t)value; break;
+    default:       c.rev = (uint8_t)value;  break;
+    }
+    rc_cal_set((rc_axis_t)d->axis, &c);
+}
+
 static int32_t read_value(const param_def_t *d)
 {
+    if (is_rc(d))               /* first: an rc_axis_t is not a PID axis */
+        return read_rc(d);
+
     pid_params_t pid;
     orchestrator_get_rate_pid((orch_axis_t)d->axis, &pid);
 
@@ -126,12 +188,20 @@ static int32_t read_value(const param_def_t *d)
         orchestrator_get_level_trim(&r, &p);
         return fixed_to_scaled(d->target == T_TRIM_ROLL ? r : p, 16, d->decimals);
     }
+    default:
+        break;
     }
     return 0;
 }
 
 static void write_value(const param_def_t *d, int32_t scaled)
 {
+    if (is_rc(d))
+    {
+        write_rc(d, scaled);
+        return;
+    }
+
     pid_params_t pid;
     orch_axis_t axis = (orch_axis_t)d->axis;
     orchestrator_get_rate_pid(axis, &pid);
@@ -171,6 +241,8 @@ static void write_value(const param_def_t *d, int32_t scaled)
         orchestrator_set_level_trim(r, p);
         return;
     }
+    default:
+        return;
     }
 
     orchestrator_set_rate_pid(axis, &pid);
@@ -255,6 +327,7 @@ param_status_t params_reset_defaults(void)
         return PARAM_ERR_ARMED;
 
     for (uint32_t i = 0; i < PARAM_COUNT; i++)
-        write_value(&g_defs[i], g_default[i]);
+        if ((g_defs[i].flags & PARAM_F_KEEP) == 0U)
+            write_value(&g_defs[i], g_default[i]);
     return PARAM_OK;
 }

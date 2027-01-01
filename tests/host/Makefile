@@ -17,10 +17,11 @@ CONTROL   := $(ROOT)/control/fix16.c $(ROOT)/control/filter.c
 
 # test name -> sources under test (+ fakes)
 SRC_test_events      := $(ROOT)/app/src/events.c $(FAKE_HAL)
-SRC_test_params      := $(ROOT)/app/src/params.c $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
-SRC_test_param_store := $(ROOT)/app/src/param_store.c $(ROOT)/app/src/params.c \
+PARAMS    := $(ROOT)/app/src/params.c $(ROOT)/app/src/rc_cal.c $(ROOT)/devices/ibus/ibus.c
+SRC_test_params      := $(PARAMS) $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
+SRC_test_param_store := $(ROOT)/app/src/param_store.c $(PARAMS) \
                         $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
-SRC_test_tune_link   := $(ROOT)/app/src/tune_link.c $(ROOT)/app/src/esp_link.c $(ROOT)/app/src/params.c \
+SRC_test_tune_link   := $(ROOT)/app/src/tune_link.c $(ROOT)/app/src/esp_link.c $(PARAMS) \
                         $(ROOT)/app/src/param_store.c $(ROOT)/app/src/events.c \
                         $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
 SRC_test_tune_link_not_safe := $(SRC_test_tune_link)
@@ -35,8 +36,8 @@ SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
 # the real flight loop, compass and blocking I2C code (i2c.c: included by the test).
 # No GPS: the search for a missing one blocks the disarmed loop for about 1.3 s.
 SRC_test_flight_compass := $(ROOT)/app/src/orchestrator.c $(ROOT)/app/src/events.c \
-                        $(ROOT)/app/src/gcs_link.c \
-                        $(ROOT)/devices/ibus/ibus.c $(ROOT)/devices/esc/esc.c \
+                        $(ROOT)/app/src/gcs_link.c $(ROOT)/app/src/param_store.c \
+                        $(PARAMS) $(ROOT)/devices/esc/esc.c \
                         $(ROOT)/control/angle.c $(ROOT)/control/attitude.c \
                         $(ROOT)/control/gyro_cal.c $(ROOT)/control/mixer.c \
                         $(ROOT)/control/pid.c $(ROOT)/control/heading.c $(FAKE_HAL) $(CONTROL) \
@@ -45,8 +46,16 @@ SRC_test_flight_compass := $(ROOT)/app/src/orchestrator.c $(ROOT)/app/src/events
 DEF_test_flight_compass := -DPORT_GPS_UART=PORT_NONE $(addprefix -I$(ROOT)/,interfaces/imu interfaces/barometer interfaces/compass interfaces/gps devices/bmp280 devices/m10q) \
                         -I$(ROOT)/devices/ist8310 -I$(ROOT)/devices/qmc5883l \
                         -I$(ROOT)/devices/hmc5883l -I$(ROOT)/devices/lis3mdl
+# receiver calibration: the real flight loop, PC link and flash store, fake sensors
+SRC_test_rc_cal      := $(ROOT)/app/src/orchestrator.c $(ROOT)/app/src/events.c \
+                        $(ROOT)/app/src/gcs_link.c $(ROOT)/app/src/param_store.c \
+                        $(PARAMS) $(ROOT)/devices/esc/esc.c \
+                        $(ROOT)/control/angle.c $(ROOT)/control/attitude.c \
+                        $(ROOT)/control/gyro_cal.c $(ROOT)/control/mixer.c \
+                        $(ROOT)/control/pid.c $(ROOT)/control/heading.c $(FAKE_HAL) $(CONTROL)
+DEF_test_rc_cal      := $(DEF_test_flight_compass)
 
-TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe test_esp_link \
+TESTS := test_rc_cal test_events test_params test_param_store test_tune_link test_tune_link_not_safe test_esp_link \
          test_pid test_ibus test_esc test_flight_compass test_heading
 
 .PHONY: all run clean

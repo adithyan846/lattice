@@ -29,6 +29,10 @@
 #include "m10q.h"
 #include "events.h"
 #include "tune_link.h"
+#include "orchestrator.h"
+#include "params.h"
+#include "param_store.h"
+#include "rc_cal.h"
 
 /* ============================================================================
  * SETTINGS
@@ -572,6 +576,21 @@ static preflight_status_t check_compass(void)
  * 4. RECEIVER
  * ========================================================================== */
 
+/* Sticks as the flight code will see them (calibrated), switches raw. */
+static uint16_t rc_us(uint8_t ch)
+{
+    return ch < RC_AXIS_COUNT ? rc_cal_read((rc_axis_t)ch) : ibus_read_channel(ch);
+}
+
+/* The saved settings, for the receiver calibration among them.  This runs
+ * before orchestrator_init(), which loads them again for flight. */
+static void load_settings(void)
+{
+    orchestrator_load_defaults();
+    params_init();
+    param_store_boot_load();
+}
+
 static void pr_channels(void)
 {
     static const char *names[6] = { "roll", "pitch", "thr", "yaw", "aux1", "aux2" };
@@ -580,7 +599,7 @@ static void pr_channels(void)
     {
         pr(names[c]);
         pr("=");
-        pr_i32(ibus_read_channel(c));
+        pr_i32(rc_us(c));
         pr(" ");
     }
     pr("\r\n");
@@ -593,7 +612,7 @@ static bool rc_link(void)
 
 static bool rc_switch_on(uint8_t ch)
 {
-    return ibus_read_channel(ch) > PF_RC_SWITCH_ON_US;
+    return rc_us(ch) > PF_RC_SWITCH_ON_US;
 }
 
 static preflight_status_t check_rc(bool *rc_running)
@@ -614,7 +633,9 @@ static preflight_status_t check_rc(bool *rc_running)
 
     if (!rc_link())
     {
-        pr("  no live link in 10 s: frames ");
+        pr("  no live link in 10 s: bytes ");
+        pr_i32((int32_t)ibus_byte_count());
+        pr(", frames ");
         pr_i32((int32_t)ibus_frame_count());
         pr(", failsafe frames ");
         pr_i32((int32_t)ibus_failsafe_frame_count());
@@ -624,9 +645,12 @@ static preflight_status_t check_rc(bool *rc_running)
         if (ibus_failsafe_frame_count() > 0U)
             pr("  The receiver is in FAILSAFE: it gets no transmitter signal.\r\n"
                "  Transmitter on? Bound (receiver LED solid, not blinking)?\r\n");
+        else if (ibus_byte_count() == 0U)
+            pr("  NOTHING arrives on UART" PORT_TEXT(PORT_RC_UART) " RX. Check: transmitter on, receiver bound (LED\r\n"
+               "  solid), receiver powered, signal wire on the SERVO i-BUS pin, common GND.\r\n");
         else
-            pr("  Check: transmitter on, receiver bound (LED solid),\r\n"
-               "  i-BUS output selected, signal wire on UART" PORT_TEXT(PORT_RC_UART) " RX, common GND.\r\n");
+            pr("  Bytes arrive but they are not i-BUS: set the transmitter's receiver\r\n"
+               "  output to i-BUS, and use the SERVO port (not SENS).\r\n");
         pr_result("Receiver", PREFLIGHT_FAIL, "no signal");
         return PREFLIGHT_FAIL;
     }
@@ -652,7 +676,7 @@ static preflight_status_t check_rc(bool *rc_running)
             {
                 last = f;
                 for (int i = 0; i < 3; i++)
-                    sum[i] += (int32_t)ibus_read_channel(ch[i]);
+                    sum[i] += (int32_t)rc_us(ch[i]);
                 n++;
             }
         }
@@ -675,13 +699,14 @@ static preflight_status_t check_rc(bool *rc_running)
         {
             pr("  Let go of the sticks and centre the transmitter TRIMS (or sub-trims)\r\n"
                "  until roll, pitch and yaw read ~1500. Off-centre = the drone leans\r\n"
-               "  and spins by itself.\r\n");
+               "  and spins by itself.\r\n"
+               "  Or measure them: Lattice GCS -> Calibrate receiver, then reset the board.\r\n");
             pr_result("Receiver", PREFLIGHT_FAIL, "stick centres off - fix trims");
             return PREFLIGHT_FAIL;
         }
     }
 
-    if (ibus_read_channel(IBUS_CH_THROTTLE) > PF_RC_LOW_THROTTLE_US)
+    if (rc_us(IBUS_CH_THROTTLE) > PF_RC_LOW_THROTTLE_US)
     {
         pr_result("Throttle", PREFLIGHT_WARN, "not at the bottom");
         s = PREFLIGHT_WARN;
@@ -788,7 +813,7 @@ static preflight_status_t check_sticks(void)
         bool all_done = true;
         for (uint8_t c = 0; c < 4; c++)
         {
-            uint16_t v = ibus_read_channel(c);
+            uint16_t v = rc_us(c);
             if (v < PF_STICK_LOW_US)  low_seen[c]  = true;
             if (v > PF_STICK_HIGH_US) high_seen[c] = true;
             if (!low_seen[c] || !high_seen[c])
@@ -816,7 +841,7 @@ static preflight_status_t check_sticks(void)
             pr("\r");
             for (uint8_t c = 0; c < 4; c++)
             {
-                uint16_t v = ibus_read_channel(c);
+                uint16_t v = rc_us(c);
                 pr(stick_name[c]);
                 pr(" ");
                 pr_us4(v);
@@ -840,7 +865,7 @@ static preflight_status_t check_sticks(void)
                 pr("  ");
                 pr(stick_name[c]);
                 pr(" ");
-                pr_bar(ibus_read_channel(c));
+                pr_bar(rc_us(c));
                 pr("\r\n");
             }
             pr_result("Sticks", PREFLIGHT_PASS, "all four sticks reach both ends");
@@ -883,7 +908,7 @@ static bool motor_abort(void)
     return !rc_link() ||
            !rc_switch_on(IBUS_CH_AUX2) ||
            rc_switch_on(IBUS_CH_AUX1) ||
-           ibus_read_channel(IBUS_CH_THROTTLE) > PF_RC_LOW_THROTTLE_US;
+           rc_us(IBUS_CH_THROTTLE) > PF_RC_LOW_THROTTLE_US;
 }
 
 static preflight_status_t check_motors(bool rc_ok, bool esc_ok, uint32_t esc_start_ms)
@@ -1026,6 +1051,7 @@ void preflight_run(preflight_result_t *r)
     report(3U, r->baro, EV_INFO);   /* does not block flight: WARN/FAIL -> warning */
 
     step(4U, r);
+    load_settings();
     bool rc_running = false;
     r->rc = check_rc(&rc_running);
 
@@ -1042,7 +1068,7 @@ void preflight_run(preflight_result_t *r)
             pr("  Now: throttle DOWN, arm switch OFF, AUX2 OFF.\r\n");
             uint32_t t = now_ms();
             while (rc_link() &&
-                   (ibus_read_channel(IBUS_CH_THROTTLE) > PF_RC_LOW_THROTTLE_US ||
+                   (rc_us(IBUS_CH_THROTTLE) > PF_RC_LOW_THROTTLE_US ||
                     rc_switch_on(IBUS_CH_AUX1) || rc_switch_on(IBUS_CH_AUX2)))
             {
                 (void)ibus_update();

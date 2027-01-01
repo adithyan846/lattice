@@ -109,6 +109,7 @@ LATTICE_SRCS := \
 	app/src/preflight.c \
 	app/src/gcs_link.c \
 	app/src/params.c \
+	app/src/rc_cal.c \
 	app/src/param_store.c \
 	app/src/events.c \
 	app/src/tune_link.c \

@@ -1118,7 +1118,9 @@ class MainWindow(QtWidgets.QMainWindow):
             data = json.load(f)
         if "params" not in data:
             raise ValueError("not a Lattice tuner profile")
-        return data["params"]
+        # A profile is a set of gains.  The receiver calibration (RC_*) belongs to
+        # the transmitter: an old profile must never bring an old one back.
+        return {k: v for k, v in data["params"].items() if not k.startswith("RC_")}
 
     def _load_profile(self):
         start = self._profile_path() or os.path.expanduser("~/lattice_tuning")

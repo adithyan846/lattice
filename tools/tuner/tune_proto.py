@@ -198,7 +198,8 @@ class Param:
 SEVERITY = ["info", "notice", "warning", "error", "CRITICAL"]
 ARM_REASON = {1: "not ready (calibrating or failsafe)", 2: "throttle not at zero",
               3: "tilted more than 25°, put it on level ground", 4: "IMU not ready",
-              5: "ESC not ready", 6: "other"}
+              5: "ESC not ready", 6: "other",
+              20: "receiver calibration not usable, calibrate in Lattice GCS"}
 STATE_NAMES = {i: n for i, n in enumerate(STATES)}
 LEVEL_RESULT = {0: "done", 5: "failed: the drone moved", 6: "failed: tilted more than 10°",
                 8: "stopped: armed"}

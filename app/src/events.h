@@ -69,6 +69,8 @@ typedef enum
     EV_ARM_NO_IMU,
     EV_ARM_ESC,
     EV_ARM_OTHER,
+    /* 7..19: taken on other branches */
+    EV_ARM_RC_CAL = 20,     /* receiver calibration values do not fit together */
 } ev_arm_reason_t;
 
 typedef struct

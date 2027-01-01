@@ -115,6 +115,10 @@ uint32_t ibus_frame_count(void);
  * these with no good frames = wrong baud rate or a noisy / inverted signal. */
 uint32_t ibus_bad_checksum_count(void);
 
+/* Every byte received.  0 = the wire is silent (power, wiring, not bound);
+ * bytes but no frames = something other than i-BUS is being sent. */
+uint32_t ibus_byte_count(void);
+
 /* true while the receiver sends its failsafe frames (transmitter signal lost;
  * the FS-iA6B marks them with the top bits of the channel words).  While
  * true, ibus_link_ok() is false. */

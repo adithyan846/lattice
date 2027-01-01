@@ -40,6 +40,11 @@ typedef enum
  */
 int orchestrator_init(void);
 
+/* Settings only, no hardware: the compiled-in defaults, as orchestrator_init()
+ * loads them.  The self-test runs before orchestrator_init() and needs the
+ * saved receiver calibration, so it loads the settings first. */
+void orchestrator_load_defaults(void);
+
 /* Run one fixed-rate control tick.  Blocks until the next tick is due. */
 void orchestrator_step(void);
 

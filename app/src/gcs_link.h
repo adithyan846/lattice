@@ -15,7 +15,11 @@
  *                                                          compass 2 = off while armed
  *   $ATT,roll_cdeg,pitch_cdeg,gx,gy,gz,ax,ay,az      10 Hz gyro 0.1 dps, accel mg
  *   $BAR,pressure_pa,temp_cdegC,alt_cm               2 Hz
- *   $RC,link,ch1,ch2,ch3,ch4,ch5,ch6                 10 Hz us
+ *   $RC,link,ch1,ch2,ch3,ch4,ch5,ch6,roll,pitch,throttle,yaw
+ *                                                    10 Hz us: raw channels, then the
+ *                                                          calibrated sticks (rc_cal.h)
+ *   $RCD,bytes,frames,failsafe_frames,bad_checksums  1 Hz  receiver totals since boot
+ *   $RCCAL,stick,ch,min,centre,max,reversed          reply to RCCAL GET, one per stick
  *   $GPS,fix,fix_ok,sats,lat_e7,lon_e7,alt_mm,hacc_mm,speed_mms   2 Hz
  *   $MAG,heading_cdeg,mx_mg,my_mg,mz_mg              2 Hz  level heading, FRD mG
  *   $MOT,m1,m2,m3,m4,test_motor                      5 Hz  us actually sent to ESCs
@@ -28,6 +32,16 @@
  *                  repeat at least every 2 s or it stops by itself
  *   STOP           all motors to 1000 us
  *   TEXT ON|OFF    orchestrator text status lines on/off
+ *   RCCAL GET      receiver calibration in use
+ *   RCCAL START    calibration mode, disarmed only: the sticks are ignored and
+ *                  arming and the motor test are blocked.  Ends by itself 3 s
+ *                  after the last START or KEEP.
+ *   RCCAL KEEP     stay in calibration mode (send every second)
+ *   RCCAL SET stick ch min centre max reversed
+ *                  stick = ROLL PITCH THROTTLE YAW; nothing changes yet
+ *   RCCAL SAVE     check all four, use them and write the flash (all parameters
+ *                  are saved, also PID values changed since the last save)
+ *   RCCAL CANCEL   leave without changes
  *   HELP           list of commands
  ***********************************************************************************/
 #ifndef LATTICE_GCS_LINK_H
