@@ -19,7 +19,7 @@ level, uncalibrated, and disturbed by the motor current.
 - **Delayed measurement:** the driver reads the conversion started 50 ms before.
   So a sample is compared with the attitude of 47 ms ago (ring buffer).
 - **Calibration:** hard iron = shift per axis, soft iron = scale per axis.
-- **Gating:** strength (within 25 %), dip (within 15 deg), agreement with the
+- **Gating:** strength (within 25 %), dip (within 25 deg), agreement with the
   gyro (within 15 deg), tilt under 45 deg.
 - **State rule:** a start from the compass alone is allowed only while disarmed.
   In flight a disagreeing compass is ignored; after 5 s `valid` goes false.

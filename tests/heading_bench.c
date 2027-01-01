@@ -34,9 +34,9 @@
 /* Paste the calibration result here to use it again after a reset. */
 static heading_cfg_t cfg =
 {
-    .calibrated      = false,
-    .hard_iron_mg    = { 0, 0, 0 },
-    .soft_iron       = { 65536, 65536, 65536 },
+    .calibrated      = true,            /* same numbers as orchestrator.c */
+    .hard_iron_mg    = { -318, 149, -120 },
+    .soft_iron       = { F16(0.965), F16(0.907), F16(0.971) },
     .field_mg        = PLACE_FIELD_MG,
     .dip_deg         = PLACE_DIP_DEG,
     .declination_deg = PLACE_DECLINATION_DEG,
@@ -270,7 +270,8 @@ static void print_live(uint32_t now)
         return;
     }
     heading_output_t o;
-    heading_get(&heading, now, &o);
+    /* not `now`: that is older than the last update, its age would wrap */
+    heading_get(&heading, (uint32_t)hal_time_ms(), &o);
     tc_print(o.valid ? "  heading " : "  (no heading) "); print_tenths(o.heading_deg);
     tc_print(" | "); tc_print(result_text[mag_result]);
     tc_print(" | roll "); print_tenths(att.roll);

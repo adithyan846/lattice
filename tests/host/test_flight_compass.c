@@ -358,7 +358,7 @@ static void test_healthy(void)
     uint32_t n = samples(1000);                 /* 2 s at 20 Hz */
     CHECK(n >= 39U && n <= 41U);
     CHECK(compass_good());
-    CHECK_EQ(status().compass_mag_mg[0], 300);
+    CHECK_EQ(status().compass_mag_mg[1], 300);  /* chip +X = right, see compass.c */
     fake_uart_tx_clear(HAL_UART_0);
     fly(600);
     CHECK_EQ(sys_compass(), '1');

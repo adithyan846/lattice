@@ -8,7 +8,8 @@
 #define CORRECT_DIV         16              /* part of the error removed per  */
                                             /* sample: 0.8 s time constant    */
 #define GATE_DEG            F16(15.0)       /* compass against gyro           */
-#define GATE_DIP_DEG        F16(15.0)       /* dip against the configuration  */
+#define GATE_DIP_DEG        F16(25.0)       /* dip against the configuration: */
+                                            /* ArduPilot allows 200 mG vertical */
 #define GATE_STRENGTH_DIV   4               /* strength within 1/4            */
 #define MAX_TILT_DEG        F16(45.0)
 #define MIN_COS_PITCH       F16(0.0871557)  /* 85 deg: yaw has no meaning     */

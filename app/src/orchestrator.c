@@ -76,13 +76,16 @@
  * for THIS drone, after its axis check said PASS (notes/agents/NOTE_heading.md,
  * section 7).  With 0 the heading is never valid, so nothing navigates by it. */
 #ifndef ORCH_COMPASS_CALIBRATED
-#define ORCH_COMPASS_CALIBRATED     0
+#define ORCH_COMPASS_CALIBRATED     1
 #endif
+/* Measured 2027-01-01 outdoors, GPS module on its mast: 800 readings in all
+ * directions, least-squares fit.
+ * Moving the module, mast or wiring means calibrating again. */
 static const heading_cfg_t ORCH_HEADING_CFG =
 {
     .calibrated      = ORCH_COMPASS_CALIBRATED,
-    .hard_iron_mg    = { 0, 0, 0 },
-    .soft_iron       = { F16(1.0), F16(1.0), F16(1.0) },
+    .hard_iron_mg    = { -318, 149, -120 },
+    .soft_iron       = { F16(0.965), F16(0.907), F16(0.971) },
     .field_mg        = 410,                     /* Kottayam, WMM2025 */
     .dip_deg         = F16(6.7),
     .declination_deg = F16(-1.57),

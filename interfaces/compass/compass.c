@@ -45,10 +45,14 @@ static uint8_t last_id = 0;
  *   board flat  -> mag z positive (field points down into the ground in the
  *                  northern hemisphere)
  * Flip the signs / swap axes below if a different mounting is used.
+ *
+ * Measured 2027-01-01 with tests/heading_bench.c, six poses, GPS module on its
+ * mast: nose = chip +Y, right = chip +X, down = chip +Z (half differences 396,
+ * 414, 400 mG).  Turning the module on the mast makes these lines wrong.
  * ========================================================================== */
-#define COMPASS_FRD_X_FROM   0
+#define COMPASS_FRD_X_FROM   1
 #define COMPASS_FRD_X_SIGN   (+1)
-#define COMPASS_FRD_Y_FROM   1
+#define COMPASS_FRD_Y_FROM   0
 #define COMPASS_FRD_Y_SIGN   (+1)
 #define COMPASS_FRD_Z_FROM   2
 #define COMPASS_FRD_Z_SIGN   (+1)
