@@ -45,9 +45,13 @@ SRC_test_flight_compass := $(ROOT)/app/src/orchestrator.c $(ROOT)/app/src/events
 DEF_test_flight_compass := -DPORT_GPS_UART=PORT_NONE $(addprefix -I$(ROOT)/,interfaces/imu interfaces/barometer interfaces/compass interfaces/gps devices/bmp280 devices/m10q) \
                         -I$(ROOT)/devices/ist8310 -I$(ROOT)/devices/qmc5883l \
                         -I$(ROOT)/devices/hmc5883l -I$(ROOT)/devices/lis3mdl
+# the PC link after a failed self-test, with sensors faked in the test itself
+SRC_test_gcs_not_safe := $(ROOT)/app/src/gcs_link.c $(ROOT)/devices/ibus/ibus.c \
+                        $(ROOT)/devices/esc/esc.c $(FAKE_ORCH) $(FAKE_HAL) $(CONTROL)
+DEF_test_gcs_not_safe := $(addprefix -I$(ROOT)/,interfaces/imu interfaces/barometer interfaces/compass interfaces/gps)
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe test_esp_link \
-         test_pid test_ibus test_esc test_flight_compass test_heading
+         test_pid test_ibus test_esc test_flight_compass test_heading test_gcs_not_safe
 
 .PHONY: all run clean
 all: run

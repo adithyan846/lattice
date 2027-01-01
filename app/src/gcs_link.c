@@ -425,7 +425,10 @@ static void standalone_poll(uint32_t now_ms, orchestrator_status_t *st)
     (void)imu_update();
     (void)ibus_update();
     (void)gps_update();
-    if ((uint32_t)(now_ms - g.last_baro_poll) >= 50U)
+    /* A reading blocks for 50 ms, and only GCS_TX_BYTES_PER_PASS bytes leave per
+     * pass: read no more often than $BAR is sent, or the buffer stays full and
+     * other lines ($SYS, $GPS...) are dropped. */
+    if ((uint32_t)(now_ms - g.last_baro_poll) >= GCS_BAR_PERIOD_MS)
     {
         g.last_baro_poll = now_ms;
         (void)barometer_update();
