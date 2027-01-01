@@ -29,6 +29,7 @@ SRC_test_esp_link    := $(SRC_test_tune_link)
 DEF_test_tune_link   := -DPORT_ESP_I2C=PORT_NONE -DPORT_ESP_UART=2 -DPORT_GPS_UART=PORT_NONE
 DEF_test_tune_link_not_safe := $(DEF_test_tune_link)
 SRC_test_pid         := $(ROOT)/control/pid.c $(CONTROL)
+SRC_test_heading     := $(ROOT)/control/heading.c $(CONTROL)
 SRC_test_ibus        := $(ROOT)/devices/ibus/ibus.c $(FAKE_HAL)
 SRC_test_esc         := $(ROOT)/devices/esc/esc.c $(FAKE_HAL)
 # the real flight loop, compass and blocking I2C code (i2c.c: included by the test).
@@ -38,7 +39,7 @@ SRC_test_flight_compass := $(ROOT)/app/src/orchestrator.c $(ROOT)/app/src/events
                         $(ROOT)/devices/ibus/ibus.c $(ROOT)/devices/esc/esc.c \
                         $(ROOT)/control/angle.c $(ROOT)/control/attitude.c \
                         $(ROOT)/control/gyro_cal.c $(ROOT)/control/mixer.c \
-                        $(ROOT)/control/pid.c $(FAKE_HAL) $(CONTROL) \
+                        $(ROOT)/control/pid.c $(ROOT)/control/heading.c $(FAKE_HAL) $(CONTROL) \
                         $(ROOT)/interfaces/compass/compass.c $(ROOT)/devices/ist8310/ist8310.c \
                         $(ROOT)/interfaces/gps/gps.c $(ROOT)/devices/m10q/m10q.c
 DEF_test_flight_compass := -DPORT_GPS_UART=PORT_NONE $(addprefix -I$(ROOT)/,interfaces/imu interfaces/barometer interfaces/compass interfaces/gps devices/bmp280 devices/m10q) \
@@ -46,7 +47,7 @@ DEF_test_flight_compass := -DPORT_GPS_UART=PORT_NONE $(addprefix -I$(ROOT)/,inte
                         -I$(ROOT)/devices/hmc5883l -I$(ROOT)/devices/lis3mdl
 
 TESTS := test_events test_params test_param_store test_tune_link test_tune_link_not_safe test_esp_link \
-         test_pid test_ibus test_esc test_flight_compass
+         test_pid test_ibus test_esc test_flight_compass test_heading
 
 .PHONY: all run clean
 all: run

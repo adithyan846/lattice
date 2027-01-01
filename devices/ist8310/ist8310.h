@@ -30,6 +30,16 @@
 int ist8310_init(hal_i2c_bus_t bus, uint8_t addr_7bit);
 /* 0 = new sample published, < 0 = bus error */
 int ist8310_update(void);
+
+/* The same read without waiting, for the armed loop: read, then the next
+ * conversion, moved on by the background I2C transfers (hal_i2c_xfer_*).
+ *   start: 0 = running, < 0 = error
+ *   poll:  IST8310_BUSY = running, 0 = finished, new sample published,
+ *          1 = finished, but the data was from before a failed read, < 0 = error */
+#define IST8310_BUSY                2
+int ist8310_bg_start(void);
+int ist8310_bg_poll(void);
+
 uint8_t ist8310_last_id(void);
 uint8_t ist8310_address(void);
 

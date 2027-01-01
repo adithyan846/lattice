@@ -147,7 +147,8 @@ int hal_i2c_write_read(hal_i2c_bus_t b, uint8_t a, const uint8_t *w, uint32_t wn
 { (void)b; (void)a; (void)w; (void)wn; (void)r; (void)rn; return -1; }
 int hal_i2c_xfer_start(hal_i2c_bus_t b, uint8_t a, const uint8_t *t, uint8_t *r, uint32_t n)
 { (void)b; (void)a; (void)t; (void)r; (void)n; return -1; }
-int hal_i2c_xfer_result(void) { return -1; }
+int hal_i2c_xfer_result(hal_i2c_bus_t b) { (void)b; return -1; }
+void hal_i2c_set_limit_us(uint32_t us) { (void)us; }
 int bmp280_init(hal_spi_bus_t b) { (void)b; return 0; }
 int bmp280_update(void)
 {

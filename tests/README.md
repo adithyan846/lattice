@@ -20,6 +20,7 @@ Results print as `[PASS]` / `[FAIL] ... -> what to check`, then a summary.
 | `esp32_link` | the ESP32 on the port set in `board/ports.h` (I2C1) | frames both ways, CRC errors, ESP32 silences > 1.5 s; needs the ESP32 logger running |
 | `esc_hang_guard` | 4 ESC outputs | **props off**: 250 Hz writes, each motor alone (corner + direction), hang guard stops the motors; type `y` to start |
 | `ibus_rc` | FlySky receiver on UART1 | guided: live link, transmitter off -> failsafe detected, back on |
+| `heading_bench` | compass on I2C0 + IMU | **props off**, outdoors: compass axis signs, calibration, live true heading; fill in the local field first (steps in `notes/agents/NOTE_heading.md`) |
 | `baro`, `baro_imu`, `imu_gyro_diag`, `mpu6050*`, `motors_*`, `rc_*_diag` | earlier bring-up tests | |
 
 `test_console.h` holds the shared print helpers (UART0 through the HAL).

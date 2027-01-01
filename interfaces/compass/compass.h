@@ -52,6 +52,15 @@ int compass_init(void);
  * < 0 = error. */
 int compass_update(void);
 
+/* The same without waiting, so also while armed.  Only the IST8310 can do it:
+ * compass_can_background() tells.  Do not mix with compass_update().
+ *   start: 0 = running, < 0 = error
+ *   poll:  COMPASS_BUSY = running, then as compass_update() */
+#define COMPASS_BUSY                2
+bool compass_can_background(void);
+int compass_bg_start(void);
+int compass_bg_poll(void);
+
 /* Sensor data bus operations (same pattern as imu / barometer / gps). */
 void compass_publish(const compass_data_t *data);
 bool compass_get_latest(compass_data_t *data);

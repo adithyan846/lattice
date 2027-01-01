@@ -187,7 +187,7 @@ bool esp_link_service(uint32_t now_ms)
     switch (g.state)
     {
     case L_WRITE:
-        ret = hal_i2c_xfer_result();
+        ret = hal_i2c_xfer_result(BOARD_ESP_I2C_BUS);
         if (ret == -EAGAIN)
             return false;
         if (ret != 0)
@@ -209,7 +209,7 @@ bool esp_link_service(uint32_t now_ms)
         return false;
 
     case L_READ:
-        ret = hal_i2c_xfer_result();
+        ret = hal_i2c_xfer_result(BOARD_ESP_I2C_BUS);
         if (ret == -EAGAIN)
             return false;
         if (ret != 0)

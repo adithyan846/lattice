@@ -21,11 +21,19 @@
  * ========================================================================== */
 static uint64_t g_us;
 static uint32_t g_auto_us;
+static void (*g_on_read)(void);
 
 void fake_time_set_us(uint64_t us)      { g_us = us; }
 void fake_time_advance_ms(uint32_t ms)  { g_us += (uint64_t)ms * 1000U; }
 void fake_time_auto_us(uint32_t us)     { g_auto_us = us; }
-static uint64_t read_clock(void)        { g_us += g_auto_us; return g_us; }
+void fake_time_on_read(void (*fn)(void)) { g_on_read = fn; }
+static uint64_t read_clock(void)
+{
+    g_us += g_auto_us;
+    if (g_on_read != NULL)
+        g_on_read();
+    return g_us;
+}
 uint32_t hal_time_us(void)              { return (uint32_t)read_clock(); }
 uint64_t hal_time_ms(void)              { return read_clock() / 1000U; }
 int hal_timer_delay_us(uint32_t us)     { g_us += us; return 0; }
