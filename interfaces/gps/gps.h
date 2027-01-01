@@ -48,9 +48,16 @@ typedef struct
     bool      valid;
 } gps_data_t;
 
+/* The GPS has a port in this build (PORT_GPS_UART, board/ports.h).  When false, the
+ * functions below never touch a UART and gps_init() returns -ENODEV. */
+bool gps_enabled(void);
+
 /* Find and configure the receiver.  Blocks up to ~1 s while it tries the
  * possible baud rates.  0 = found and configured, < 0 = no answer. */
 int gps_init(void);
+
+/* The last gps_init() found the receiver.  Never waits. */
+bool gps_ready(void);
 
 /* Non-blocking: decode whatever has arrived.  Call every loop pass.
  * Returns the number of new position solutions (0 is normal), < 0 on error. */

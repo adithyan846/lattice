@@ -29,8 +29,8 @@ Lattice flies an F450 quadcopter from an ARIES v3 board: a fixed-rate 500 Hz con
 - Fixed-point maths throughout (Q16.16, Q4.28 gains); no floating point in the loop
 - I-term hold until takeoff throttle, gyro and D-term low-pass filters, level trim and level calibration
 - Pre-flight self test on every power-up: ESC outputs, IMU, barometer, receiver, stick check, optional motor test
-- Arming only by an off → on switch flip, disarmed, throttle at zero, tilt under 25°
-- ESC hang guard: if the firmware stops writing, the PWM pulses end within ~200 ms and the ESCs stop the motors
+- Arming only by an off → on switch flip, disarmed, throttle at zero, tilt under 25°, gyro calibrated, and roll/pitch estimate within 3° of an accelerometer reading near 1 g
+- ESC hang guard: if the firmware stops writing, the PWM pulses end within ~200 ms and the ESCs stop the motors. The motors then stay off: the drone disarms, and only the arm switch moved off and then on again, with throttle at zero and the other arming checks passing, starts them again ("motor guard" event)
 - FlySky iBUS receiver with failsafe-frame detection (lost signal never reads as throttle up or armed)
 - Parameters saved in the last 8 KB of the boot flash: two copies, CRC-32, power-cut safe, writes outside that area refused by the driver
 - Event log (arming, failsafes, overruns, saturation, self-test results) streamed live and kept for replay
@@ -179,6 +179,7 @@ Tracked on GitHub: <https://github.com/adithyan846/lattice/issues>. The main one
 - Flight logs can have 2–3 s gaps; the ESP32's log storage fills up ([#2](https://github.com/adithyan846/lattice/issues/2), [#3](https://github.com/adithyan846/lattice/issues/3))
 - No authentication on the Wi-Fi tuning commands ([#6](https://github.com/adithyan846/lattice/issues/6))
 - The barometer is read but not used for control (no altitude hold)
+- **A hung IMU read stops the flight loop, and the drone falls.** If the SPI hardware fails, one read waits at least 0.65 s (calculated, never seen on the board). The ESC hang guard ends the motor pulses at most 0.2 s after the last motor write, and the motors stay off until the pilot arms again. An unplugged IMU does not cause this. Host test: `tests/host/test_motor_stop.c`; not tested on the board
 
 ## Safety
 

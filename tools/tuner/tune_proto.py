@@ -53,7 +53,9 @@ ACK_STATUS = {0: "ok", 1: "unknown param", 2: "disarm first",
               0xFF: "bad value"}
 LEVEL_STATUS = {0: "done", 2: "disarm first", 4: ACK_STATUS[4],
                 5: "the drone moved - keep it still", 6: "tilted more than 10° - not a level surface",
-                7: "IMU not ready", 8: "stopped: the drone was armed"}
+                7: "IMU not ready", 8: "stopped: the drone was armed",
+                12: "roll/pitch estimate not settled - keep still 10 s, then try again",
+                13: "accelerometer not near 1 g - keep still; if it stays, check the IMU"}
 SELFTEST_FAILS = [(0x01, "ESC"), (0x02, "IMU"), (0x04, "Barometer"), (0x08, "Receiver")]
 PARAM_F_ARMED_OK = 0x01
 
@@ -198,10 +200,13 @@ class Param:
 SEVERITY = ["info", "notice", "warning", "error", "CRITICAL"]
 ARM_REASON = {1: "not ready (calibrating or failsafe)", 2: "throttle not at zero",
               3: "tilted more than 25°, put it on level ground", 4: "IMU not ready",
-              5: "ESC not ready", 6: "other"}
+              5: "ESC not ready", 6: "other",
+              8: "roll/pitch estimate over 3° from the accelerometer - keep still 10 s, then try again",
+              9: "accelerometer not near 1 g - keep still; if it stays, check the IMU",
+              10: "gyro calibration failed - keep still and restart"}
 STATE_NAMES = {i: n for i, n in enumerate(STATES)}
 LEVEL_RESULT = {0: "done", 5: "failed: the drone moved", 6: "failed: tilted more than 10°",
-                8: "stopped: armed"}
+                8: "stopped: armed", 12: f"refused: {LEVEL_STATUS[12]}", 13: f"refused: {LEVEL_STATUS[13]}"}
 
 
 def _fails(mask):
@@ -210,14 +215,22 @@ def _fails(mask):
 
 # code -> (title, function(aux, value) -> detail text).  Keep in step with
 # app/src/events.h.
+def _rc_cause(v):
+    """Events 5 and 6: the sign of the value says why the receiver link was lost."""
+    return "no data" if v > 0 else "receiver reported no signal"
+
+
 EVENT_TEXT = {
     1:  ("Board started", lambda a, v: "no saved parameters (firmware defaults)" if v < 0
          else f"{v} saved parameters loaded from the board's flash"),
     2:  ("Self-test FAILED", lambda a, v: f"failed: {_fails(a)} - flight control not started"),
     3:  ("State", lambda a, v: STATE_NAMES.get(a, str(a)) + (" - compass off while armed" if v == 1 else "")),
     4:  ("Arming refused", lambda a, v: ARM_REASON.get(a, str(a))),
-    5:  ("Receiver signal LOST", lambda a, v: "while ARMED: motors stopped (disarmed)" if a else "disarmed"),
-    6:  ("Receiver signal back", lambda a, v: ""),
+    5:  ("Receiver signal LOST", lambda a, v:
+         ("while ARMED: motors stopped (disarmed)" if a else "disarmed") + (
+         f" - {_rc_cause(v)}, last good data {abs(v)} ms earlier" if v else "")),
+    6:  ("Receiver signal back", lambda a, v: "" if v == 0 else
+         f"after {abs(v)} ms ({_rc_cause(v)}), loss number {a} since power-up"),
     7:  ("IMU read error", lambda a, v: f"driver code {v}"),
     8:  ("IMU LOST - failsafe", lambda a, v: "motors stopped"),
     9:  ("IMU recovered", lambda a, v: ""),
@@ -237,6 +250,8 @@ EVENT_TEXT = {
     23: ("Gyro calibrated", lambda a, v: "noisy - bias left at zero, keep it still at power-on" if a else "ok"),
     24: ("Parameter save FAILED", lambda a, v: f"flash error {v}"),
     25: ("Start-up check", lambda a, v: f"{SELFTEST_ITEMS.get(a, f'#{a}')}: {SELFTEST_RESULT.get(v, v)}"),
+    28: ("MOTOR GUARD", lambda a, v: f"the board hung for {v} ms: motors cut and disarmed - "
+         "arm switch off, then on, to arm again"),
 }
 
 

@@ -209,6 +209,23 @@ static void test_param_set_and_event(void)
     g_fake_orch.state = ORCH_STATE_DISARMED;
 }
 
+/* Why a level calibration did not start reaches the app as the ACK status. */
+static void test_level_refusals(void)
+{
+    static const int RET[4]        = { 0, -2, -3, -4 };
+    static const uint8_t STATUS[4] = { 0, 7, 12, 13 };
+    for (int i = 0; i < 4; i++)
+    {
+        g_fake_orch.level_refusal = RET[i];
+        h_send(UART_ESP, C_LEVEL, NULL, 0);
+        h_pump(5);
+        int n = h_frames(UART_ESP, F, 400, NULL);
+        const frame_t *a = h_find_ack(F, n, C_LEVEL);
+        CHECK(a && a->p[1] == STATUS[i]);
+    }
+    g_fake_orch.level_refusal = 0;
+}
+
 static void test_bad_frame_ignored(void)
 {
     uint8_t f[16];
@@ -289,6 +306,26 @@ static void test_usb_port(void)
     CHECK(!tune_link_usb_active());
 }
 
+/* Reading the flash can wait up to a second: refused while armed. */
+static void test_flash_read_refused_while_armed(void)
+{
+    static const uint8_t READ[5] = { 0, 0, 0, 0, 16 };
+    for (int armed = 1; armed >= 0; armed--)
+    {
+        g_fake_orch.state = armed ? ORCH_STATE_ARMED : ORCH_STATE_DISARMED;
+        (void)h_frames(UART_ESP, F, 400, NULL);
+        h_send(UART_ESP, 0x90, NULL, 0);
+        h_send(UART_ESP, 0x91, READ, 5);
+        h_pump(5);
+        int n = h_frames(UART_ESP, F, 400, NULL);
+        const frame_t *info = h_find_ack(F, n, 0x90), *read = h_find_ack(F, n, 0x91);
+        CHECK_EQ(info != NULL && info->p[1] == 2, armed);       /* 2 = disarm first */
+        CHECK_EQ(read != NULL && read->p[1] == 2, armed);
+        CHECK_EQ(h_find(F, n, 0x20) != NULL, !armed);
+        CHECK_EQ(h_find(F, n, 0x21) != NULL, !armed);
+    }
+}
+
 int main(void)
 {
     fake_uart_reset();
@@ -306,10 +343,12 @@ int main(void)
     RUN(test_running_heartbeat);
     RUN(test_param_list);
     RUN(test_param_set_and_event);
+    RUN(test_level_refusals);
     RUN(test_bad_frame_ignored);
     RUN(test_stream);
     RUN(test_save_over_link);
     RUN(test_events_replay);
     RUN(test_usb_port);
+    RUN(test_flash_read_refused_while_armed);
     TEST_MAIN_END();
 }

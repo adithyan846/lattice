@@ -1,6 +1,7 @@
 #include "gps.h"
 #include "m10q.h"
 #include "board.h"
+#include "hal_errno.h"
 #include "hal_timer.h"
 
 #include <stddef.h>
@@ -17,15 +18,34 @@
 
 static gps_data_t latest_data;
 static bool data_available = false;
+static bool ready = false;
+
+bool gps_enabled(void)
+{
+    return BOARD_GPS_ENABLED;
+}
 
 int gps_init(void)
 {
     data_available = false;
-    return m10q_init(BOARD_GPS_UART);
+    ready = false;
+    if (!gps_enabled())
+        return -ENODEV;             /* no port in board/ports.h */
+
+    int ret = m10q_init(BOARD_GPS_UART);
+    ready = (ret == 0);
+    return ret;
+}
+
+bool gps_ready(void)
+{
+    return ready;
 }
 
 int gps_update(void)
 {
+    if (!gps_enabled())
+        return -ENODEV;
     return m10q_update();
 }
 

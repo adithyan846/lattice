@@ -54,7 +54,7 @@ static void test_scaling_roundtrip(void)
     CHECK_EQ(value_of("RATE_ROLL_P"), 12000);     /* 0.0012, 7 decimals */
     CHECK_EQ(value_of("RATE_ROLL_D"), 300);       /* 0.00003 */
     CHECK_EQ(value_of("RATE_ROLL_DLPF"), 200);    /* 20.0 Hz */
-    CHECK_EQ(value_of("ITERM_TAKEOFF"), 25);      /* 0.25 */
+    CHECK_EQ(value_of("ITERM_TAKEOFF"), 50);      /* 0.50 */
     CHECK_EQ(value_of("ANGLE_P"), 300);           /* 3.00 */
 
     int32_t applied = 0;
@@ -112,7 +112,7 @@ static void test_reset_defaults(void)
     params_set((uint16_t)id_of("ITERM_TAKEOFF"), 40, &applied);
     CHECK_EQ(params_reset_defaults(), PARAM_OK);
     CHECK_EQ(value_of("RATE_ROLL_D"), 300);
-    CHECK_EQ(value_of("ITERM_TAKEOFF"), 25);
+    CHECK_EQ(value_of("ITERM_TAKEOFF"), 50);
 }
 
 int main(void)

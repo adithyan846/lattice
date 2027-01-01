@@ -87,6 +87,7 @@ int main(void)
            "roll_sp,m1,m2,m3,m4\n");
 
     bool armed_once = false;
+    int disarmed_ms = 0;
     for (int step = 0; step < 12000; step++) {          /* 12 s at 1 kHz */
         t_us += 1000;
         sitl_set_time_us(t_us);
@@ -98,7 +99,8 @@ int main(void)
         sim_plant_step(0.001);
 
         double t = t_us / 1e6;
-        if (!armed_once && orchestrator_state() == ORCH_STATE_DISARMED) {
+        /* the state is set before the first attitude update: wait 0.1 s for it */
+        if (!armed_once && orchestrator_state() == ORCH_STATE_DISARMED && ++disarmed_ms > 100) {
             orchestrator_set_throttle(0);
             orchestrator_request_arm(true);
             armed_once = true;

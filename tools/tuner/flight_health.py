@@ -15,7 +15,7 @@ import numpy as np
 OK, INFO, WARN, BAD = "ok", "info", "warning", "problem"
 
 MOTOR_NAME = {1: "M1 rear-right", 2: "M2 front-right", 3: "M3 rear-left", 4: "M4 front-left"}
-FLYING_THROTTLE = 0.25          # = ITERM_TAKEOFF default: above this the quad is flying
+FLYING_THROTTLE = 0.25          # above this the quad is taken to be flying
 IDLE_US, MAX_US = 1050, 2000
 
 

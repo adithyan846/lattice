@@ -34,7 +34,7 @@ void fake_orch_reset(void)
     g_fake_orch.angle_kp = F16(3.0);
     g_fake_orch.angle_max_rate = F16(90.0);
     g_fake_orch.gyro_lpf_hz = F16(40.0);
-    g_fake_orch.iterm_takeoff = F16(0.25);
+    g_fake_orch.iterm_takeoff = F16(0.50);
     g_fake_orch.trim_roll = 0;
     g_fake_orch.trim_pitch = 0;
 }
@@ -84,6 +84,8 @@ int orchestrator_level_cal_start(void)
 {
     if (g_fake_orch.state != ORCH_STATE_DISARMED)
         return -1;
+    if (g_fake_orch.level_refusal != 0)
+        return g_fake_orch.level_refusal;
     g_fake_orch.level_starts++;
     return 0;
 }

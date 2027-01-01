@@ -210,6 +210,8 @@ static void tx_finish(void)
  * of the UART0 queue than telemetry. */
 static bool tx_write(uint8_t p, bool reply)
 {
+    if (p == P_ESP && !ESP_LINK_FITTED)
+        return true;                        /* no such port: nothing to retry */
     if (p == P_USB &&
         hal_uart_tx_pending(TL_UART_USB) > (reply ? TL_USB_QUEUE_REPLY : TL_USB_QUEUE_STREAM))
         return false;
@@ -488,7 +490,13 @@ static void send_store_status(void)
 
 static void handle_frame(uint8_t type, const uint8_t *p, uint8_t len)
 {
-    /* Flash diagnostics are read-only: allowed in every state. */
+    /* Flash diagnostics are read-only, but the chip can keep them waiting for up
+     * to a second: never while armed.  Allowed in every other state. */
+    if ((type == TL_FLASH_INFO || type == TL_FLASH_READ) && orchestrator_is_armed())
+    {
+        (void)send_ack(type, (uint8_t)PARAM_ERR_ARMED, 0);
+        return;
+    }
     if (type == TL_FLASH_INFO) { flash_info(); return; }
     if (type == TL_FLASH_READ) { flash_read(p, len); return; }
 
@@ -626,7 +634,11 @@ static void handle_frame(uint8_t type, const uint8_t *p, uint8_t len)
         int r = orchestrator_level_cal_start();
         if (r == 0)
             g.level_port = g.reply;
-        (void)send_ack(type, r == 0 ? 0U : (r == -1 ? (uint8_t)PARAM_ERR_ARMED : TL_LEVEL_NO_IMU), 0);
+        uint8_t status = (r == 0)  ? 0U :
+                         (r == -1) ? (uint8_t)PARAM_ERR_ARMED :
+                         (r == -3) ? (uint8_t)EV_LEVEL_UNSETTLED :
+                         (r == -4) ? (uint8_t)EV_LEVEL_NOT_1G : TL_LEVEL_NO_IMU;
+        (void)send_ack(type, status, 0);
         break;
     }
 

@@ -21,9 +21,11 @@ void attitude_init(attitude_t *a, fix16_t alpha, fix16_t acc_cutoff_hz, fix16_t 
 
 /* gyro in deg/s, accelerometer in g, dt in seconds.
  * Body frame is FRD: +x forward, +y right, +z down.  A level, stationary
- * sensor therefore reads (0, 0, -1) g. */
+ * sensor therefore reads (0, 0, -1) g.
+ * gz (+ = nose right) is needed because a yaw turn while tilted changes roll
+ * and pitch.  Roll is not reliable above 85 deg of pitch. */
 void attitude_update(attitude_t *a,
-                     fix16_t gx, fix16_t gy,
+                     fix16_t gx, fix16_t gy, fix16_t gz,
                      fix16_t ax, fix16_t ay, fix16_t az,
                      fix16_t dt);
 

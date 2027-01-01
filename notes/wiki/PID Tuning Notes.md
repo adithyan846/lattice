@@ -43,7 +43,7 @@ in the board's flash (loaded at every power-on, see [[Ground Station]]), and
 | **`GYRO_LPF_HZ`** | **40 Hz** (was 80) | ArduPilot `INS_GYRO_FILTER` start value for **10"** props (80 Hz is its 5" value) |
 | **`RATE_ROLL/PITCH_DLPF`** | **20 Hz** (was 40) | ArduPilot `ATC_RAT_*_FLTD` = gyro filter ÷ 2 |
 | `RATE_YAW_DLPF` | 40 Hz | yaw D is 0, so no effect yet |
-| `ITERM_TAKEOFF` | 0.25 | I-term hold release; matches ArduPilot's `MOT_THST_HOVER` "0.25 or below hover" |
+| `ITERM_TAKEOFF` | 0.50 (was 0.25) | I-term hold release; must stay below hover throttle. A value saved on the board overrides this default |
 | `ACC_TRIM_ROLL / _PITCH` | 1.55° / −0.40° | measured on this airframe, level calibration 2026-12-17 |
 
 PID gains are **Q4.28** (`PID_GAIN()`), not Q16.16: in Q16.16 Kd 0.00003 was a

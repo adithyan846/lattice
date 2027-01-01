@@ -29,7 +29,11 @@ uint32_t fake_uart_tx_len(hal_uart_t u);
 const uint8_t *fake_uart_tx(hal_uart_t u);
 void     fake_uart_tx_clear(hal_uart_t u);
 void     fake_uart_reset_rx(void);                /* forget bytes already read: room for more */
+uint32_t fake_uart_baud(hal_uart_t u);            /* last hal_uart_init, 0 = never */
+uint32_t fake_uart_init_count(hal_uart_t u);
 void     fake_uart_set_nb_space(hal_uart_t u, uint32_t space);  /* write_nb limit */
+/* Called before every hal_uart_write(), the call that waits on the board. */
+void     fake_uart_on_write(void (*fn)(uint32_t len));
 
 /* ---- flash: a 2 MB chip in RAM, erased (0xFF) at reset ---- */
 #define FAKE_FLASH_SIZE 0x200000UL

@@ -18,6 +18,7 @@ typedef struct
     fix16_t      trim_roll, trim_pitch;
     uint32_t     tick_count;
     uint32_t     level_starts;
+    int          level_refusal;     /* what level_cal_start() returns, 0 = starts */
 } fake_orch_t;
 
 extern fake_orch_t g_fake_orch;

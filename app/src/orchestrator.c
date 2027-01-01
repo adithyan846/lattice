@@ -67,7 +67,6 @@
 #define ORCH_BARO_PERIOD_US         1000000U    /* 1 Hz slow sensor           */
 #define ORCH_BARO_RETRY_US          5000000U
 #define ORCH_IMU_RETRY_US           3000000U
-#define ORCH_GPS_RETRY_US           15000000U   /* search blocks ~1.3 s        */
 #define ORCH_COMPASS_PERIOD_US      50000U      /* 20 Hz magnetometer          */
 #define ORCH_COMPASS_RETRY_US       3000000U
 #define ORCH_COMPASS_LOST_READS     10U         /* failed reads in a row: 0.5 s */
@@ -119,7 +118,13 @@ static const heading_cfg_t ORCH_HEADING_CFG =
  * They are NOT flight-proven: first hover low/tethered, then tune.
  * ========================================================================== */
 
-#define ORCH_ATT_ALPHA              F16(0.98)
+/* Gyro weight of the attitude filter, applied every 2 ms control update.
+ * Memory = 2 ms / (1 - alpha) = 4 s.  In flight the accelerometer feels thrust,
+ * not gravity, so it reads "level" even while the drone is tilted: it may only
+ * correct slow gyro drift.  Was 0.98 (0.1 s memory): the estimate forgot a real
+ * tilt almost at once and the angle loop kept leaning (SITL, 10 deg held for
+ * 3 s: 48 deg true roll, now 14).  NOT yet flown with this value. */
+#define ORCH_ATT_ALPHA              F16(0.9995)
 #define ORCH_ACC_CUTOFF_HZ          F16(20.0)
 
 #define ORCH_ANGLE_KP               F16(3.0)
@@ -152,6 +157,12 @@ static const heading_cfg_t ORCH_HEADING_CFG =
  * makes the angle loop lean the drone into the take-off. */
 #define ORCH_ARM_MAX_TILT_DEG       F16(25.0)
 
+/* Refuse to arm, and to start a level calibration, while the estimated roll or
+ * pitch is further than this from the accelerometer angle.  The estimate follows
+ * the accelerometer slowly (ORCH_ATT_ALPHA, 4 s), so it can still be wrong for
+ * some seconds after the drone was moved or the IMU restarted. */
+#define ORCH_ATT_MAX_ERROR_DEG      F16(3.0)
+
 #define ORCH_YAW_KP                 PID_GAIN(0.0016)
 #define ORCH_YAW_KI                 PID_GAIN(0.00016)
 #define ORCH_YAW_KD                 PID_GAIN(0.0)
@@ -174,8 +185,8 @@ static const heading_cfg_t ORCH_HEADING_CFG =
  * 0.20 at 19% throttle.  The I-terms stay at zero until the throttle first
  * reaches this level after arming (or after dropping below
  * ORCH_LOW_THROTTLE, e.g. on landing).  Must stay below hover throttle.
- * Tunable: ITERM_TAKEOFF. */
-#define ORCH_ITERM_TAKEOFF_THR      F16(0.25)
+ * Was 0.25.  Tunable: ITERM_TAKEOFF - a value saved on the board wins. */
+#define ORCH_ITERM_TAKEOFF_THR      F16(0.50)
 
 /* Level trim: subtracted from the estimated roll/pitch everywhere (angle loop,
  * arm tilt check, telemetry).  Measured by the level calibration below, or
@@ -215,6 +226,7 @@ static const heading_cfg_t ORCH_HEADING_CFG =
 
 #define ORCH_RC_UART                BOARD_RC_UART   /* board/ports.h           */
 #define ORCH_RC_DEADBAND_US         8U          /* ignore tiny stick jitter    */
+#define ORCH_RC_HANG_HOLD_MS        100U        /* frames older than a hang: ignore */
 #define ORCH_RC_ARM_THRESHOLD_US    1500U       /* AUX1 above this = arm        */
 #define ORCH_RC_THROTTLE_LOW_US     1030U       /* at or below = zero throttle  */
 
@@ -234,6 +246,9 @@ typedef struct
     bool baro_valid;
     bool rc_ok;          /* iBUS driver initialised on its UART   */
     bool rc_link;        /* a valid frame seen within the timeout */
+    uint32_t rc_good_ms;     /* last good frame, kept during a loss   */
+    bool rc_lost_no_signal;  /* cause of the latest loss, see below   */
+    uint16_t rc_losses;      /* since power-up                        */
     bool gps_ok;         /* receiver found and configured          */
     bool compass_found;  /* magnetometer found at start-up         */
     bool compass_ok;     /* ... and its last read worked           */
@@ -253,7 +268,6 @@ typedef struct
     uint32_t last_baro_us;
     uint32_t last_baro_retry_us;
     uint32_t last_imu_retry_us;
-    uint32_t last_gps_retry_us;
     uint32_t last_compass_us;
 
     uint32_t imu_error_count;
@@ -267,6 +281,8 @@ typedef struct
     bool arm_request;
     bool arm_refused_reported;  /* "arm refused" printed once per attempt */
     bool rc_arm_switch_prev;    /* AUX1 last tick, to arm on OFF -> ON only */
+    bool rc_hang;               /* a read hung, at rc_hang_ms: see after_hang() */
+    uint32_t rc_hang_ms;
 
     /* Sensors */
     imu_data_t imu;
@@ -356,7 +372,7 @@ static void console_print(const char *text)
 }
 
 /* Queues the line and returns at once.  With no room in the queue the line is
- * dropped. */
+ * dropped: its event still reaches the log. */
 static void console_queue(const char *text)
 {
     (void)hal_uart_write_nb(HAL_UART_0, (const uint8_t *)text, (uint32_t)strlen(text));
@@ -440,9 +456,21 @@ static void reset_pids(void);
 static fix16_t level_roll(void);
 static fix16_t level_pitch(void);
 
+typedef enum { ATT_OK = 0, ATT_UNSETTLED, ATT_NOT_1G } att_check_t;
+static att_check_t attitude_check(void);
+
+#define ATT_UNSETTLED_TEXT  "roll/pitch estimate not settled (over 3 deg from the accelerometer)" \
+                            " - keep still 10 s, then try again"
+#define ATT_NOT_1G_TEXT     "accelerometer not near 1 g - keep still; if it stays, check the IMU"
+
 static bool time_reached(uint32_t now, uint32_t deadline)
 {
     return (int32_t)(now - deadline) >= 0;
+}
+
+static fix16_t abs_fix16(fix16_t v)
+{
+    return v < 0 ? -v : v;
 }
 
 static fix16_t clamp_fix16(fix16_t value, fix16_t minimum, fix16_t maximum)
@@ -513,6 +541,8 @@ bool orchestrator_is_armed(void)
     return g_orch.state == ORCH_STATE_ARMED;
 }
 
+/* Order matters: the motors stop first, only then may a print wait for the UART.
+ * Going to ARMED nothing may wait at all, so that line is queued. */
 static void set_state(orchestrator_state_t state)
 {
     if (g_orch.state == state)
@@ -520,9 +550,26 @@ static void set_state(orchestrator_state_t state)
 
     g_orch.state = state;
 
-    console_print("[ORCH] state -> ");
-    console_print(orchestrator_state_name());
-    console_print("\r\n");
+    bool disarm_failed = false;
+    if (state != ORCH_STATE_ARMED)
+    {
+        /* Any transition out of ARMED cancels the request, so a sensor fault
+         * or a disarm cannot be followed by an automatic re-arm. */
+        g_orch.arm_request = false;
+
+        /* Continuous output again BEFORE the disarm write. */
+        (void)esc_set_hang_guard(false);
+        if (g_orch.esc_ok)
+        {
+            disarm_failed = esc_disarm() != ESC_OK;
+            if (!disarm_failed)
+            {
+                g_orch.esc_disarmed = true;
+                set_applied_disarmed();
+            }
+        }
+    }
+
     events_post(state == ORCH_STATE_FAILSAFE ? EV_ERROR :
                 state == ORCH_STATE_ARMED    ? EV_NOTICE : EV_INFO,
                 EV_STATE, (uint16_t)state,
@@ -545,32 +592,19 @@ static void set_state(orchestrator_state_t state)
         g_orch.esc_disarmed = false;
 
         /* Pulses stop by themselves 200 ms after the last write. */
+        esc_guard_clear();
         (void)esc_set_hang_guard(true);
-    }
-    else
-    {
-        /* Any transition out of ARMED cancels the request, so a sensor fault
-         * or a disarm cannot be followed by an automatic re-arm. */
-        g_orch.arm_request = false;
+        console_queue("[ORCH] state -> ARMED\r\n");
+        return;
     }
 
-    /* Continuous output again BEFORE the disarm write below. */
-    if (state != ORCH_STATE_ARMED)
-        (void)esc_set_hang_guard(false);
-
-    if (state != ORCH_STATE_ARMED && g_orch.esc_ok)
-    {
-        if (esc_disarm() == ESC_OK)
-        {
-            g_orch.esc_disarmed = true;
-            set_applied_disarmed();
-        }
-        else
-        {
-            console_print("[ORCH] ERROR: ESC disarm failed\r\n");
-            events_post(EV_ERROR, EV_ESC_FAIL, 1, 0);
-        }
-    }
+    if (disarm_failed)
+        events_post(EV_ERROR, EV_ESC_FAIL, 1, 0);
+    console_print("[ORCH] state -> ");
+    console_print(orchestrator_state_name());
+    console_print("\r\n");
+    if (disarm_failed)
+        console_print("[ORCH] ERROR: ESC disarm failed\r\n");
 }
 
 static void arm_refused(ev_arm_reason_t reason, const char *why)
@@ -610,9 +644,32 @@ void orchestrator_request_arm(bool arm)
         return;
     }
 
+    if (esc_guard_cut_ms() != 0U && g_orch.rc_arm_switch_prev)
+    {
+        arm_refused(EV_ARM_OTHER, "motor guard - arm switch off first");
+        return;
+    }
+
+    if (g_orch.gyro_cal[0].failed || g_orch.gyro_cal[1].failed || g_orch.gyro_cal[2].failed)
+    {
+        arm_refused(EV_ARM_GYRO_CAL, "gyro calibration failed - keep still and restart");
+        return;
+    }
+
     if (g_orch.throttle > 0)
     {
         arm_refused(EV_ARM_THROTTLE_UP, "throttle must be zero");
+        return;
+    }
+
+    /* Before the tilt check, which relies on the estimate. */
+    att_check_t att = attitude_check();
+    if (att != ATT_OK)
+    {
+        if (att == ATT_NOT_1G)
+            arm_refused(EV_ARM_NOT_1G, ATT_NOT_1G_TEXT);
+        else
+            arm_refused(EV_ARM_UNSETTLED, ATT_UNSETTLED_TEXT);
         return;
     }
 
@@ -703,6 +760,31 @@ static fix16_t level_roll(void)
 static fix16_t level_pitch(void)
 {
     return fix16_sub(g_orch.attitude.pitch, g_orch.trim_pitch);
+}
+
+/* Can the attitude estimate be trusted?  Compares it (without level trim) with
+ * the angle of the filtered accelerometer, same formulas as attitude_update().
+ * "Near 1 g" is that filter's own window, 0.9 to 1.1 g. */
+static att_check_t attitude_check(void)
+{
+    const attitude_t *a = &g_orch.attitude;
+
+    if (!a->acc_lpf_primed)
+        return ATT_UNSETTLED;               /* no control update yet */
+    if (!a->acc_used)
+        return ATT_NOT_1G;
+
+    fix16_t ax = a->acc_lpf[0].state;
+    fix16_t ay = a->acc_lpf[1].state;
+    fix16_t az = a->acc_lpf[2].state;
+    fix16_t yz = fix16_sqrt(fix16_add(fix16_mul(ay, ay), fix16_mul(az, az)));
+    fix16_t roll_acc  = fix16_atan2(fix16_sub(0, ay), fix16_sub(0, az));
+    fix16_t pitch_acc = fix16_atan2(ax, yz);
+
+    if (abs_fix16(fix16_sub(a->roll,  roll_acc))  > ORCH_ATT_MAX_ERROR_DEG ||
+        abs_fix16(fix16_sub(a->pitch, pitch_acc)) > ORCH_ATT_MAX_ERROR_DEG)
+        return ATT_UNSETTLED;
+    return ATT_OK;
 }
 
 static pid_ctrl_t *rate_pid(orch_axis_t axis)
@@ -822,11 +904,6 @@ static void gyro_calibration_feed(void)
 /* ============================================================================
  * LEVEL CALIBRATION
  * ========================================================================== */
-
-static fix16_t abs_fix16(fix16_t v)
-{
-    return v < 0 ? -v : v;
-}
 
 static void level_cal_finish(orchestrator_level_result_t result)
 {
@@ -957,7 +1034,7 @@ static void control_update(uint32_t dt_us)
     fix16_t ay = milli_to_fix16(g_orch.imu.accel_mg[1]);
     fix16_t az = milli_to_fix16(g_orch.imu.accel_mg[2]);
 
-    attitude_update(&g_orch.attitude, gx, gy, ax, ay, az, dt);
+    attitude_update(&g_orch.attitude, gx, gy, gz, ax, ay, az, dt);
 
     heading_input_t hin =
     {
@@ -1143,14 +1220,37 @@ static bool baro_try_init(void)
 
 static void imu_lost(void)
 {
-    console_print("[ORCH] ERROR: IMU lost, entering failsafe\r\n");
     events_post(EV_CRITICAL, EV_IMU_FAILSAFE, 0, 0);
 
     g_orch.imu_ok = false;
     g_orch.imu_error_count = 0;
     g_orch.last_imu_retry_us = hal_time_us();
 
-    set_state(ORCH_STATE_FAILSAFE);
+    set_state(ORCH_STATE_FAILSAFE);         /* motors stop here, before any print */
+    console_print("[ORCH] ERROR: IMU lost, entering failsafe\r\n");
+}
+
+/* After a hang the arm switch must go off and on again.  The receiver bytes still
+ * waiting are from before or during it, so for 100 ms OFF does not count. */
+static void after_hang(void)
+{
+    g_orch.arm_request = false;
+    g_orch.rc_arm_switch_prev = true;
+    g_orch.rc_hang = true;
+    g_orch.rc_hang_ms = (uint32_t)hal_time_ms();
+}
+
+/* The hang guard has cut the motors: disarm.  esc.c keeps them off until the
+ * pilot arms again. */
+static void motor_guard_check(void)
+{
+    if (g_orch.state != ORCH_STATE_ARMED || esc_guard_cut_ms() == 0U)
+        return;
+
+    after_hang();
+    set_state(ORCH_STATE_DISARMED);         /* motors off, before event and print */
+    events_post(EV_CRITICAL, EV_MOTOR_GUARD, 0, (int32_t)esc_guard_cut_ms());
+    console_print("[ORCH] MOTOR GUARD: loop hung, motors cut and locked\r\n");
 }
 
 static void imu_service(uint32_t now, bool *new_sample)
@@ -1159,7 +1259,15 @@ static void imu_service(uint32_t now, bool *new_sample)
 
     if (g_orch.imu_ok)
     {
+        uint32_t start = hal_time_us();
         int ret = imu_update();
+
+        /* First thing after the read that can hang, whatever it returned.
+         * Disarmed there is nothing to cut, but a switch flip made during a
+         * hang must not arm. */
+        motor_guard_check();
+        if ((uint32_t)(hal_time_us() - start) >= ESC_GUARD_CUT_US)
+            after_hang();
 
         if (ret < 0)
         {
@@ -1232,11 +1340,12 @@ static void baro_service(uint32_t now)
         g_orch.baro_valid = true;
 }
 
-static bool gps_try_init(void)
+/* The search for the GPS blocks for ~1.3 s when nothing answers, so it runs once,
+ * in the self-test, and never from the flight loop.  A GPS plugged in later is
+ * found at the next power-on. */
+static void gps_take_over(void)
 {
-    int ret = gps_init();
-
-    g_orch.gps_ok = (ret == 0);
+    g_orch.gps_ok = gps_ready();
     if (g_orch.gps_ok)
     {
         console_print("[ORCH] GPS ready: ");
@@ -1247,33 +1356,14 @@ static bool gps_try_init(void)
     }
     else
     {
-        console_print("[ORCH] GPS not available (code ");
-        console_i32(ret);
-        console_print(")\r\n");
+        console_print("[ORCH] GPS not available\r\n");
     }
-    return g_orch.gps_ok;
 }
 
-static void gps_service(uint32_t now)
+static void gps_service(void)
 {
-#if !BOARD_GPS_ENABLED
-    (void)now;
-    return;                     /* no GPS in board/ports.h */
-#endif
     if (g_orch.gps_ok)
-    {
         (void)gps_update();     /* non-blocking decode */
-        return;
-    }
-
-    /* Finding the receiver blocks for up to ~1.3 s: only retry on the
-     * ground, never while armed. */
-    if (g_orch.state == ORCH_STATE_ARMED ||
-        !time_reached(now, g_orch.last_gps_retry_us + ORCH_GPS_RETRY_US))
-        return;
-
-    g_orch.last_gps_retry_us = now;
-    (void)gps_try_init();
 }
 
 static bool compass_try_init(void)
@@ -1408,7 +1498,13 @@ static void esc_service(uint32_t now)
             return;
         }
 
-        if (esc_write(g_orch.motor_us) != ESC_OK)
+        int ret = esc_write(g_orch.motor_us);
+        if (ret == ESC_ERR_GUARD)
+        {
+            motor_guard_check();
+            return;
+        }
+        if (ret != ESC_OK)
         {
             console_print("[ORCH] ERROR: ESC write failed, entering failsafe\r\n");
             g_orch.esc_ok = false;
@@ -1506,6 +1602,16 @@ static void rc_init(void)
     console_print("\r\n");
 }
 
+/* Time since the last good frame for EV_RC_LOST / EV_RC_RESTORED.  The sign is
+ * the cause: + the receiver went silent, - it reported "no signal". */
+static int32_t rc_loss_value(uint32_t now_ms)
+{
+    int32_t ms = (int32_t)(now_ms - g_orch.rc_good_ms);
+    if (ms < 1)
+        ms = 1;                             /* 0 means "not measured" */
+    return g_orch.rc_lost_no_signal ? -ms : ms;
+}
+
 static void rc_service(uint32_t now)
 {
     if (!g_orch.rc_ok)
@@ -1549,26 +1655,38 @@ static void rc_service(uint32_t now)
         else if (!g_orch.rc_arm_switch_prev || g_orch.state == ORCH_STATE_ARMED)
             orchestrator_request_arm(true);
 
-        g_orch.rc_arm_switch_prev = sw;
+        if (g_orch.rc_hang && (uint32_t)(now_ms - g_orch.rc_hang_ms) >= ORCH_RC_HANG_HOLD_MS)
+            g_orch.rc_hang = false;
+        g_orch.rc_arm_switch_prev = sw || g_orch.rc_hang;
     }
     else if (g_orch.rc_link)
     {
-        /* Link just dropped: cut throttle and disarm.  The state machine takes
-         * ARMED -> DISARMED on the next tick from the cleared arm request. */
-        console_print("[ORCH] RC link lost, disarming\r\n");
+        g_orch.rc_lost_no_signal = ibus_no_signal();
+        if (g_orch.rc_losses < 0xFFFFU)
+            g_orch.rc_losses++;
+
+        /* Link just dropped: cut throttle and disarm here and now; the print
+         * waits for the UART, so it comes after the motors have stopped. */
         events_post(g_orch.state == ORCH_STATE_ARMED ? EV_CRITICAL : EV_WARNING,
-                    EV_RC_LOST, g_orch.state == ORCH_STATE_ARMED ? 1U : 0U, 0);
+                    EV_RC_LOST, g_orch.state == ORCH_STATE_ARMED ? 1U : 0U,
+                    rc_loss_value(now_ms));
         orchestrator_set_throttle(0);
         orchestrator_set_attitude_setpoint(0, 0, 0);
         orchestrator_request_arm(false);
+        if (g_orch.state == ORCH_STATE_ARMED)
+            set_state(ORCH_STATE_DISARMED);
+        console_print("[ORCH] RC link lost, disarming\r\n");
     }
 
     if (!link)
         g_orch.rc_arm_switch_prev = true;   /* re-arm needs a fresh flip */
     else if (!g_orch.rc_link && g_orch.rc_seen)
-        events_post(EV_NOTICE, EV_RC_RESTORED, 0, 0);
+        events_post(EV_NOTICE, EV_RC_RESTORED, g_orch.rc_losses, rc_loss_value(now_ms));
     if (link)
+    {
         g_orch.rc_seen = true;
+        g_orch.rc_good_ms = ibus_last_frame_ms();
+    }
 
     g_orch.rc_link = link;
 }
@@ -1747,16 +1865,13 @@ int orchestrator_init(void)
     g_orch.last_baro_us = now;
     g_orch.last_baro_retry_us = now;
     g_orch.last_imu_retry_us = now;
-    g_orch.last_gps_retry_us = now;
     g_orch.last_compass_us = now;
     g_orch.last_control_us = 0;
     g_orch.last_esc_us = 0;
     g_orch.next_tick_us = now;
 
     baro_try_init();
-#if BOARD_GPS_ENABLED
-    (void)gps_try_init();
-#endif
+    gps_take_over();
     (void)compass_try_init();
     imu_try_init();
     rc_init();
@@ -1811,7 +1926,7 @@ void orchestrator_tick(uint32_t now_us)
     }
 
     esc_service(now_us);
-    gps_service(now_us);
+    gps_service();
     compass_service(now_us);
     baro_service(now_us);
     telemetry_service(now_us);
@@ -2006,6 +2121,19 @@ int orchestrator_level_cal_start(void)
         return -1;
     if (!g_orch.imu_ok)
         return -2;
+
+    /* The event tells a pilot who used the sticks; the app also gets the ACK. */
+    att_check_t att = attitude_check();
+    if (att != ATT_OK)
+    {
+        bool not_1g = att == ATT_NOT_1G;
+        events_post(EV_WARNING, EV_LEVEL_CAL,
+                    not_1g ? EV_LEVEL_NOT_1G : EV_LEVEL_UNSETTLED, 0);
+        console_print("[ORCH] level calibration refused: ");
+        console_print(not_1g ? ATT_NOT_1G_TEXT : ATT_UNSETTLED_TEXT);
+        console_print("\r\n");
+        return not_1g ? -4 : -3;
+    }
 
     g_orch.level_active = true;
     g_orch.level_n = 0;

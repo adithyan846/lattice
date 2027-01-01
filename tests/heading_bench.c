@@ -308,7 +308,7 @@ static void imu_service(void)
         a[i] = milli(d.accel_mg[i]);
         g[i] = gyro_cal_apply(&gyro_cal[i], milli(d.gyro_mdps[i]));
     }
-    attitude_update(&att, g[0], g[1], a[0], a[1], a[2],
+    attitude_update(&att, g[0], g[1], g[2], a[0], a[1], a[2],
                     (fix16_t)((int64_t)dt_us * 65536 / 1000000));
 
     heading_input_t in = { .gyro_dps = { g[0], g[1], g[2] },

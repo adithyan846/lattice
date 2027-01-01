@@ -29,6 +29,7 @@
 #include "m10q.h"
 #include "events.h"
 #include "tune_link.h"
+#include "esp_link.h"
 
 /* ============================================================================
  * SETTINGS
@@ -433,11 +434,14 @@ static preflight_status_t check_baro(void)
 
 static preflight_status_t check_gps(void)
 {
-#if !BOARD_GPS_ENABLED
-    pr("\r\n[3b] GPS\r\n");
-    pr_result("GPS", PREFLIGHT_SKIP, "no port in board/ports.h");
-    return PREFLIGHT_SKIP;
-#else
+    if (!gps_enabled())
+    {
+        pr("\r\n[3b] GPS\r\n");
+        pr_result(PORT_ESP_UART == 2 ? "GPS off (UART2 used by ESP32)"
+                                     : "GPS off (no port in board/ports.h)", PREFLIGHT_SKIP, "");
+        return PREFLIGHT_SKIP;
+    }
+
     pr("\r\n[3b] GPS (u-blox SAM-M10Q on UART" PORT_TEXT(PORT_GPS_UART) ")\r\n");
 
     int ret = gps_init();
@@ -502,7 +506,6 @@ static preflight_status_t check_gps(void)
 
     pr_result("GPS", PREFLIGHT_PASS, "3D fix");
     return PREFLIGHT_PASS;
-#endif
 }
 
 /* ============================================================================
@@ -565,6 +568,42 @@ static preflight_status_t check_compass(void)
     pr(" deg\r\n");
 
     pr_result("Compass", PREFLIGHT_PASS, "reading");
+    return PREFLIGHT_PASS;
+}
+
+/* ============================================================================
+ * 3d. ESP32 LINK  (Wi-Fi + flight log; the drone flies without it)
+ * ========================================================================== */
+
+#define PF_ESP_WAIT_MS              2000U
+
+static preflight_status_t check_esp(void)
+{
+    pr("\r\n[3d] ESP32 link\r\n");
+
+    if (!ESP_LINK_FITTED)
+    {
+        pr_result("ESP32 off (no port in board/ports.h)", PREFLIGHT_SKIP, "");
+        return PREFLIGHT_SKIP;
+    }
+    if (PORT_ESP_I2C == PORT_NONE)
+    {
+        pr_result("ESP32 on UART" PORT_TEXT(PORT_ESP_UART), PREFLIGHT_SKIP,
+                  "port open; this check cannot tell if it answers");
+        return PREFLIGHT_SKIP;
+    }
+
+    uint32_t start = now_ms();
+    while (!esp_link_up() && !elapsed(start, PF_ESP_WAIT_MS))
+    {
+    }
+    if (!esp_link_up())
+    {
+        pr_result("ESP32 on I2C" PORT_TEXT(PORT_ESP_I2C), PREFLIGHT_WARN,
+                  "no answer: no Wi-Fi data and no flight log (check SDA, SCL, power, GND)");
+        return PREFLIGHT_WARN;
+    }
+    pr_result("ESP32 on I2C" PORT_TEXT(PORT_ESP_I2C), PREFLIGHT_PASS, "connected");
     return PREFLIGHT_PASS;
 }
 
@@ -966,6 +1005,7 @@ void preflight_print_summary(const preflight_result_t *r)
     pr_result("Barometer  ", r->baro, "");
     pr_result("GPS        ", r->gps, "");
     pr_result("Compass    ", r->compass, "");
+    pr_result("ESP32 link ", r->esp, "");
     pr_result("Receiver   ", r->rc, "");
     pr_result("Sticks     ", r->sticks, "");
     pr_result("Motor test ", r->motors, "");
@@ -1023,6 +1063,7 @@ void preflight_run(preflight_result_t *r)
     r->baro = check_baro();
     r->gps  = check_gps();
     r->compass = check_compass();
+    r->esp  = check_esp();
     report(3U, r->baro, EV_INFO);   /* does not block flight: WARN/FAIL -> warning */
 
     step(4U, r);

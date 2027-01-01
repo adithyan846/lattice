@@ -65,7 +65,7 @@ static void test_save_load_roundtrip(void)
 
     /* "power cycle": defaults back, then the boot load */
     fake_orch_reset();
-    CHECK_EQ(get("ITERM_TAKEOFF"), 25);
+    CHECK_EQ(get("ITERM_TAKEOFF"), 50);
     param_store_boot_load();
     param_store_info(&info);
     CHECK_EQ(info.loaded, 24);

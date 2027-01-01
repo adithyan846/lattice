@@ -50,6 +50,8 @@ typedef struct
     uint32_t tx_len;
     uint32_t nb_space;
     bool     init;
+    uint32_t baud;
+    uint32_t inits;
 } fake_uart_t;
 
 static fake_uart_t g_uart[3];
@@ -80,12 +82,15 @@ void fake_uart_reset_rx(void)
         g_uart[i].rx_tail = left;
     }
 }
+uint32_t fake_uart_baud(hal_uart_t u)            { return g_uart[u].baud; }
+uint32_t fake_uart_init_count(hal_uart_t u)      { return g_uart[u].inits; }
 void fake_uart_set_nb_space(hal_uart_t u, uint32_t s) { g_uart[u].nb_space = s; }
 
 int hal_uart_init(hal_uart_t uart, const hal_uart_config_t *config)
 {
-    (void)config;
     g_uart[uart].init = true;
+    g_uart[uart].baud = config ? config->baud_rate : 0U;
+    g_uart[uart].inits++;
     return 0;
 }
 
@@ -100,9 +105,15 @@ static int tx_put(hal_uart_t u, const uint8_t *d, uint32_t n)
     return (int)n;
 }
 
+static void (*g_on_write)(uint32_t len);
+void fake_uart_on_write(void (*fn)(uint32_t len)) { g_on_write = fn; }
+
 int hal_uart_write(hal_uart_t uart, const uint8_t *data, uint32_t len)
 {
-    return tx_put(uart, data, len);
+    if (g_on_write != NULL)
+        g_on_write(len);
+    (void)tx_put(uart, data, len);
+    return 0;                               /* as platform/thejas32/uart.c */
 }
 
 int hal_uart_write_nb(hal_uart_t uart, const uint8_t *data, uint32_t len)

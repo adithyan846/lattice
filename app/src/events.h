@@ -37,8 +37,11 @@ typedef enum
     EV_SELFTEST_FAIL,       /* aux: fail mask (1 ESC, 2 IMU, 4 baro, 8 receiver)                */
     EV_STATE,               /* aux: new orchestrator state, value: 1 = compass off while armed  */
     EV_ARM_REFUSED,         /* aux: ev_arm_reason_t                                             */
-    EV_RC_LOST,             /* aux: 1 if it happened while armed (forced disarm)                */
-    EV_RC_RESTORED,
+    EV_RC_LOST,             /* aux: 1 if it happened while armed (forced disarm),
+                               value: ms since the last good frame, + silence,
+                               - the receiver reported "no signal"                      */
+    EV_RC_RESTORED,         /* aux: losses since power-up, value: length of this loss in ms
+                               (from the last good frame), sign = cause as above            */
     EV_IMU_ERROR,           /* value: driver error code, aux: consecutive errors                */
     EV_IMU_FAILSAFE,        /* IMU lost: failsafe, motors stopped                               */
     EV_IMU_RECOVERED,
@@ -53,12 +56,15 @@ typedef enum
     EV_PARAMS_LOADED,       /* value: values loaded, aux: names skipped                         */
     EV_PARAMS_ERASED,
     EV_PARAMS_RESET,        /* back to firmware defaults (RAM)                                  */
-    EV_LEVEL_CAL,           /* aux: 0 ok, 5 moved, 6 tilted, 8 aborted                          */
+    EV_LEVEL_CAL,           /* aux: 0 ok, 5 moved, 6 tilted, 8 aborted, or ev_level_refused_t   */
     EV_LINK_DROPS,          /* value: samples the link could not send (max 1 per 5 s)           */
     EV_GYRO_CAL,            /* aux: 1 if noisy (bias left at 0)                                 */
     EV_SAVE_FAILED,         /* value: flash error                                               */
     EV_SELFTEST_ITEM,       /* aux: check (1 ESC, 2 IMU, 3 baro, 4 receiver, 5 sticks, 6 motors),
                                value: 0 skipped, 1 pass, 2 warn, 3 FAIL                          */
+    /* 26 and 27 are used on other branches */
+    EV_MOTOR_GUARD = 28,    /* the hang guard cut the motors: disarmed and locked until the
+                               arm switch goes off and on; value: ms without a motor write  */
 } ev_code_t;
 
 typedef enum
@@ -69,7 +75,18 @@ typedef enum
     EV_ARM_NO_IMU,
     EV_ARM_ESC,
     EV_ARM_OTHER,
+    /* 7 is used on another branch */
+    EV_ARM_UNSETTLED = 8,   /* estimate over 3 deg from the accelerometer angle */
+    EV_ARM_NOT_1G,          /* accelerometer not near 1 g                       */
+    EV_ARM_GYRO_CAL,        /* gyro calibration failed: keep still and restart  */
 } ev_arm_reason_t;
+
+/* Level calibration not started; also the ACK status of LEVEL_CAL (tune_link.h) */
+typedef enum
+{
+    EV_LEVEL_UNSETTLED = 12,
+    EV_LEVEL_NOT_1G,
+} ev_level_refused_t;
 
 typedef struct
 {
